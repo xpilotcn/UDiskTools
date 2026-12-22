@@ -60,16 +60,23 @@ pub struct Probe {
 }
 
 impl Probe {
-    /// 指纹串：优先 `ETag`（最准），退化到 `Last-Modified + Content-Length`。
-    /// 两者都拿不到就没法判断，返回空串由调用方跳过。
+    /// 指纹串。**一律以文件大小为准**（v1.60 需求方明确要求：只看 size 变没变）。
+    ///
+    /// 为什么改成大小优先：不少 CDN 的 `ETag` 里带时间戳、`Last-Modified` 也跟着回源时间变，
+    /// 这两个头会天天翻新——按它们判断，用户每次检查都会看到"上游已变化"，
+    /// 真正该更新的包反而被噪音淹掉。大小是个稳的判据：内容换了，尺寸几乎必然不同。
+    /// 只有服务器压根不给长度时，才退到 `ETag` / `Last-Modified` 兜底。
     pub fn fingerprint(&self) -> String {
+        if self.len > 0 {
+            return format!("len:{}", self.len);
+        }
         let etag = self.etag.trim();
         if !etag.is_empty() {
             return format!("etag:{etag}");
         }
         let lm = self.last_modified.trim();
-        if !lm.is_empty() || self.len > 0 {
-            return format!("lm:{lm}|len:{}", self.len);
+        if !lm.is_empty() {
+            return format!("lm:{lm}");
         }
         String::new()
     }
@@ -105,21 +112,65 @@ fn host_of(url: &str) -> String {
         .to_string()
 }
 
-/// 只读响应头，不落地：直链动辄几 MB，检查更新阶段不该把整包拖下来
+/// 只读响应头，不落地：直链动辄几 MB，检查更新阶段不该把整包拖下来。
+///
+/// v1.60：更新判定改成"只比大小"以后，长度就是关键信息；而不少 CDN / 对象存储
+/// 对 `HEAD` 回 405，或者回 200 却不带 `Content-Length`。这种情况退化成
+/// `Range: bytes=0-0` 取 `Content-Range` 里的总长度，最多只传 1 字节。
 pub fn probe(url: &str, timeout_ms: u32) -> Result<Probe, String> {
-    let r = crate::net::head(url, &[("Accept", "*/*")], timeout_ms)?;
-    if !(200..300).contains(&r.status) && r.status != 304 {
+    let mut p = match crate::net::head(url, &[("Accept", "*/*")], timeout_ms) {
+        Ok(r) => {
+            if !(200..300).contains(&r.status) && r.status != 304 {
+                return Err(format!("直链返回 HTTP {}（{}）", r.status, host_of(url)));
+            }
+            Probe {
+                etag: r.header("ETag").unwrap_or_default(),
+                last_modified: r.header("Last-Modified").unwrap_or_default(),
+                len: r
+                    .header("Content-Length")
+                    .and_then(|v| v.trim().parse::<u64>().ok())
+                    .unwrap_or(0),
+            }
+        }
+        // HEAD 被网关拒（405 / 501 常见）不算失败，接着试 Range
+        Err(e) => {
+            crate::log::info(format!("直链 HEAD 失败（{e}），改用 Range 探测大小"));
+            Probe::default()
+        }
+    };
+    if p.len > 0 {
+        return Ok(p);
+    }
+    let r = crate::net::get(
+        url,
+        &[("Accept", "*/*"), ("Range", "bytes=0-0")],
+        timeout_ms,
+    )?;
+    if !(200..300).contains(&r.status) {
         return Err(format!("直链返回 HTTP {}（{}）", r.status, host_of(url)));
     }
-    let len = r
-        .header("Content-Length")
+    // 206 才有 Content-Range: bytes 0-0/1234567
+    if let Some(total) = r
+        .header("Content-Range")
+        .and_then(|cr| cr.rsplit('/').next().map(|v| v.to_string()))
         .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(0);
-    Ok(Probe {
-        etag: r.header("ETag").unwrap_or_default(),
-        last_modified: r.header("Last-Modified").unwrap_or_default(),
-        len,
-    })
+    {
+        p.len = total;
+    }
+    if p.len == 0
+        && let Some(len) = r
+            .header("Content-Length")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+    {
+        p.len = len;
+    }
+    if p.etag.is_empty() {
+        p.etag = r.header("ETag").unwrap_or_default();
+    }
+    if p.last_modified.is_empty() {
+        p.last_modified = r.header("Last-Modified").unwrap_or_default();
+    }
+    Ok(p)
 }
 
 /// 上次记录在清单里的指纹（`extra.direct_probe.fp`）
@@ -179,6 +230,9 @@ pub fn verdict(pkg: &Package, d: &Direct, p: &Probe) -> Verdict {
         // 没有基线时不算"变化"：第一次检查只是把指纹记下来，否则每个新加的直链包
         // 第一次检查都会误报一次"可更新"
         None => Verdict::Unknown,
+        // v1.60：判据从"ETag 优先"改成"大小优先"，老清单里存的 `etag:` / `lm:` 基线
+        // 与新口径不可比——当它没有基线处理（只重记一次），免得升级后每个直链包报一次假更新
+        Some(old) if !old.starts_with("len:") => Verdict::Unknown,
         _ => Verdict::Changed,
     }
 }
@@ -319,20 +373,56 @@ mod tests {
     }
 
     #[test]
-    fn fingerprint_prefers_etag_then_lm_len() {
-        assert_eq!(probe_of("\"abc\"").fingerprint(), "etag:\"abc\"");
+    fn fingerprint_prefers_len_then_etag_then_lm() {
+        // v1.60：大小优先——即使 ETag 天天变，尺寸不变就当没更新
+        assert_eq!(probe_of("\"abc\"").fingerprint(), "len:4866336");
         let lm = Probe {
             etag: String::new(),
             last_modified: "Mon, 21 Dec 2026 10:00:00 GMT".into(),
             len: 123,
         };
-        assert_eq!(lm.fingerprint(), "lm:Mon, 21 Dec 2026 10:00:00 GMT|len:123");
-        let empty = Probe {
-            etag: String::new(),
+        assert_eq!(lm.fingerprint(), "len:123");
+        // 没有长度才退化到 ETag / Last-Modified
+        let etag_only = Probe {
+            etag: "\"z\"".into(),
             last_modified: String::new(),
             len: 0,
         };
+        assert_eq!(etag_only.fingerprint(), "etag:\"z\"");
+        let lm_only = Probe {
+            etag: String::new(),
+            last_modified: "Tue, 22 Dec 2026 09:00:00 GMT".into(),
+            len: 0,
+        };
+        assert_eq!(lm_only.fingerprint(), "lm:Tue, 22 Dec 2026 09:00:00 GMT");
+        let empty = Probe::default();
         assert!(empty.fingerprint().is_empty());
+    }
+
+    #[test]
+    fn size_change_is_the_only_trigger() {
+        let d = Direct {
+            url: "https://e.com/a.zip".into(),
+            version: String::new(),
+        };
+        let mut p = pkg_with(ps_direct(&d.url, ""), Some("len:4866336"));
+        // 大小没变 → Same（哪怕 ETag 变了也别提示）
+        let same_len_other_etag = Probe {
+            etag: "\"new\"".into(),
+            last_modified: "Mon, 01 Jan 2027 00:00:00 GMT".into(),
+            len: 4866336,
+        };
+        assert_eq!(verdict(&p, &d, &same_len_other_etag), Verdict::Same);
+        // 大小变了 → Changed
+        let bigger = Probe {
+            etag: "\"new\"".into(),
+            last_modified: String::new(),
+            len: 4900000,
+        };
+        assert_eq!(verdict(&p, &d, &bigger), Verdict::Changed);
+        // 旧版的 etag 基线不与新口径混比：只重记基线，不报更新
+        p = pkg_with(ps_direct(&d.url, ""), Some("etag:\"old\""));
+        assert_eq!(verdict(&p, &d, &bigger), Verdict::Unknown);
     }
 
     #[test]
@@ -342,19 +432,23 @@ mod tests {
             version: "2.0.0".into(),
         };
         // 版本更高 → NewerVersion（即便指纹一样）
-        let p1 = pkg_with(ps_direct(&d.url, "2.0.0"), Some("etag:\"a\""));
+        let p1 = pkg_with(ps_direct(&d.url, "2.0.0"), Some("len:4866336"));
         assert_eq!(verdict(&p1, &d, &probe_of("\"a\"")), Verdict::NewerVersion);
 
-        // 版本相同、指纹变了 → Changed
+        // 版本相同、大小变了 → Changed
         let d2 = Direct {
             version: "1.6.1.201".into(),
             ..d.clone()
         };
-        let p2 = pkg_with(ps_direct(&d2.url, &d2.version), Some("etag:\"a\""));
-        assert_eq!(verdict(&p2, &d2, &probe_of("\"b\"")), Verdict::Changed);
+        let p2 = pkg_with(ps_direct(&d2.url, &d2.version), Some("len:4866336"));
+        let grown = Probe {
+            len: 5000000,
+            ..Probe::default()
+        };
+        assert_eq!(verdict(&p2, &d2, &grown), Verdict::Changed);
 
-        // 版本相同、指纹相同 → Same
-        let p3 = pkg_with(ps_direct(&d2.url, &d2.version), Some("etag:\"b\""));
+        // 版本相同、大小相同 → Same
+        let p3 = pkg_with(ps_direct(&d2.url, &d2.version), Some("len:4866336"));
         assert_eq!(verdict(&p3, &d2, &probe_of("\"b\"")), Verdict::Same);
 
         // 没有基线 → Unknown（第一次只记基线）

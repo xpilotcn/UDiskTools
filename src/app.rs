@@ -303,6 +303,8 @@ pub struct LaunchArgs {
     pub show_editor: Option<String>,
     /// v1.55：启动即打开「下载清单」（截图 / 自测用，会真查一次 GitHub）
     pub show_pick: Option<String>,
+    /// v1.60：启动即跑一次网络孤版拉取（截图 / 自测用，会真联网下整包）
+    pub net_demo: Option<String>,
     /// 启动即打开详情抽屉（截图 / 命令行用）
     pub show_detail: Option<String>,
     /// v1.36：配合 `show_detail`，启动即把完整说明展开（截图核验渲染与标注用）
@@ -414,6 +416,8 @@ pub struct App {
     show_editor: Option<String>,
     /// v1.55：启动即打开「下载清单」（一次性，取走即清）
     pick_demo: Option<String>,
+    /// v1.60：启动即跑一次网络孤版拉取（一次性）
+    net_demo: Option<String>,
     show_detail: Option<String>,
     /// v1.36：`--show-doc` 是否在打开详情后立刻展开完整说明
     show_doc: bool,
@@ -639,6 +643,9 @@ struct DlJob {
     journal: Option<resume::Task>,
     /// v1.42：用户点了暂停——线程已经退出，分片与续传记录都留着，点"继续"重新拉起
     paused: bool,
+    /// v1.60：网络孤版任务——存整条第三方地址。`Some` 时这条任务的 worker 是
+    /// `netpkg::fetch`，恢复/取消都要按直链处理，不能当 GitHub 仓库看待。
+    direct: Option<String>,
 }
 
 /// v1.30：版本清单的后台通道（包 id + 结果）
@@ -1033,6 +1040,7 @@ impl App {
             show_settings: args.show_settings,
             show_editor: args.show_editor,
             pick_demo: args.show_pick,
+            net_demo: args.net_demo,
             show_detail: args.show_detail,
             show_doc: args.show_doc,
             doc_hidden: args.doc_hidden,
@@ -1170,6 +1178,10 @@ impl App {
                 app.start_var_list(true);
             }
         }
+        // v1.60：`--net-demo URL` 启动即跑一次"网络孤版"拉取（截图 / 回归自测用，会真的联网）
+        if let Some(u) = app.net_demo.clone() {
+            app.start_net_import(ctx, &u, "cat_other");
+        }
         if let Some(id) = app.show_editor.clone() {
             if id.is_empty() {
                 app.open_new_editor();
@@ -1251,6 +1263,7 @@ impl App {
                 fake: true,
                 journal: None,
                 paused: false,
+                direct: None,
             });
             app.task_seq = 1;
         }
@@ -1286,6 +1299,7 @@ impl App {
                     fake: true,
                     journal: None,
                     paused: false,
+                    direct: None,
                 });
             }
             app.task_seq = 20 + args.fake_queue as u64;
@@ -1421,6 +1435,7 @@ impl App {
                     fake: true,
                     journal: None,
                     paused: false,
+                    direct: None,
                 });
             }
             if app.task_seq < 40 + args.fake_fail as u64 {
@@ -2582,16 +2597,28 @@ impl App {
                     resume::clear(&self.root, &t);
                 }
             }
+            let is_direct = self.dl[i].direct.is_some();
             match &res {
+                Ok(name) if is_direct => {
+                    self.status = format!("已从第三方地址拉取：{name}");
+                    self.toast = Some((format!("已添加 {name}"), Instant::now()));
+                    crate::log::info(format!("网络孤版拉取成功：{name}"));
+                }
                 Ok(name) => {
                     self.status = format!("已从 GitHub 导入：{name}");
                     self.toast = Some((format!("已导入 {name}"), Instant::now()));
                     crate::log::info(format!("GitHub 一键导入成功：{name}"));
                 }
                 Err(e) => {
-                    self.status = format!("GitHub 导入失败：{}", first_line(e));
-                    self.toast = Some((format!("导入失败：{}", first_line(e)), Instant::now()));
-                    crate::log::warn(format!("GitHub 一键导入失败：{e}"));
+                    if is_direct {
+                        self.status = format!("第三方包拉取失败：{}", first_line(e));
+                        self.toast = Some((format!("拉取失败：{}", first_line(e)), Instant::now()));
+                        crate::log::warn(format!("网络孤版拉取失败：{e}"));
+                    } else {
+                        self.status = format!("GitHub 导入失败：{}", first_line(e));
+                        self.toast = Some((format!("导入失败：{}", first_line(e)), Instant::now()));
+                        crate::log::warn(format!("GitHub 一键导入失败：{e}"));
+                    }
                 }
             }
         }
@@ -2944,6 +2971,7 @@ impl App {
         if !self.dl[pos].paused {
             return;
         }
+        let direct = self.dl[pos].direct.clone();
         let (repo, cat, asset, suffix, title) = match self.dl[pos].journal.clone() {
             Some(resume::Task::GhImport {
                 repo,
@@ -2958,6 +2986,13 @@ impl App {
             }
         };
         self.dl.remove(pos);
+        // v1.60：网络孤版任务直接按地址重起，不进 GitHub 队列
+        if let Some(url) = direct {
+            self.start_net_import(ctx, &url, &cat);
+            self.status = format!("继续下载：{title}（从断点接着下）");
+            crate::log::info(format!("继续已暂停的网络孤版拉取：{title}"));
+            return;
+        }
         self.spawn_gh_import_q(
             ctx,
             GhQueued {
@@ -2982,6 +3017,14 @@ impl App {
         };
         if let Some(t) = &self.dl[pos].journal {
             resume::clear(&self.root, t);
+        }
+        // v1.60：网络孤版的分片在 data/staging/net-*，清法不同
+        if let Some(url) = self.dl[pos].direct.clone() {
+            crate::netpkg::drop_partial(&self.root, &url);
+            self.dl.remove(pos);
+            self.status = format!("已取消并清理：{url}（分片已删）");
+            crate::log::info(format!("取消网络孤版拉取并清分片：{url}"));
+            return;
         }
         crate::ghimport::drop_partial_asset(&self.root, &repo, asset.as_deref());
         self.dl.remove(pos);
@@ -3447,6 +3490,70 @@ impl App {
         )
     }
 
+    /// v1.60：网络孤版——从一个第三方固定地址把整包拉下来并登记。
+    ///
+    /// 与 GitHub 导入共用同一个下载中心、同一个槽位闸门、同一套暂停/继续/取消；
+    /// 区别只有两处：worker 换成 `netpkg::fetch`，登记时写 `direct` 来源 + 大小基线。
+    fn start_net_import(&mut self, ctx: &egui::Context, url: &str, cat: &str) -> bool {
+        let url = url.trim().to_string();
+        if !crate::netpkg::looks_like_file(&url) {
+            self.status = "这不是一个软件包地址：要 http(s) 开头、以 .zip / .exe / .7z 结尾".into();
+            return false;
+        }
+        if let Some(name) = crate::netpkg::existing(&self.catalog, &url) {
+            self.status = format!("这个地址已经在库里了（{name}），不用再拉一次");
+            self.toast = Some((format!("已在库：{name}"), Instant::now()));
+            return false;
+        }
+        let root = self.root.clone();
+        let live = std::sync::Arc::new(ghimport::Live::new());
+        let live_w = live.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        // 续传记录沿用导入那一套：repo 字段放整条地址，重启后能凭它接着下
+        let journal = resume::Task::GhImport {
+            repo: url.clone(),
+            cat: cat.to_string(),
+            asset: None,
+            suffix: String::new(),
+        };
+        if let Err(e) = resume::save(&self.root, &journal) {
+            crate::log::warn(format!("写续传记录失败（本次下载不可续传）：{e}"));
+        }
+        let url_w = url.clone();
+        std::thread::spawn(move || {
+            let r = crate::netpkg::fetch(&url_w, &root, &[], &live_w);
+            let _ = tx.send(r);
+        });
+        let id = self.next_task_id();
+        let title = format!(
+            "{} · {}",
+            crate::netpkg::guess_name(&url),
+            crate::netpkg::host_of(&url)
+        );
+        self.dl.push(DlJob {
+            id,
+            repo: url.clone(),
+            title,
+            cat: cat.to_string(),
+            asset: Some(crate::netpkg::file_name(&url)),
+            live,
+            rx,
+            t0: Instant::now(),
+            prev: (Instant::now(), 0),
+            speed: 0.0,
+            done: None,
+            fake: false,
+            journal: Some(journal),
+            paused: false,
+            direct: Some(url.clone()),
+        });
+        self.show_dl = true;
+        self.status = format!("正在从 {} 拉取软件包…", crate::netpkg::host_of(&url));
+        crate::log::info(format!("网络孤版导入：{url}"));
+        ctx.request_repaint();
+        true
+    }
+
     /// v1.55：真正起线程——带上用户挑定的资产（`None` = 自动挑）。
     fn spawn_gh_import_q(&mut self, ctx: &egui::Context, q: GhQueued) -> bool {
         let want = q.want();
@@ -3505,6 +3612,7 @@ impl App {
             fake: false,
             journal: Some(journal),
             paused: false,
+            direct: None,
         });
         self.show_dl = true;
         self.status = format!("正在从 GitHub 拉取 {repo} …");
@@ -3521,7 +3629,15 @@ impl App {
         if self.readonly {
             return Err("只读模式，不能写入".to_string());
         }
-        let (id, name) = ghimport::add_imported(&self.root, &mut self.catalog, imp, cat_id)?;
+        // v1.60：网络孤版（第三方直链）带回了上游探测结果，登记成 direct 来源的包，
+        // 并把这次的大小当更新基线；GitHub 导入照旧走 add_imported
+        let is_net = imp.probe.is_some();
+        let url = imp.homepage.clone();
+        let (id, name) = if is_net {
+            crate::netpkg::add_imported(&self.root, &mut self.catalog, imp, cat_id, &url)?
+        } else {
+            ghimport::add_imported(&self.root, &mut self.catalog, imp, cat_id)?
+        };
         self.origin = Origin::Local;
         self.icons.clear();
         self.rebuild();
@@ -9692,7 +9808,7 @@ impl App {
                             .show(ui, |ui| {
                         let row_h = 26.0 * s;
 
-                        // v1.25：从 GitHub 一键导入。
+                        // v1.25：从 GitHub 一键导入；v1.60 兼收第三方固定地址的整包（网络孤版）。
                         // 只新建时出现（编辑已有包再"导入"会多出一个同 id 包，含义混乱）。
                         if ed.id.is_none() {
                             let pc = p;
@@ -9705,7 +9821,7 @@ impl App {
                                     ui.set_width(ui.available_width());
                                     ui.horizontal(|ui| {
                                         ui.label(
-                                            egui::RichText::new("从 GitHub 一键导入")
+                                            egui::RichText::new("从 GitHub 一键导入 / 第三方软件包url")
                                                 .size(theme::fs(12.5))
                                                 .strong()
                                                 .color(pc.text),
@@ -9747,6 +9863,15 @@ impl App {
                                         egui::RichText::new(
                                             "粘 GitHub 项目地址即可：自动挑 Windows 64 位包，下载不卡界面。\
                                              下面这些字段可以留空，导入后会按 release 自动填。",
+                                        )
+                                        .size(theme::fs(10.0))
+                                        .color(pc.muted),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "也可以填第三方网站给出的完整包地址（网络孤版），例：\
+                                             https://releases.landrop.app/landrop-v2-qt/LANDrop-latest-win.zip\
+                                             ——拉下来后按文件大小记基线，以后检查更新只比大小，变了才重新下。",
                                         )
                                         .size(theme::fs(10.0))
                                         .color(pc.muted),
@@ -10191,7 +10316,7 @@ impl App {
                                     // 新建时把「保存」和「拉取并新建」的分工写在旁边，
                                     // 省得以为两个按钮干同一件事
                                     let tail = if ed.id.is_none() {
-                                        "保存只登记本地包，不下载；填了 GitHub 地址就走「拉取并新建」"
+                                        "保存只登记本地包，不下载；填了 GitHub 或第三方包地址就走「拉取并新建」"
                                     } else {
                                         "每个程序都要有来源：GitHub 上游 / 随包更新 / 孤本说明"
                                     };
@@ -10253,8 +10378,15 @@ impl App {
                 .as_ref()
                 .map(|e| (e.gh_url.clone(), e.cat.clone()))
                 .unwrap_or_default();
-            // v1.55：先弹「下载清单」让用户挑版本，确认后才入队
-            self.begin_pick(ctx, &url, cat);
+            // v1.60：第三方整包地址没有"多个资产"可挑，直接入队；GitHub 仓库才弹下载清单
+            if crate::netpkg::looks_like_file(&url) {
+                if self.start_net_import(ctx, &url, &cat) {
+                    self.editor = None;
+                }
+            } else {
+                // v1.55：先弹「下载清单」让用户挑版本，确认后才入队
+                self.begin_pick(ctx, &url, cat);
+            }
             return;
         }
 
@@ -10273,8 +10405,15 @@ impl App {
                     .as_ref()
                     .map(|e| (e.gh_url.clone(), e.cat.clone()))
                     .unwrap_or_default();
-                // v1.55：同样先走「下载清单」
-                self.begin_pick(ctx, &url, cat);
+                // v1.60：直链同样直接拉取；GitHub 仓库仍先走「下载清单」
+                if crate::netpkg::looks_like_file(&url) {
+                    if self.start_net_import(ctx, &url, &cat) {
+                        self.editor = None;
+                    }
+                } else {
+                    // v1.55：同样先走「下载清单」
+                    self.begin_pick(ctx, &url, cat);
+                }
                 return;
             }
             self.save_editor();
@@ -11088,6 +11227,8 @@ impl App {
         type VarTask = (String, String, String, resume::AssetRef, Option<String>);
         // v1.55：一键导入允许同一仓库的多个资产各续一条，所以这里是列表不是 Option
         let mut gh: Vec<GhQueued> = Vec::new();
+        // v1.60：网络孤版（第三方直链）的续传队列
+        let mut nets: Vec<(String, String)> = Vec::new();
         let mut var: Option<VarTask> = None;
         let mut upd: Vec<String> = Vec::new();
         for t in tasks {
@@ -11098,6 +11239,11 @@ impl App {
                     asset,
                     suffix,
                 } => {
+                    // v1.60：网络孤版也借用这条记录（repo 里存整条地址），恢复时按地址重拉
+                    if crate::netpkg::looks_like_file(repo) {
+                        nets.push((repo.clone(), cat.clone()));
+                        continue;
+                    }
                     let dup = gh.iter().any(|g| g.repo == *repo && g.asset == *asset);
                     if dup {
                         crate::log::info(format!("同类任务已在续传，忽略：{}", t.label()));
@@ -11145,6 +11291,12 @@ impl App {
             let label = q.repo.clone();
             if self.start_gh_import_asset(ctx, &url, q.cat, q.asset, q.suffix) {
                 done.push(format!("导入 {label}"));
+            }
+        }
+        for (url, cat) in nets.clone() {
+            let label = crate::netpkg::guess_name(&url);
+            if self.start_net_import(ctx, &url, &cat) {
+                done.push(format!("拉取 {label}"));
             }
         }
         if let Some((pkg_id, name, dir, asset, backup)) = var {

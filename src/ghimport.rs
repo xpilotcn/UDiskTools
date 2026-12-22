@@ -326,6 +326,8 @@ pub struct Imported {
     pub staging: PathBuf,
     /// 相对 staging 的 exe 路径（正斜杠）
     pub exe_rel: String,
+    /// v1.60：网络孤版带回来的上游探测结果（大小 / ETag）；GitHub 导入恒为 None
+    pub probe: Option<crate::direct::Probe>,
 }
 
 /// 从用户粘贴的内容里认出 `owner/repo`。
@@ -437,7 +439,11 @@ pub fn pick_windows(rel: &fetch::Release) -> Option<&fetch::Asset> {
 /// 与 `fetch::locate_exe` 的区别：那个要求"文件名精确匹配或全目录只有一个 exe"，
 /// 一键导入拿不到上游 exe 名，所以这里按**体积最大**猜主程序（工具类程序基本都是这样），
 /// 并排除 uninstall / setup / update / crash 这类辅助程序。
-fn pick_main_exe(dir: &Path) -> Option<PathBuf> {
+///
+/// v1.60：第三方整包（如 LANDrop）常把 `VC_redist.x64.exe`、`dxsetup.exe` 一起打进去，
+/// 它们体积往往比主程序还大——只按体积挑会挑到运行库安装器。所以这类"装依赖的 exe"
+/// 一律拉黑，剩下再按体积挑。
+pub(crate) fn pick_main_exe(dir: &Path) -> Option<PathBuf> {
     let mut all: Vec<PathBuf> = Vec::new();
     collect_exes(dir, 0, &mut all);
     let bad = |p: &Path| {
@@ -446,7 +452,23 @@ fn pick_main_exe(dir: &Path) -> Option<PathBuf> {
             .map(|s| s.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
         [
-            "unins", "setup", "install", "update", "crash", "helper", "elevate",
+            "unins",
+            "setup",
+            "install",
+            "update",
+            "crash",
+            "helper",
+            "elevate",
+            // 运行库 / 依赖安装器（第三方整包常把它们一起打进来，体积还比主程序大）
+            "vc_redist",
+            "vcredist",
+            "redist",
+            "dxsetup",
+            "directx",
+            "dotnet",
+            "ndp4",
+            "oalinst",
+            "touchup",
         ]
         .iter()
         .any(|k| n.contains(k))
@@ -790,6 +812,7 @@ pub fn run_with(
         asset: asset.name.clone(),
         staging: stage,
         exe_rel,
+        probe: None,
     };
     live.set(Phase::Unpack, total, total, "已解压，等待登记".to_string());
     Ok(imported)
@@ -1144,6 +1167,25 @@ mod tests {
         let (i, why) = suggest(&only, &oc, Some("requires admin"));
         assert_eq!(oc[i].form_label(), "便携版");
         assert!(why.contains("只提供"), "why={why}");
+    }
+
+    /// v1.60：第三方整包里常把运行库安装器一起打进去，体积比主程序还大——
+    /// 挑主程序时必须把这类"装依赖的 exe"排除掉
+    #[test]
+    fn pick_main_exe_skips_redistributables() {
+        let dir = std::env::temp_dir().join(format!("udt-pick-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let inner = dir.join("LANDrop");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(inner.join("LANDrop.exe"), vec![0u8; 1024]).unwrap();
+        std::fs::write(inner.join("VC_redist.x64.exe"), vec![0u8; 8192]).unwrap();
+        std::fs::write(inner.join("unins000.exe"), vec![0u8; 4096]).unwrap();
+        let got = pick_main_exe(&dir).unwrap();
+        assert_eq!(
+            got.file_name().unwrap().to_string_lossy().to_lowercase(),
+            "landrop.exe"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// v1.55：同一仓库不同资产的 staging 键必须分开，否则互相删目录

@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.86%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.89%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **带上 U 盘，双击 `UDiskTools.exe` 和一份你收集多年的软件清单（可选），就能在任何一台新 PC 上还原你积攒多年的一整套 Windows 工具。**
@@ -19,7 +19,11 @@ UDiskTools 是一个 Rust 开发的高效的 U盘便携软件集合管理器：�
 
 不用再去网页翻"到底哪个才是 Windows 版、哪个是源码包"。
 
-### 二、一手实时更新
+### 二、官网直链也能一键收进来（网络孤版）
+
+有些软件只在自己的网站发整包，没有 GitHub 项目。新建软件包时把**完整下载地址**粘进同一个输入框（例如 \https://releases.landrop.app/landrop-v2-qt/LANDrop-latest-win.zip\），它会下载、解压、认出主程序、建成条目，并把这次的**文件大小**记成更新基线。以后检查更新时它只比对这个地址上的文件大小（不下载整包），大小变了才判定上游更新并重新拉取。
+
+### 三、一手实时更新
 
 点「软件库更新」，多线程同时去查每个软件的上游最新版本，列出「本地版本 → 上游版本」的差异；有上游来源的才查，孤本自动跳过。
 
@@ -27,7 +31,7 @@ UDiskTools 是一个 Rust 开发的高效的 U盘便携软件集合管理器：�
 - 下载走**镜像测速换源**（每 10 秒结一次速度账，慢了自动换下一个镜像），带**断点续传**，程序被关掉下次启动接着下
 - 默认同时下 3 个（设置里 1~5 可调），失败可单独重试
 
-### 三、软件分类管理
+### 四、软件分类管理
 
 一个软件包 = 一个目录 + 清单里一条记录，分类是自己定的：新增、重命名、排序、删除，目录名与分类解耦。
 

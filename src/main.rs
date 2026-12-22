@@ -20,6 +20,7 @@ mod log;
 mod md;
 mod model;
 mod net;
+mod netpkg;
 mod picker;
 mod picks;
 mod pinyin;
@@ -191,6 +192,9 @@ fn main() -> eframe::Result {
             "  --gh-add URL      一键导入并登记：[--gh-cat ID] 指定分类，默认落 cat_other（与界面同一份落盘逻辑）"
         );
         println!(
+            "  --net-add URL     从第三方固定地址拉整包并登记：[--net-cat ID] 指定分类；登记时把文件大小写进基线，此后只比大小"
+        );
+        println!(
             "  --import-list FILE  从本地 json 导入软件包清单（只补缺、不动已有条目；换新电脑的离线路径）"
         );
         println!(
@@ -209,6 +213,9 @@ fn main() -> eframe::Result {
         println!("  --show-settings   启动即打开设置面板（文档截图用）");
         println!("  --show-editor [ID]  启动即打开包编辑器：不带 ID = 新建，带 ID = 编辑该包");
         println!("  --show-pick URL     启动即打开「下载清单」（会真查一次 GitHub，截图/自测用）");
+        println!(
+            "  --net-demo URL      启动即跑一次网络孤版拉取并打开下载中心（会真联网下整包，截图/自测用）"
+        );
         println!("  --show-detail ID    启动即打开该包的右侧详情抽屉（FR-05.21）");
         println!(
             "  --show-doc ID       同上，并立刻展开完整说明（截图 / 自测用；正常是手动点按钮）"
@@ -265,6 +272,8 @@ fn main() -> eframe::Result {
     let mut show_editor: Option<String> = None;
     // v1.55：启动即打开「下载清单」弹窗（截图 / 自测）
     let mut show_pick: Option<String> = None;
+    // v1.60：启动即跑一次网络孤版拉取（截图 / 自测，会真联网）
+    let mut net_demo: Option<String> = None;
     let mut fake_apply = 0usize;
     let mut fake_upd = 0usize;
     let mut show_lib = false;
@@ -283,6 +292,9 @@ fn main() -> eframe::Result {
     // v1.25：拉取 + 落盘 + 登记（批量补包 / 回归验证）
     let mut gh_add: Option<String> = None;
     let mut gh_cat = "cat_other".to_string();
+    // v1.60：第三方固定地址整包导入（网络孤版）+ 落哪个分类
+    let mut net_add: Option<String> = None;
+    let mut net_cat = "cat_other".to_string();
     // v1.52 迁移：从本地 json 导入软件包清单（离线搬运整库）
     let mut import_list: Option<String> = None;
     // v1.52 迁移：从云端（默认源）拉清单并只登记
@@ -329,6 +341,17 @@ fn main() -> eframe::Result {
             }
             "--gh-add" => {
                 gh_add = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--net-add" => {
+                net_add = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--net-cat" => {
+                net_cat = args
+                    .get(i + 1)
+                    .cloned()
+                    .unwrap_or_else(|| "cat_other".to_string());
                 i += 2;
             }
             "--import-list" => {
@@ -586,6 +609,15 @@ fn main() -> eframe::Result {
                     i += 1;
                 }
             }
+            // v1.60：启动即跑一次网络孤版拉取（截图 / 自测用，会真联网下整包）
+            "--net-demo" => {
+                if let Some(v) = args.get(i + 1) {
+                    net_demo = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             "--shot-frame" => {
                 shot_frame = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(6);
                 i += 2;
@@ -611,6 +643,7 @@ fn main() -> eframe::Result {
         || delete_id.is_some()
         || apply_update
         || gh_add.is_some()
+        || net_add.is_some()
         || import_list.is_some()
         || pull_list
         || (bench == 0
@@ -737,6 +770,7 @@ fn main() -> eframe::Result {
     if (delete_id.is_some()
         || apply_update
         || gh_add.is_some()
+        || net_add.is_some()
         || import_list.is_some()
         || pull_list)
         && !root_writable(&root)
@@ -776,6 +810,11 @@ fn main() -> eframe::Result {
     }
     if let Some(url) = gh_add {
         let code = run_gh_add(&root, &url, &gh_cat, &prefs);
+        std::process::exit(code);
+    }
+    // v1.60：第三方固定地址整包导入（网络孤版）
+    if let Some(url) = net_add {
+        let code = run_net_add(&root, &url, &net_cat, &prefs);
         std::process::exit(code);
     }
     // v1.52 迁移：清单搬运（本地文件 / 云端拉取）
@@ -869,6 +908,7 @@ fn main() -> eframe::Result {
                 show_settings,
                 show_editor,
                 show_pick,
+                net_demo,
                 fake_apply,
                 fake_upd,
                 show_lib,
@@ -1284,6 +1324,48 @@ fn run_gh_add(root: &std::path::Path, input: &str, cat: &str, prefs: &settings::
         }
         Err(e) => {
             println!("[gh] 登记失败：{e}");
+            1
+        }
+    }
+}
+
+/// v1.60：`--net-add URL [--net-cat ID]` —— 网络孤版（第三方直链）的完整通道。
+///
+/// 与界面上的"拉取并新建"共用 `netpkg::fetch` + `netpkg::add_imported`；
+/// 登记后会把这次的文件大小写进 `appsource.json` 当更新基线（以后只比大小）。
+fn run_net_add(root: &std::path::Path, url: &str, cat: &str, prefs: &settings::Settings) -> i32 {
+    if !netpkg::looks_like_file(url) {
+        println!("这不是软件包地址：要 http(s) 开头、以 .zip / .exe / .7z 等结尾");
+        return 2;
+    }
+    println!(
+        "[net] {}（{}）：探测大小…",
+        netpkg::guess_name(url),
+        netpkg::host_of(url)
+    );
+    // 同一地址已经登记过就别再下一遍（与界面上的查重一致）
+    let (mut cat_json, _origin, _warn) = model::Catalog::load(root);
+    if let Some(name) = netpkg::existing(&cat_json, url) {
+        println!("[net] 已在库：{name}（同一地址不会重复拉取）");
+        return 0;
+    }
+    let live = ghimport::Live::new();
+    let imp = match netpkg::fetch(url, root, &prefs.mirrors, &live) {
+        Ok(imp) => imp,
+        Err(e) => {
+            println!("[net] 失败：{e}");
+            return 1;
+        }
+    };
+    let size = imp.probe.as_ref().map(|p| p.len).unwrap_or(0);
+    println!("[net] 主程序：{}（{} 字节）", imp.exe_rel, size);
+    match netpkg::add_imported(root, &mut cat_json, imp, cat, url) {
+        Ok((id, name)) => {
+            println!("[net] 已登记：{id}（{name}）→ 分类 {cat}，基线大小 {size}");
+            0
+        }
+        Err(e) => {
+            println!("[net] 登记失败：{e}");
             1
         }
     }
