@@ -2976,17 +2976,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(8.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(theme::fs(13.0))
-                                                    .color(p.muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("关闭")
-                                        .clicked()
+                                    if close_x(ui, p, "关闭").clicked()
                                     {
                                         open = false;
                                     }
@@ -3687,17 +3677,7 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(theme::fs(13.0))
-                                                    .color(p.muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("收起面板（任务继续跑，点右上角下载按钮再看）")
-                                        .clicked()
+                                    if close_x(ui, p, "收起面板（任务继续跑，点右上角下载按钮再看）").clicked()
                                     {
                                         close = true;
                                     }
@@ -6229,14 +6209,9 @@ impl App {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     // FR-03.1：新建分类（右键分类项也能改名/排序/删除）
-                    if ui
-                        .add(
-                            egui::Button::new(egui::RichText::new("+").size(theme::fs(13.0)))
-                                .frame(false),
-                        )
-                        .on_hover_text("新建分类")
-                        .clicked()
-                    {
+                    // v1.48：从 `frame(false)` 的 "+" 字换成带浅底的方形 chip——原来和右侧
+                    // 计数挤在一起、几乎没有"可点"的样子，实际热区才十来个像素。
+                    if plus_chip(ui, pal_, "新建分类").clicked() {
                         cat_act = Some(CatAct::New);
                     }
                     ui.label(
@@ -7220,18 +7195,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(10.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(theme::fs(13.0))
-                                                    .color(p.muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("关闭")
-                                        .clicked()
-                                    {
+                                    if close_x(ui, p, "关闭").clicked() {
                                         cancel = true;
                                     }
                                 },
@@ -7482,17 +7446,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(10.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(theme::fs(13.0))
-                                                    .color(p.muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("关闭")
-                                        .clicked()
+                                    if close_x(ui, p, "关闭").clicked()
                                     {
                                         cancel = true;
                                     }
@@ -7743,46 +7697,40 @@ impl App {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("+ 浏览 exe")
-                                                            .size(theme::fs(10.5)),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
+                                            if link_chip(
+                                                ui,
+                                                p,
+                                                egui::RichText::new("+ 浏览 exe")
+                                                    .size(theme::fs(10.5)),
+                                                "挑本机的一个 exe 加进这个包",
+                                            )
+                                            .clicked()
                                             {
                                                 want_pick = true;
                                             }
-                                            if ui
-                                                .add(
-                                                    egui::Button::new(
-                                                        egui::RichText::new("+ 手填一行")
-                                                            .size(theme::fs(10.5)),
-                                                    )
-                                                    .frame(false),
-                                                )
-                                                .clicked()
+                                            if link_chip(
+                                                ui,
+                                                p,
+                                                egui::RichText::new("+ 手填一行")
+                                                    .size(theme::fs(10.5)),
+                                                "自己填程序名与路径",
+                                            )
+                                            .clicked()
                                             {
                                                 add_blank = true;
                                             }
                                             if !scan_candidates.is_empty()
-                                                && ui
-                                                    .add(
-                                                        egui::Button::new(
-                                                            egui::RichText::new(format!(
-                                                                "扫描目录（{} 个未登记）",
-                                                                scan_candidates.len()
-                                                            ))
-                                                            .size(theme::fs(10.5)),
-                                                        )
-                                                        .frame(false),
-                                                    )
-                                                    .on_hover_text(
-                                                        "把包目录里还没登记的 exe 一次加进来",
-                                                    )
-                                                    .clicked()
+                                                && link_chip(
+                                                    ui,
+                                                    p,
+                                                    egui::RichText::new(format!(
+                                                        "扫描目录（{} 个未登记）",
+                                                        scan_candidates.len()
+                                                    ))
+                                                    .size(theme::fs(10.5)),
+                                                    "把包目录里还没登记的 exe 一次加进来",
+                                                )
+                                                .clicked()
                                             {
                                                 apply_scan = true;
                                             }
@@ -7943,7 +7891,8 @@ impl App {
                                                                     .size(theme::fs(10.5))
                                                                     .color(p.warn),
                                                             )
-                                                            .frame(false),
+                                                            .frame(false)
+                                                            .min_size(egui::vec2(0.0, 22.0 * theme::scale())),
                                                         )
                                                         .clicked()
                                                     {
@@ -9188,18 +9137,7 @@ impl App {
                     .color(p.text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            egui::RichText::new("×")
-                                .size(theme::fs(13.0))
-                                .color(p.muted),
-                        )
-                        .frame(false),
-                    )
-                    .on_hover_text("关闭详情（本次会话不再自动弹出）")
-                    .clicked()
-                {
+                if close_x(ui, p, "关闭详情（本次会话不再自动弹出）").clicked() {
                     close = true;
                 }
             });
@@ -10008,17 +9946,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(10.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(theme::fs(13.0))
-                                                    .color(p.muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("关闭")
-                                        .clicked()
+                                    if close_x(ui, p, "关闭").clicked()
                                     {
                                         open = false;
                                     }
@@ -10637,17 +10565,7 @@ impl App {
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
                                     ui.add_space(10.0);
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                egui::RichText::new("×")
-                                                    .size(theme::fs(13.0))
-                                                    .color(p.muted),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .on_hover_text("关闭")
-                                        .clicked()
+                                    if close_x(ui, p, "关闭").clicked()
                                     {
                                         close = true;
                                     }
@@ -11262,34 +11180,39 @@ enum Glyph {
     Compare,
 }
 
-/// 顶栏图标按钮：26×26 热区，图标纯几何绘制（不依赖字体里有没有符号字形）
+/// 顶栏图标按钮：v1.48 起热区 32×32（`theme::HIT_ICON`），图标半尺寸 8 px 并全部随界面
+/// 缩放——原来是 26 箱配 5 px 图标，150% 字号下字体变大、图标不变，看着更小更难点。
+/// 图仍然纯几何绘制（不依赖字体里有没有符号字形）。
 fn glyph_button(ui: &mut egui::Ui, p: theme::Palette, kind: Glyph, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(26.0, 26.0), Sense::click());
+    let z = theme::scale();
+    let side = theme::hit(theme::HIT_ICON);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());
     let bg = if resp.hovered() { p.hover } else { p.canvas };
     if resp.hovered() {
-        ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
+        ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
     }
     let c = if resp.hovered() { p.text } else { p.text2 };
     let painter = ui.painter();
     let ctr = rect.center();
-    let st = Stroke::new(1.5, c);
+    let r = side * 0.25;
+    let st = Stroke::new(1.6 * z, c);
     match kind {
         Glyph::Refresh => {
             // 3/4 圆弧 + 箭头
-            let r = 5.2;
+            let rr = r * 0.72;
             let mut pts = Vec::new();
             let mut a = 0.6f32;
             while a < 5.6 {
-                pts.push(egui::pos2(ctr.x + r * a.cos(), ctr.y + r * a.sin()));
+                pts.push(egui::pos2(ctr.x + rr * a.cos(), ctr.y + rr * a.sin()));
                 a += 0.25;
             }
             painter.add(egui::Shape::line(pts, st));
-            let tip_pt = egui::pos2(ctr.x + r * 0.6f32.cos(), ctr.y + r * 0.6f32.sin());
+            let tip_pt = egui::pos2(ctr.x + rr * 0.6f32.cos(), ctr.y + rr * 0.6f32.sin());
             painter.add(egui::Shape::convex_polygon(
                 vec![
-                    tip_pt + egui::vec2(-2.6, 1.8),
-                    tip_pt + egui::vec2(2.6, 1.4),
-                    tip_pt + egui::vec2(-0.4, -1.4),
+                    tip_pt + egui::vec2(-3.2, 2.2) * z,
+                    tip_pt + egui::vec2(3.2, 1.7) * z,
+                    tip_pt + egui::vec2(-0.5, -1.7) * z,
                 ],
                 c,
                 Stroke::NONE,
@@ -11297,57 +11220,67 @@ fn glyph_button(ui: &mut egui::Ui, p: theme::Palette, kind: Glyph, tip: &str) ->
         }
         Glyph::Settings => {
             // 滑块风格：两条槽 + 两个把手（比齿轮更好画、缩放也稳）
-            let xs = ctr.x - 5.0;
-            let xe = ctr.x + 5.0;
-            for (y, knob) in [(-3.4f32, 1.6f32), (3.4, -1.8)] {
+            let xs = ctr.x - r * 0.78;
+            let xe = ctr.x + r * 0.78;
+            for (dy, knob) in [(-0.42f32, 0.30f32), (0.42, -0.34)] {
+                let y = ctr.y + r * dy;
                 painter.line_segment(
-                    [egui::pos2(xs, ctr.y + y), egui::pos2(xe, ctr.y + y)],
-                    Stroke::new(1.4, c),
+                    [egui::pos2(xs, y), egui::pos2(xe, y)],
+                    Stroke::new(1.5 * z, c),
                 );
-                painter.circle_filled(egui::pos2(ctr.x + knob, ctr.y + y), 2.1, bg);
-                painter.circle_stroke(
-                    egui::pos2(ctr.x + knob, ctr.y + y),
-                    2.1,
-                    Stroke::new(1.4, c),
-                );
+                let kx = ctr.x + r * knob;
+                painter.circle_filled(egui::pos2(kx, y), 2.9 * z, bg);
+                painter.circle_stroke(egui::pos2(kx, y), 2.9 * z, Stroke::new(1.5 * z, c));
             }
         }
         Glyph::Plus => {
             painter.line_segment(
-                [ctr - egui::vec2(5.0, 0.0), ctr + egui::vec2(5.0, 0.0)],
-                Stroke::new(1.6, c),
+                [
+                    ctr - egui::vec2(r * 0.80, 0.0),
+                    ctr + egui::vec2(r * 0.80, 0.0),
+                ],
+                Stroke::new(1.8 * z, c),
             );
             painter.line_segment(
-                [ctr - egui::vec2(0.0, 5.0), ctr + egui::vec2(0.0, 5.0)],
-                Stroke::new(1.6, c),
+                [
+                    ctr - egui::vec2(0.0, r * 0.80),
+                    ctr + egui::vec2(0.0, r * 0.80),
+                ],
+                Stroke::new(1.8 * z, c),
             );
         }
         Glyph::Theme => {
             if p.dark {
                 // 月亮：实心圆挖一个偏心的背景色圆
-                painter.circle_filled(ctr - egui::vec2(1.0, 0.6), 5.4, c);
-                painter.circle_filled(ctr + egui::vec2(2.0, -2.2), 4.9, bg);
+                painter.circle_filled(ctr - egui::vec2(0.10, 0.06) * r, r * 0.88, c);
+                painter.circle_filled(ctr + egui::vec2(0.34, -0.34) * r, r * 0.80, bg);
             } else {
                 // 太阳：小圆 + 八条射线
-                painter.circle_stroke(ctr, 3.2, Stroke::new(1.4, c));
+                painter.circle_stroke(ctr, r * 0.48, Stroke::new(1.5 * z, c));
                 for i in 0..8 {
                     let a = i as f32 * std::f32::consts::FRAC_PI_4;
                     let d = egui::vec2(a.cos(), a.sin());
-                    painter.line_segment([ctr + d * 5.0, ctr + d * 6.8], Stroke::new(1.4, c));
+                    painter.line_segment(
+                        [ctr + d * r * 0.74, ctr + d * r * 1.0],
+                        Stroke::new(1.5 * z, c),
+                    );
                 }
             }
         }
         Glyph::Compare => {
             // 上下双向箭头：两块盘互换内容的意思
-            for (dx, dir) in [(-3.6f32, 1.0f32), (3.6, -1.0)] {
-                let x = ctr.x + dx;
-                let (y0, y1) = (ctr.y - 4.6, ctr.y + 4.6);
-                painter.line_segment([egui::pos2(x, y0), egui::pos2(x, y1)], Stroke::new(1.5, c));
+            for (dx, dir) in [(-0.44f32, 1.0f32), (0.44, -1.0)] {
+                let x = ctr.x + r * dx;
+                let (y0, y1) = (ctr.y - r * 0.78, ctr.y + r * 0.78);
+                painter.line_segment(
+                    [egui::pos2(x, y0), egui::pos2(x, y1)],
+                    Stroke::new(1.6 * z, c),
+                );
                 let head = if dir > 0.0 { y1 } else { y0 };
                 painter.add(egui::Shape::convex_polygon(
                     vec![
-                        egui::pos2(x - 2.6, head - dir * 2.6),
-                        egui::pos2(x + 2.6, head - dir * 2.6),
+                        egui::pos2(x - 3.2 * z, head - dir * 3.2 * z),
+                        egui::pos2(x + 3.2 * z, head - dir * 3.2 * z),
                         egui::pos2(x, head),
                     ],
                     c,
@@ -11357,6 +11290,97 @@ fn glyph_button(ui: &mut egui::Ui, p: theme::Palette, kind: Glyph, tip: &str) ->
         }
     }
     resp.on_hover_text(tip)
+}
+
+// ---- v1.48：两个通用的小控件，替换掉散落各处的 `frame(false)` 裸文字 ----
+
+/// 统一的「关闭」按钮（面板 / 抽屉 / 弹窗标题栏右上角）。
+///
+/// v1.47 及以前这 7 处都是 `Button::new("×").frame(false)`：字号 13，热区只有
+/// 十来个像素高，鼠标稍偏就点空；而且没有任何悬停反馈，看不出是个按钮。
+/// 这里给 `HIT_CLOSE` 30×30×缩放 的方形热区，悬停出灰底、图标由灰转白，
+/// "×" 用几何描线画（不受字体影响，粗细与大小可控）。
+fn close_x(ui: &mut egui::Ui, p: theme::Palette, tip: &str) -> egui::Response {
+    let side = theme::hit(theme::HIT_CLOSE);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(8), p.hover);
+        }
+        let c = if resp.hovered() { p.text } else { p.muted };
+        paint_glyph(ui.painter(), rect.center(), side * 0.26, Icon::Close, c);
+    }
+    resp.on_hover_text(tip)
+}
+
+/// 行内「新建」小方块（侧栏里"软件分类 + "那种）。
+///
+/// 原来是 `frame(false)` 的 "+" 字，和右侧计数挤在同一行，既小又没有"可点"的样子。
+/// 现在固定 `HIT_CHIP` 26×26×缩放，浅底 + 绿色加号，悬停加绿边——一眼能看出能点。
+fn plus_chip(ui: &mut egui::Ui, p: theme::Palette, tip: &str) -> egui::Response {
+    let side = theme::hit(theme::HIT_CHIP);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let z = theme::scale();
+        let r = CornerRadius::same(7);
+        let bg = if resp.hovered() {
+            p.accent_weak
+        } else {
+            p.inner
+        };
+        ui.painter().rect_filled(rect, r, bg);
+        if resp.hovered() {
+            ui.painter().rect_stroke(
+                rect,
+                r,
+                Stroke::new(1.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+        let c = if resp.hovered() {
+            p.accent_dark
+        } else {
+            p.accent
+        };
+        let arm = side * 0.24;
+        let st = Stroke::new((1.9 * z).clamp(1.5 * z, 2.4 * z), c);
+        ui.painter().line_segment(
+            [
+                rect.center() - egui::vec2(arm, 0.0),
+                rect.center() + egui::vec2(arm, 0.0),
+            ],
+            st,
+        );
+        ui.painter().line_segment(
+            [
+                rect.center() - egui::vec2(0.0, arm),
+                rect.center() + egui::vec2(0.0, arm),
+            ],
+            st,
+        );
+    }
+    resp.on_hover_text(tip)
+}
+
+/// 行内次要动作：浅底小方块（v1.48）。
+///
+/// 编辑器里「+ 浏览 exe / + 手填一行 / 扫描目录」原来是 `frame(false)` 纯文字，
+/// 字号 10.5 混在一堆灰说明里，根本看不出能点。给一层 `inner` 底 + 6 px 圆角，
+/// 热区固定不低于 22 px（随界面缩放），既保持"轻"又不至于点不中。
+fn link_chip(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    text: egui::RichText,
+    tip: &str,
+) -> egui::Response {
+    ui.add(
+        egui::Button::new(text)
+            .fill(p.inner)
+            .corner_radius(CornerRadius::same(6))
+            .min_size(egui::vec2(0.0, 22.0 * theme::scale())),
+    )
+    .on_hover_text(tip)
 }
 
 // ================================================================ v1.37 视觉控件
@@ -11400,7 +11424,10 @@ fn thin_bar(ui: &mut egui::Ui, p: theme::Palette, frac: f32, fill: Color32) {
 
 /// 把图标画在 `ctr` 为中心、半尺寸 `r` 的位置
 fn paint_glyph(painter: &egui::Painter, ctr: egui::Pos2, r: f32, kind: Icon, c: Color32) {
-    let st = Stroke::new((r * 0.17).clamp(1.1, 1.9), c);
+    // v1.48：线宽也跟着界面缩放走。原来固定 clamp(1.1, 1.9)，150% 字号下图标变大
+    // 但描边还是 1.1 px，看着"虚"；下限跟着 `scale` 抬，上限也放开一点。
+    let z = theme::scale();
+    let st = Stroke::new((r * 0.17).clamp(1.1 * z, 2.4 * z), c);
     match kind {
         Icon::Play => {
             painter.add(egui::Shape::convex_polygon(
