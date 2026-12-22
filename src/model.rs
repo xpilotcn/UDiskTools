@@ -259,7 +259,11 @@ impl Catalog {
         let bytes = serde_json::to_vec_pretty(&me).map_err(|e| format!("序列化清单失败：{e}"))?;
         std::fs::write(&tmp, bytes).map_err(|e| format!("写临时文件失败：{e}"))?;
         // 备份旧版（复制而非重命名：重命名会让"写 tmp 成功但 rename 失败"时主文件消失）
-        if target.exists() {
+        // v1.57：只有"旧主文件能解析"才刷新备份。主文件已损坏时（load 刚用 .bak 顶上），
+        // 若照旧把它复制成 .bak，等于用坏内容把唯一可用的备份覆盖掉，下次就真没得救了。
+        if let Ok(old) = std::fs::read(&target)
+            && serde_json::from_slice::<Catalog>(&old).is_ok()
+        {
             let _ = std::fs::copy(&target, dir.join("catalog.json.bak"));
         }
         std::fs::rename(&tmp, &target).map_err(|e| format!("替换 catalog.json 失败：{e}"))?;
@@ -585,6 +589,32 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().starts_with("catalog.bad-"))
             .count();
         assert_eq!(bads, 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn save_keeps_good_backup_when_main_is_corrupt() {
+        // v1.57 回归：坏主文件被自愈之后又发生一次保存，
+        // 不能把坏内容复制成 .bak——否则唯一能救命的备份就没了。
+        let root = tmp_root("bak2");
+        let mut c = Catalog::empty_with_categories();
+        c.packages.push(Package {
+            id: "p1".to_string(),
+            name: "包一".to_string(),
+            ..Default::default()
+        });
+        c.save(&root).unwrap();
+        c.save(&root).unwrap(); // .bak = 1 个包
+        std::fs::write(root.join("data").join("catalog.json"), b"{ broken").unwrap();
+
+        let (mut got, _, _) = Catalog::load(&root);
+        assert_eq!(got.packages.len(), 1);
+        got.packages[0].name = "包一（改）".to_string();
+        got.save(&root).unwrap();
+
+        let bak = std::fs::read(root.join("data").join("catalog.json.bak")).unwrap();
+        let parsed: Catalog = serde_json::from_slice(&bak).expect("备份必须仍是合法清单");
+        assert_eq!(parsed.packages.len(), 1);
         let _ = std::fs::remove_dir_all(&root);
     }
 

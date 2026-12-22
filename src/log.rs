@@ -151,6 +151,13 @@ pub fn install_panic_hook() {
             .map(|s| (*s).to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
             .unwrap_or_else(|| "未知 panic".to_string());
+        // v1.57：命令行输出接到"已经被上游关掉"的管道时（`| head`、`| Select-Object -First N`），
+        // println! 会 panic「failed printing to stdout（os error 232）」。这不是程序出错，
+        // 静默收工即可，别弹崩溃窗把后续自动化挡住。
+        if msg.contains("failed printing to stdout") || msg.contains("failed printing to stderr") {
+            write("INFO", "stdout 管道已关闭，命令行输出提前结束");
+            std::process::exit(0);
+        }
         write("PANIC", &format!("{msg} @ {loc}"));
         crash_dump(&format!("{msg}\n{loc}"));
         #[cfg(windows)]

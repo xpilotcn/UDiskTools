@@ -1,6 +1,6 @@
 [package]
 name = "udisktools"
-version = "1.56.0"
+version = "1.57.0"
 edition = "2024"
 
 [dependencies]
