@@ -221,6 +221,9 @@ fn main() -> eframe::Result {
         println!("  --fake-apply N      假装更新进行中（N 个包，截图/自测用，不写盘）");
         println!("  --fake-upd N        假装检查出 N 个包可更新（截图/自测用，不联网）");
         println!("  --fake-updjob N     假装一条软件库更新任务下到 N%（截图/自测用，不联网）");
+        println!(
+            "  --fake-updbatch     假装一批 3 条更新任务（1 在跑 / 1 暂停 / 1 总量未知，截图用）"
+        );
         println!("  同一数据目录只允许一个会写盘的实例（重复启动退出码 4，并把已有窗口切到前台）");
         println!("  --shot-frame N    --shot 在第 N 帧截图（默认 6，需要等网络时可调大）");
         return Ok(());
@@ -298,6 +301,7 @@ fn main() -> eframe::Result {
     let mut fake_dl = 0u8;
     // v1.58：假装一条软件库更新任务下到 N%（目检下载中心进度条）
     let mut fake_updjob = 0u8;
+    let mut fake_updbatch = false;
     let mut show_dl = false;
 
     let mut i = 0;
@@ -505,6 +509,11 @@ fn main() -> eframe::Result {
             "--fake-updjob" => {
                 fake_updjob = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(42);
                 i += 2;
+            }
+            // 仅用于截图/自测：假装一批更新任务，用来看批量总进度条与逐项暂停按钮
+            "--fake-updbatch" => {
+                fake_updbatch = true;
+                i += 1;
             }
 
             "--show-detail" => {
@@ -875,6 +884,7 @@ fn main() -> eframe::Result {
                 shot_frame,
                 dpi,
                 fake_dl,
+                fake_updbatch,
                 fake_updjob,
                 show_dl,
                 persist_prefs: bench == 0,

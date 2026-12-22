@@ -323,6 +323,8 @@ pub struct LaunchArgs {
     pub fake_dl: u8,
     /// v1.58：假"软件库更新"任务进度百分比（截图/自测用，验证下载中心进度条，不联网不写盘）
     pub fake_updjob: u8,
+    /// v1.59：假"一批更新任务"（3 条：在跑/暂停/总量未知，截图用来看批量总进度与逐项按钮）
+    pub fake_updbatch: bool,
     /// v1.25：启动即打开下载进度窗口（截图/自测用）
     pub show_dl: bool,
     /// --bench 时不写 settings.json，避免污染真实偏好
@@ -696,6 +698,9 @@ struct UpdJob {
     /// `Some(Ok(文案))` / `Some(Err(原因))`，None = 还在跑
     done: Option<Result<String, String>>,
     journal: Option<resume::Task>,
+    /// v1.59：已暂停。线程在下一个数据块处停手退出，分片留在 staging，
+    /// 「继续」时按 Range 从断点接着下；暂停期间不占并发槽。
+    paused: bool,
 }
 
 /// v1.45：还没轮到的任务（等槽位）。
@@ -1317,9 +1322,68 @@ impl App {
                 speed: 4_100_000.0,
                 done: None,
                 journal: None,
+                paused: false,
             });
             app.task_seq = 31;
             app.show_dl = true;
+        }
+        // v1.59：假的一批更新任务，用来看"批量总进度条"和逐项的暂停/取消按钮
+        if args.fake_updbatch {
+            // 用真实包 id（前 3 个），这样配合 --fake-upd 3 能在「软件库更新」面板里
+            // 看到这一包自己的进度条与暂停/取消按钮
+            let pkg_ids: Vec<String> = app
+                .catalog
+                .packages
+                .iter()
+                .take(3)
+                .map(|p| p.id.clone())
+                .collect();
+            let demo = [
+                (
+                    "demo/updjob",
+                    "LightC",
+                    "2.20.0",
+                    42u64,
+                    42_128_640u64,
+                    false,
+                ),
+                ("demo/updjob2", "Arke", "0.12.4", 68u64, 88_000_000u64, true),
+                ("demo/updjob3", "RustyFiles", "1.8.2", 0u64, 0u64, false),
+            ];
+            let mut id = 31u64;
+            for (i, (pkg, name, to, pct, total, paused)) in demo.into_iter().enumerate() {
+                let pkg = pkg_ids.get(i).cloned().unwrap_or_else(|| pkg.to_string());
+                let live = std::sync::Arc::new(ghimport::Live::new());
+                let got = if total == 0 {
+                    12_000_000
+                } else {
+                    total * pct / 100
+                };
+                live.set(ghimport::Phase::Download, got, total, "下载中");
+                if paused {
+                    live.pause();
+                }
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::mem::forget(tx);
+                app.upds.push(UpdJob {
+                    id,
+                    pkg_id: pkg,
+                    name: name.to_string(),
+                    to_version: to.to_string(),
+                    live,
+                    rx,
+                    t0: Instant::now(),
+                    prev: (Instant::now(), got),
+                    speed: 4_100_000.0,
+                    done: None,
+                    journal: None,
+                    paused,
+                });
+                id += 1;
+            }
+            app.task_seq = id;
+            // 同时要看其它面板时不弹下载中心，免得把面板挡住
+            app.show_dl = !(args.show_lib || args.fake_lib > 0 || args.show_update);
         }
         // v1.46：假的失败卡片，用来目检「重试」/「全部重试」（不联网、不写盘）
         if args.fake_fail > 0 {
@@ -2599,11 +2663,17 @@ impl App {
         if let Some(pos) = self.upds.iter().position(|j| j.id == id) {
             match act {
                 JobAct::Pause => {
-                    self.status = "更新任务是包内原子替换，不支持暂停；可以取消".to_string();
+                    // v1.59：更新也能暂停了——线程在下一个数据块处停手，分片保留
+                    if !self.upds[pos].paused && self.upds[pos].done.is_none() {
+                        self.upds[pos].live.pause();
+                        self.status = "正在暂停更新…".to_string();
+                    }
                 }
-                JobAct::Resume => {}
+                JobAct::Resume => self.resume_upd(ctx, id),
                 JobAct::Cancel => {
-                    if self.upds[pos].done.is_some() {
+                    if self.upds[pos].paused {
+                        self.discard_upd(id);
+                    } else if self.upds[pos].done.is_some() {
                         self.upds.remove(pos);
                     } else {
                         self.upds[pos]
@@ -2721,6 +2791,19 @@ impl App {
         }
         for (i, got) in ready {
             let (pkg_id, name) = (self.upds[i].pkg_id.clone(), self.upds[i].name.clone());
+            // v1.59：暂停不是失败——线程收到 `fetch::PAUSED` 就退出了，
+            // 这里把任务留在原位标成"已暂停"，分片与续传记录都不动，等「继续」
+            if matches!(&got, Err(e) if e == crate::fetch::PAUSED) {
+                if let Some(j) = self.upds.get_mut(i) {
+                    j.paused = true;
+                    j.done = None;
+                    j.speed = 0.0;
+                    j.live.set_phase(ghimport::Phase::Paused);
+                }
+                self.status = format!("已暂停：{name}（已下的部分保留）");
+                crate::log::info(format!("软件库更新暂停：{name}"));
+                continue;
+            }
             let res: Result<String, String> = match got {
                 Ok((o, cat)) => match self.absorb_update(&pkg_id, &cat) {
                     Ok(()) => {
@@ -2965,7 +3048,11 @@ impl App {
             .iter()
             .filter(|j| j.done.is_none() && !j.paused)
             .count();
-        let c = self.upds.iter().filter(|j| j.done.is_none()).count();
+        let c = self
+            .upds
+            .iter()
+            .filter(|j| j.done.is_none() && !j.paused)
+            .count();
         let d = usize::from(matches!(self.apply, ApplyState::Running { .. }));
         a + b + c + d
     }
@@ -3063,7 +3150,9 @@ impl App {
                 false,
                 512 << 20,
                 &mirrors,
-                false,
+                // v1.59：更新任务一律按"续传模式"跑——暂停时分片要留着，
+                // 「继续」重新起线程时 fetch 会带 Range 从断点接着下
+                true,
                 crate::net::Halt::new(&live_w.pause, &live_w.cancel),
                 &mut |n, total| {
                     let hint = step_p.lock().map(|g| g.clone()).unwrap_or_default();
@@ -3106,11 +3195,121 @@ impl App {
             speed: 0.0,
             done: None,
             journal: Some(journal),
+            paused: false,
         });
         self.show_dl = true;
         self.status = format!("开始更新：{name}");
         crate::log::info(format!("软件库更新开始：{name}"));
         ctx.request_repaint();
+    }
+
+    /// v1.59：把一条**已暂停**的更新任务接着跑。
+    ///
+    /// 不另写"续写"逻辑：`fetch` 拿 staging 里分片的长度当起点、带 `Range` 请求，
+    /// 所以"用同一个任务再起一遍线程"本身就是断点续传。任务 id 保持不变，
+    /// 下载中心那张卡片、面板那一行都还在原位，只有进度从头继续涨。
+    fn resume_upd(&mut self, ctx: &egui::Context, id: u64) {
+        let Some(pos) = self.upds.iter().position(|j| j.id == id) else {
+            return;
+        };
+        if !self.upds[pos].paused {
+            return;
+        }
+        let pkg_id = self.upds[pos].pkg_id.clone();
+        let Some(idx) = self.catalog.packages.iter().position(|p| p.id == pkg_id) else {
+            self.status = format!("继续失败：清单里没有 {pkg_id}");
+            return;
+        };
+        let keep_old = self.catalog.packages[idx]
+            .extra
+            .get("keep_old")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(self.prefs.keep_old);
+        let name = self.upds[pos].name.clone();
+        let root = self.root.clone();
+        let token = crate::cred::load_token(&root);
+        let mirrors = self.prefs.mirrors.clone();
+        let cat0 = self.catalog.clone();
+        // 新开一个 Live：暂停/取消两个开关是原子量，沿用旧的会一上来就被判成"已暂停"
+        let live = std::sync::Arc::new(ghimport::Live::new());
+        live.set(ghimport::Phase::Download, 0, 0, "继续下载");
+        let live_w = live.clone();
+        let pkg_w = pkg_id.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut cat = cat0;
+            let step = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let step_r = step.clone();
+            let mut rep = move |s: &str| {
+                if let Ok(mut g) = step_r.lock() {
+                    *g = s.to_string();
+                }
+            };
+            let step_p = step.clone();
+            let r = crate::install::update_package(
+                &root,
+                &mut cat,
+                &pkg_w,
+                token.as_deref(),
+                false,
+                512 << 20,
+                &mirrors,
+                true,
+                crate::net::Halt::new(&live_w.pause, &live_w.cancel),
+                &mut |n, total| {
+                    let hint = step_p.lock().map(|g| g.clone()).unwrap_or_default();
+                    live_w.set(
+                        ghimport::Phase::Download,
+                        n,
+                        total,
+                        if hint.is_empty() {
+                            "续传中".to_string()
+                        } else {
+                            hint
+                        },
+                    );
+                },
+                false,
+                keep_old,
+                &mut rep,
+            );
+            let out = match r {
+                Ok(o) => Ok((o, cat)),
+                Err(e) => {
+                    if e == crate::fetch::PAUSED {
+                        live_w.set_phase(ghimport::Phase::Paused);
+                    }
+                    Err(e)
+                }
+            };
+            let _ = tx.send(out);
+        });
+        let j = &mut self.upds[pos];
+        j.live = live;
+        j.rx = rx;
+        j.t0 = Instant::now();
+        j.prev = (Instant::now(), 0);
+        j.speed = 0.0;
+        j.paused = false;
+        self.status = format!("继续更新：{name}（从已下的部分接着下）");
+        crate::log::info(format!("软件库更新继续：{name}"));
+        ctx.request_repaint();
+    }
+
+    /// v1.59：彻底丢掉一条更新任务（已暂停时点「取消」走这里）。
+    ///
+    /// 分片和续传记录一起清，避免下次启动被"没做完的更新"自动接着跑。
+    fn discard_upd(&mut self, id: u64) {
+        let Some(pos) = self.upds.iter().position(|j| j.id == id) else {
+            return;
+        };
+        let j = self.upds.remove(pos);
+        if let Some(t) = &j.journal {
+            resume::clear(&self.root, t);
+        }
+        let _ = std::fs::remove_dir_all(self.root.join("data").join("staging").join(&j.pkg_id));
+        self.status = format!("已取消更新：{}", j.name);
+        crate::log::info(format!("软件库更新取消：{}", j.name));
     }
 
     /// v1.45：任务 id 自增（卡片操作靠它定位，不靠下标——清掉一条别的不能串号）
@@ -3372,7 +3571,7 @@ impl App {
             }
         }
         for j in &self.upds {
-            if j.done.is_none() {
+            if j.done.is_none() && !j.paused {
                 act += 1;
                 let sn = j.live.snap();
                 let f = if sn.total > 0 {
@@ -3435,6 +3634,57 @@ impl App {
     fn dl_overall(&self) -> f32 {
         self.dl_summary().2
     }
+
+    /// v1.59：软件库更新的整批进度——(已结束包数, 总包数, 0..1)。
+    ///
+    /// 单包只有自己的字节进度、彼此体积差异极大（几百 KB 到几百 MB），
+    /// 所以总进度按"包"平均：已结束的算 1，正在下的算它自己的字节比例，
+    /// 还没轮到的算 0。这样总条会随着每个包推进连续往前走，而不是一格一格跳。
+    fn batch_progress(&self) -> Option<(usize, usize, f32)> {
+        let queued = self
+            .pend
+            .iter()
+            .filter(|p| matches!(p, Pend::Upd { .. }))
+            .count();
+        if self.upds.is_empty() {
+            return None;
+        }
+        let total = self.upds.len() + queued;
+        let mut finished = 0usize;
+        let mut acc = 0f32;
+        for j in &self.upds {
+            match &j.done {
+                Some(_) => {
+                    finished += 1;
+                    acc += 1.0;
+                }
+                None => {
+                    if j.paused {
+                        continue;
+                    }
+                    let sn = j.live.snap();
+                    if sn.total > 0 {
+                        acc += (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0);
+                    }
+                }
+            }
+        }
+        Some((finished, total, (acc / total as f32).clamp(0.0, 1.0)))
+    }
+
+    /// v1.59：这一批更新里还有没有在跑的（暂停的不算）
+    fn batch_live(&self) -> bool {
+        self.upds.iter().any(|j| j.done.is_none() && !j.paused)
+    }
+
+    /// v1.59：这一批更新里有没有暂停中的
+    fn batch_paused_n(&self) -> usize {
+        self.upds
+            .iter()
+            .filter(|j| j.paused && j.done.is_none())
+            .count()
+    }
+
     /// v1.45：一个包的上游 GitHub 仓库（包级 `package_source.repo` + 各 github 程序的 `source.repo`）。
     ///
     /// 没有 GitHub 来源的孤版返回空——软件库更新不去猜它的版本，直接跳过。
@@ -3680,6 +3930,42 @@ impl App {
         let mut rescan = false;
         let mut update_all = false;
         let mut pick: Option<(String, String)> = None;
+        // v1.59：批量进行中时的三个整体动作 + 单行动作
+        let mut pause_all_upd = false;
+        let mut resume_all_upd = false;
+        let mut cancel_all_upd = false;
+        let mut row_act: Option<(u64, JobAct)> = None;
+        // 每行自己的更新任务：(包 id, 任务 id, 0..1, 在跑, 已暂停)
+        let job_rows: Vec<(String, u64, f32, bool, bool)> = self
+            .upds
+            .iter()
+            .map(|j| {
+                let sn = j.live.snap();
+                let frac = match &j.done {
+                    Some(r) => {
+                        if r.is_ok() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => {
+                        if sn.total > 0 {
+                            (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                (
+                    j.pkg_id.clone(),
+                    j.id,
+                    frac,
+                    j.done.is_none() && !j.paused,
+                    j.paused,
+                )
+            })
+            .collect();
         let area = egui::Area::new(egui::Id::unique("lib_upd_area"))
             .fixed_pos(pos)
             .order(egui::Order::Foreground)
@@ -3761,23 +4047,61 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    if ui
+                                        .button("重新检查")
+                                        .on_hover_text("再跑一遍（GitHub 匿名限流 60 次/小时，包多时先配 PAT）")
+                                        .clicked()
+                                    {
+                                        rescan = true;
+                                    }
                                     if scanning {
                                         ui.spinner();
                                     } else {
-                                        if ui
-                                            .add(theme::primary("全部更新", p).min_size(egui::vec2(0.0, 26.0)))
-                                            .on_hover_text("把所有可升级的包一次性排进下载队列，按并发上限依次下")
-                                            .clicked()
+                                        // v1.59：批量在跑时，「全部更新」让位给「全部暂停/全部继续 + 全部取消」
+                                        let batch_running = self.batch_live();
+                                        let batch_paused = self.batch_paused_n();
+                                        if batch_paused > 0
+                                            && ui
+                                                .add(
+                                                    theme::primary(
+                                                        format!("全部继续（{batch_paused}）"),
+                                                        p,
+                                                    )
+                                                    .min_size(egui::vec2(0.0, 26.0)),
+                                                )
+                                                .on_hover_text("所有暂停中的更新一起接着下（断点续传）")
+                                                .clicked()
+                                        {
+                                            resume_all_upd = true;
+                                        }
+                                        if batch_running
+                                            && ui
+                                                .add(
+                                                    theme::primary("全部暂停", p)
+                                                        .min_size(egui::vec2(0.0, 26.0)),
+                                                )
+                                                .on_hover_text("正在下的全部停在当前数据块，已下的部分保留")
+                                                .clicked()
+                                        {
+                                            pause_all_upd = true;
+                                        }
+                                        if (batch_running || batch_paused > 0)
+                                            && ui
+                                                .button("全部取消")
+                                                .on_hover_text("放弃这一批的全部更新，清掉已下的分片（已替换的包不回滚）")
+                                                .clicked()
+                                        {
+                                            cancel_all_upd = true;
+                                        }
+                                        if !batch_running
+                                            && batch_paused == 0
+                                            && ui
+                                                .add(theme::primary("全部更新", p).min_size(egui::vec2(0.0, 26.0)))
+                                                .on_hover_text("把所有可升级的包一次性排进下载队列，按并发上限依次下")
+                                                .clicked()
                                             && n_rows > 0
                                         {
                                             update_all = true;
-                                        }
-                                        if ui
-                                            .button("重新检查")
-                                            .on_hover_text("再跑一遍（GitHub 匿名限流 60 次/小时，包多时先配 PAT）")
-                                            .clicked()
-                                        {
-                                            rescan = true;
                                         }
                                     }
                                 },
@@ -3824,6 +4148,8 @@ impl App {
                                 }
                                 for (pkg_id, name, cur, to, repo) in rows {
                                     let state = self.lib_row_state(&pkg_id);
+                                    // v1.59：这一行自己的更新任务（有就画进度条 + 暂停/继续/取消）
+                                    let job = job_rows.iter().find(|r| r.0 == pkg_id).cloned();
                                     egui::Frame::new()
                                         .fill(if p.dark {
                                             egui::Color32::from_rgb(38, 40, 42)
@@ -3855,28 +4181,95 @@ impl App {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Center),
                                                     |ui| {
-                                                        match state {
-                                                            Some(s) => {
-                                                                ui.label(
-                                                                    egui::RichText::new(s)
-                                                                        .size(theme::fs(10.5))
-                                                                        .color(p.accent_dark),
-                                                                );
+                                                        let active = job
+                                                            .as_ref()
+                                                            .is_some_and(|(_, _, _, live, paused)| *live || *paused);
+                                                        if active {
+                                                            let (_, jid, _, live, paused) = *job.as_ref().unwrap();
+                                                            if act_button(
+                                                                ui,
+                                                                p,
+                                                                Some(Icon::Close),
+                                                                "取消",
+                                                                ActKind::Subtle,
+                                                                "放弃这个包的更新并清掉已下的分片",
+                                                            )
+                                                            .clicked()
+                                                            {
+                                                                row_act = Some((jid, JobAct::Cancel));
                                                             }
-                                                            None => {
-                                                                if ui
-                                                                    .add(theme::primary("更新", p).min_size(egui::vec2(56.0, 24.0)))
-                                                                    .on_hover_text("提交到下载队列，按并发上限依次更新")
-                                                                    .clicked()
-                                                                {
-                                                                    pick =
-                                                                        Some((pkg_id.clone(), to.clone()));
+                                                            if paused
+                                                                && act_button(
+                                                                    ui,
+                                                                    p,
+                                                                    Some(Icon::Play),
+                                                                    "继续",
+                                                                    ActKind::Subtle,
+                                                                    "从已下的部分接着下（断点续传）",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                row_act = Some((jid, JobAct::Resume));
+                                                            }
+                                                            if live
+                                                                && act_button(
+                                                                    ui,
+                                                                    p,
+                                                                    Some(Icon::Pause),
+                                                                    "暂停",
+                                                                    ActKind::Subtle,
+                                                                    "停在当前数据块，已下的部分保留，随时可以继续",
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                row_act = Some((jid, JobAct::Pause));
+                                                            }
+                                                        } else {
+                                                            match state {
+                                                                Some(s) => {
+                                                                    ui.label(
+                                                                        egui::RichText::new(s)
+                                                                            .size(theme::fs(10.5))
+                                                                            .color(p.accent_dark),
+                                                                    );
+                                                                }
+                                                                None => {
+                                                                    if ui
+                                                                        .add(theme::primary("更新", p).min_size(egui::vec2(56.0, 24.0)))
+                                                                        .on_hover_text("提交到下载队列，按并发上限依次更新")
+                                                                        .clicked()
+                                                                    {
+                                                                        pick =
+                                                                            Some((pkg_id.clone(), to.clone()));
+                                                                    }
                                                                 }
                                                             }
                                                         }
                                                     },
                                                 );
                                             });
+                                            // 有任务就画它自己的进度条
+                                            if let Some((_, _, frac, live, paused)) = job
+                                                && (live || paused)
+                                            {
+                                                ui.add_space(4.0);
+                                                thin_bar(
+                                                    ui,
+                                                    p,
+                                                    frac,
+                                                    if paused { p.muted } else { p.accent },
+                                                );
+                                                ui.add_space(2.0);
+                                                ui.label(
+                                                    egui::RichText::new(if paused {
+                                                        format!("已暂停 · {:.0}%", frac * 100.0)
+                                                    } else {
+                                                        format!("下载中 {:.0}%", frac * 100.0)
+                                                    })
+                                                    .size(theme::fs(9.8))
+                                                    .color(p.text2),
+                                                );
+                                            }
                                         });
                                     ui.add_space(4.0);
                                 }
@@ -3924,6 +4317,58 @@ impl App {
         self.show_lib = open;
         if let Some((pkg_id, to)) = pick {
             self.queue_update(pkg_id, to, ctx);
+        }
+        if pause_all_upd {
+            let mut n = 0usize;
+            for j in &self.upds {
+                if j.done.is_none() && !j.paused {
+                    j.live.pause();
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                self.status = format!("正在暂停 {n} 个更新…");
+            }
+        }
+        if resume_all_upd {
+            let ids: Vec<u64> = self
+                .upds
+                .iter()
+                .filter(|j| j.paused && j.done.is_none())
+                .map(|j| j.id)
+                .collect();
+            let n = ids.len();
+            for id in ids {
+                self.resume_upd(ctx, id);
+            }
+            if n > 0 {
+                self.status = format!("继续 {n} 个更新（断点续传）");
+                ctx.request_repaint();
+            }
+        }
+        if cancel_all_upd {
+            use std::sync::atomic::Ordering::Relaxed;
+            let paused_ids: Vec<u64> = self
+                .upds
+                .iter()
+                .filter(|j| j.paused && j.done.is_none())
+                .map(|j| j.id)
+                .collect();
+            for j in &self.upds {
+                if j.done.is_none() {
+                    j.live.cancel.store(true, Relaxed);
+                }
+            }
+            for id in paused_ids {
+                self.discard_upd(id);
+            }
+            // 还没轮到的更新一并撤掉
+            self.pend.retain(|p| !matches!(p, Pend::Upd { .. }));
+            self.status = "正在取消这一批更新（已完成的包保留）…".to_string();
+            ctx.request_repaint();
+        }
+        if let Some((id, act)) = row_act {
+            self.apply_job_act(ctx, id, act);
         }
         if update_all {
             let rows = self
@@ -4273,19 +4718,26 @@ impl App {
             } else if sn.total > 0 && j.done.is_none() {
                 line.push_str(&format!("0 B / {}", human_bytes(sn.total)));
             }
-            if j.done.is_none() && j.speed > 1.0 {
+            if j.done.is_none() && !j.paused && j.speed > 1.0 {
                 if !line.is_empty() {
                     line.push_str(" · ");
                 }
                 line.push_str(&format!("{}/s", human_bytes(j.speed as u64)));
             }
-            if !sn.hint.is_empty() {
+            if j.paused {
+                // v1.59：暂停后 hint 停在停手那一刻的步骤文案（常见是"下载中"），
+                // 再照原样显示会让人以为还在下，这里换成状态说明
+                if !line.is_empty() {
+                    line.push_str(" · ");
+                }
+                line.push_str("已暂停，分片已保留");
+            } else if !sn.hint.is_empty() {
                 if !line.is_empty() {
                     line.push_str(" · ");
                 }
                 line.push_str(&sn.hint);
             }
-            if j.done.is_none() {
+            if j.done.is_none() && !j.paused {
                 if !line.is_empty() {
                     line.push_str(" · ");
                 }
@@ -4306,7 +4758,16 @@ impl App {
                     true,
                     e.clone(),
                 ),
-                None => ("更新中".to_string(), false, j.to_version.clone()),
+                None => (
+                    if j.paused {
+                        // v1.59：暂停中的不再显示"更新中"，否则用户看不出停没停
+                        "已暂停".to_string()
+                    } else {
+                        "更新中".to_string()
+                    },
+                    false,
+                    j.to_version.clone(),
+                ),
             };
             items.push(Item {
                 kind: Kind::Upd,
@@ -4316,12 +4777,12 @@ impl App {
                 line,
                 note,
                 frac,
-                live: j.done.is_none(),
+                live: j.done.is_none() && !j.paused,
                 bad,
                 dir: Some(self.root.clone()),
                 queued: false,
                 qpos: None,
-                paused: false,
+                paused: j.paused && j.done.is_none(),
             });
         }
         if matches!(self.apply, ApplyState::Running { .. })
@@ -4763,16 +5224,48 @@ impl App {
                                                             }
                                                         }
                                                     }
-                                                    // v1.45：软件库更新只支持取消（替换是包内原子的，不能半路暂停）
+                                                    // v1.59：更新任务也能暂停了（分片保留，继续走 Range 续传）
                                                     Kind::Upd => {
                                                         if it.live
+                                                            && act_button(
+                                                                ui,
+                                                                p,
+                                                                Some(Icon::Pause),
+                                                                "暂停",
+                                                                ActKind::Subtle,
+                                                                "停在当前数据块，已下的部分保留，随时可以继续",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            job_act = Some((
+                                                                it.id.unwrap_or(0),
+                                                                JobAct::Pause,
+                                                            ));
+                                                        }
+                                                        if it.paused
+                                                            && act_button(
+                                                                ui,
+                                                                p,
+                                                                Some(Icon::Play),
+                                                                "继续",
+                                                                ActKind::Subtle,
+                                                                "从已下的部分接着下（断点续传）",
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            job_act = Some((
+                                                                it.id.unwrap_or(0),
+                                                                JobAct::Resume,
+                                                            ));
+                                                        }
+                                                        if (it.live || it.paused)
                                                             && act_button(
                                                                 ui,
                                                                 p,
                                                                 Some(Icon::Close),
                                                                 "取消更新",
                                                                 ActKind::Subtle,
-                                                                "打断下载；已替换的文件不会回滚，清单保持旧版本",
+                                                                "放弃这个包的更新并清掉已下的分片；已替换的文件不回滚，清单保持旧版本",
                                                             )
                                                             .clicked()
                                                         {
@@ -4780,7 +5273,8 @@ impl App {
                                                                 it.id.unwrap_or(0),
                                                                 JobAct::Cancel,
                                                             ));
-                                                        } else if !it.live {
+                                                        }
+                                                        if !it.live && !it.paused {
                                                             // v1.46：更新失败的可以再排一次
                                                             if it.bad
                                                                 && act_button(
@@ -4885,6 +5379,41 @@ impl App {
                             });
 
                         // ---- 底部全局操作
+                        // v1.59：更新批量的「总进度」放在这里，一眼能看出整批还剩多少
+                        if let Some((b_done, b_total, b_frac)) = self.batch_progress() {
+                            ui.add_space(2.0);
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("更新总进度 {b_done}/{b_total} 包"))
+                                        .size(theme::fs(10.5))
+                                        .color(p.text2),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{:.0}%", b_frac * 100.0))
+                                                .size(theme::fs(10.5))
+                                                .strong()
+                                                .color(p.text),
+                                        );
+                                        if let Some(n) = {
+                                            let n = self.batch_paused_n();
+                                            if n > 0 { Some(n) } else { None }
+                                        } {
+                                            ui.label(
+                                                egui::RichText::new(format!("暂停 {n}"))
+                                                    .size(theme::fs(10.0))
+                                                    .color(p.muted),
+                                            );
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(3.0);
+                            thin_bar(ui, p, b_frac, p.accent_dark);
+                        }
                         let live_n = items.iter().filter(|i| i.live).count();
                         // v1.42：暂停项既不算"进行中"也不算"已完成"，单独计
                         let paused_n = items.iter().filter(|i| i.paused).count();
@@ -7267,6 +7796,56 @@ impl App {
                     .size(theme::fs(10.5))
                     .color(p.muted),
                 );
+            }
+            // v1.59：软件库更新的「总进度」——按包平均的综合百分比，暂停时也留在原地
+            if let Some((b_done, b_total, b_frac)) = self.batch_progress() {
+                let paused_n = self.batch_paused_n();
+                if self.batch_live() || paused_n > 0 {
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!("更新 {b_done}/{b_total} 包"))
+                            .size(theme::fs(10.5))
+                            .color(p.muted),
+                    );
+                    ui.add_space(4.0);
+                    let bar = ui.add(
+                        egui::ProgressBar::new(if b_frac <= 0.0 {
+                            let t = ui.input(|i| i.time) as f32;
+                            0.06 + 0.30 * (1.0 - ((t * 0.5).fract() * 2.0 - 1.0).abs())
+                        } else {
+                            b_frac
+                        })
+                        .desired_width(150.0)
+                        .fill(p.accent_dark)
+                        .text(
+                            egui::RichText::new(if b_frac <= 0.0 {
+                                "—".to_string()
+                            } else {
+                                format!("{:.0}%", b_frac * 100.0)
+                            })
+                            .size(theme::fs(10.0))
+                            .color(egui::Color32::WHITE),
+                        ),
+                    );
+                    if paused_n > 0 {
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(format!("暂停 {paused_n}"))
+                                .size(theme::fs(10.0))
+                                .color(p.muted),
+                        );
+                    } else if b_frac > 0.0 {
+                        ui.ctx()
+                            .request_repaint_after(std::time::Duration::from_millis(200));
+                    }
+                    if ui
+                        .interact(bar.rect, bar.id.with("batch_open"), egui::Sense::click())
+                        .on_hover_text("点开看下载中心：每个包自己的进度，以及这一批的总进度")
+                        .clicked()
+                    {
+                        open_dl = true;
+                    }
+                }
             }
             // v1.45：并发下载后逐条进度条放不下了，状态栏只给一句汇总，
             // 点一下开下载中心看每一条的进度、速度与来源。
@@ -13019,16 +13598,52 @@ impl App {
         };
         let mut apply_one: Option<String> = None;
         let mut apply_all = false;
-        let updatable: Vec<String> = plan
+        // v1.59：这一面板的批量也走「软件库更新」同一套任务队列——
+        // 每包一条、各自的字节进度、各自能暂停/继续/取消
+        let updatable: Vec<(String, String)> = plan
             .as_ref()
             .map(|p| {
                 p.changes
                     .iter()
                     .filter(|c| matches!(c.kind, updater::Kind::Update))
-                    .map(|c| c.id.clone())
+                    .map(|c| (c.id.clone(), c.remote_version.clone()))
                     .collect()
             })
             .unwrap_or_default();
+        let mut pause_all2 = false;
+        let mut resume_all2 = false;
+        let mut cancel_all2 = false;
+        let mut row_act2: Option<(u64, JobAct)> = None;
+        let job_rows: Vec<(String, u64, f32, bool, bool)> = self
+            .upds
+            .iter()
+            .map(|j| {
+                let sn = j.live.snap();
+                let frac = match &j.done {
+                    Some(r) => {
+                        if r.is_ok() {
+                            1.0
+                        } else {
+                            0.0
+                        }
+                    }
+                    None => {
+                        if sn.total > 0 {
+                            (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    }
+                };
+                (
+                    j.pkg_id.clone(),
+                    j.id,
+                    frac,
+                    j.done.is_none() && !j.paused,
+                    j.paused,
+                )
+            })
+            .collect();
 
         egui::Window::new("远程软件源 · 更新比对")
             .open(&mut open)
@@ -13245,6 +13860,64 @@ impl App {
                                         None => String::new(),
                                     }
                                 );
+                                // v1.59：这一包的更新任务直接画在标题下面，
+                                // 折叠着也能看到自己的进度条与暂停/继续/取消
+                                let job = job_rows.iter().find(|r| r.0 == c.id).cloned();
+                                let active = job
+                                    .as_ref()
+                                    .is_some_and(|(_, _, _, live, paused)| *live || *paused);
+                                if matches!(c.kind, updater::Kind::Update) && active {
+                                    let (_, jid, frac, live, paused) = *job.as_ref().unwrap();
+                                    ui.horizontal(|ui| {
+                                        if paused && ui.small_button("继续").clicked() {
+                                            row_act2 = Some((jid, JobAct::Resume));
+                                        }
+                                        if live && ui.small_button("暂停").clicked() {
+                                            row_act2 = Some((jid, JobAct::Pause));
+                                        }
+                                        if ui
+                                            .small_button("取消")
+                                            .on_hover_text("放弃这一包，清掉已下的分片")
+                                            .clicked()
+                                        {
+                                            row_act2 = Some((jid, JobAct::Cancel));
+                                        }
+                                        ui.add_space(6.0);
+                                        ui.label(
+                                            egui::RichText::new(if paused {
+                                                format!("已暂停 {:.0}%", frac * 100.0)
+                                            } else if frac <= 0.0 {
+                                                // 总量还没拿到，算不出百分比
+                                                "下载中".to_string()
+                                            } else {
+                                                format!("下载中 {:.0}%", frac * 100.0)
+                                            })
+                                            .small()
+                                            .color(weak),
+                                        );
+                                    });
+                                    if live && frac <= 0.0 {
+                                        let pal = theme::pal(ui);
+                                        thin_bar_indet(
+                                            ui,
+                                            pal,
+                                            Color32::from_rgb(110, 190, 130),
+                                            ui.input(|i| i.time) as f32,
+                                        );
+                                        ui.ctx().request_repaint();
+                                    } else {
+                                        use egui::ProgressBar;
+                                        ui.add(
+                                            ProgressBar::new(frac)
+                                                .desired_width(ui.available_width() - 20.0)
+                                                .fill(if paused {
+                                                    Color32::GRAY
+                                                } else {
+                                                    Color32::from_rgb(110, 190, 130)
+                                                }),
+                                        );
+                                    }
+                                }
                                 if c.programs.is_empty() {
                                     ui.label(
                                         egui::RichText::new(head)
@@ -13257,13 +13930,16 @@ impl App {
                                     egui::RichText::new(head).size(theme::fs(12.5)).color(color),
                                 )
                                 .id_salt(("chg", &c.id))
-                                .default_open(matches!(c.kind, updater::Kind::Update))
+                                .default_open(matches!(c.kind, updater::Kind::Update) && !active)
                                 .show(ui, |ui| {
-                                    if matches!(c.kind, updater::Kind::Update) {
+                                    if matches!(c.kind, updater::Kind::Update) && !active {
                                         if ui
                                             .add_enabled(
                                                 !apply_running && !running,
                                                 egui::Button::new("更新此包").small(),
+                                            )
+                                            .on_hover_text(
+                                                "排进下载队列：下完接着把程序文件换掉，旧版进 .versions",
                                             )
                                             .clicked()
                                         {
@@ -13313,12 +13989,42 @@ impl App {
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
                         let n = updatable.len();
-                        if ui
-                            .add_enabled(
-                                n > 0 && !apply_running && !running,
-                                egui::Button::new(format!("全部更新（{n}）")),
-                            )
-                            .clicked()
+                        // v1.59：批量在跑时，「全部更新」让位给「全部暂停/全部继续 + 全部取消」
+                        let batch_running = self.batch_live();
+                        let batch_paused = self.batch_paused_n();
+                        if batch_paused > 0
+                            && ui
+                                .button(format!("全部继续（{batch_paused}）"))
+                                .on_hover_text("所有暂停中的更新一起接着下（断点续传）")
+                                .clicked()
+                        {
+                            resume_all2 = true;
+                        }
+                        if batch_running
+                            && ui
+                                .button("全部暂停")
+                                .on_hover_text("正在下的全部停在当前数据块，已下的部分保留")
+                                .clicked()
+                        {
+                            pause_all2 = true;
+                        }
+                        if (batch_running || batch_paused > 0)
+                            && ui
+                                .button("全部取消")
+                                .on_hover_text("放弃这一批的全部更新，清掉已下的分片（已替换的包不回滚）")
+                                .clicked()
+                        {
+                            cancel_all2 = true;
+                        }
+                        if !batch_running
+                            && batch_paused == 0
+                            && ui
+                                .add_enabled(
+                                    n > 0 && !apply_running && !running,
+                                    egui::Button::new(format!("全部更新（{n}）")),
+                                )
+                                .on_hover_text("每一包各起一条更新任务，按「同时下载数量」并发")
+                                .clicked()
                         {
                             apply_all = true;
                         }
@@ -13332,6 +14038,44 @@ impl App {
                             );
                         }
                     });
+                    // 这一批的总进度单独占一行（整宽），窗口窄时也不会把文字挤没
+                    if let Some((b_done, b_total, b_frac)) = self.batch_progress()
+                        && (self.batch_live() || self.batch_paused_n() > 0)
+                    {
+                        let paused_n = self.batch_paused_n();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("更新总进度 {b_done}/{b_total} 包"))
+                                    .size(theme::fs(10.5))
+                                    .color(weak),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{:.0}%", b_frac * 100.0))
+                                            .size(theme::fs(10.5))
+                                            .strong(),
+                                    );
+                                    if paused_n > 0 {
+                                        ui.label(
+                                            egui::RichText::new(format!("暂停 {paused_n}"))
+                                                .size(theme::fs(10.0))
+                                                .color(weak),
+                                        );
+                                    }
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        use egui::ProgressBar;
+                        ui.add(
+                            ProgressBar::new(b_frac)
+                                .desired_width(ui.available_width())
+                                .fill(Color32::from_rgb(110, 190, 130)),
+                        );
+                    }
                     if let Some((ok, fail, lines)) = &apply_done {
                         ui.add_space(2.0);
                         ui.label(
@@ -13396,11 +14140,72 @@ impl App {
         if recheck {
             self.start_update_check(ctx);
         }
+        if pause_all2 {
+            let mut n = 0usize;
+            for j in &self.upds {
+                if j.done.is_none() && !j.paused {
+                    j.live.pause();
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                self.status = format!("正在暂停 {n} 个更新…");
+            }
+        }
+        if resume_all2 {
+            let ids: Vec<u64> = self
+                .upds
+                .iter()
+                .filter(|j| j.paused && j.done.is_none())
+                .map(|j| j.id)
+                .collect();
+            let n = ids.len();
+            for id in ids {
+                self.resume_upd(ctx, id);
+            }
+            if n > 0 {
+                self.status = format!("继续 {n} 个更新（断点续传）");
+            }
+        }
+        if cancel_all2 {
+            use std::sync::atomic::Ordering::Relaxed;
+            let paused_ids: Vec<u64> = self
+                .upds
+                .iter()
+                .filter(|j| j.paused && j.done.is_none())
+                .map(|j| j.id)
+                .collect();
+            for j in &self.upds {
+                if j.done.is_none() {
+                    j.live.cancel.store(true, Relaxed);
+                }
+            }
+            for id in paused_ids {
+                self.discard_upd(id);
+            }
+            self.pend.retain(|p| !matches!(p, Pend::Upd { .. }));
+            self.status = "正在取消这一批更新（已完成的包保留）…".to_string();
+        }
+        if let Some((id, act)) = row_act2 {
+            self.apply_job_act(ctx, id, act);
+        }
         if let Some(id) = apply_one {
-            self.start_apply(ctx, vec![id], 512 << 20, false);
+            // v1.59：单包更新也走同一条队列，才有逐包进度与暂停/取消
+            match updatable.iter().find(|(pid, _)| *pid == id) {
+                Some((pid, to)) => self.queue_update(pid.clone(), to.clone(), ctx),
+                None => self.start_apply(ctx, vec![id], 512 << 20, false),
+            }
         } else if apply_all {
-            // 手动更新不受"自动更新体积上限"约束：是用户明确要求的
-            self.start_apply(ctx, updatable, 512 << 20, false);
+            // v1.59：批量同样进队列（每包一条任务），不再走"整包串行"那条无字节进度的老路
+            let n = updatable.len();
+            for (pid, to) in &updatable {
+                if self.lib_row_state(pid).is_none() {
+                    self.queue_update(pid.clone(), to.clone(), ctx);
+                }
+            }
+            if n > 0 {
+                self.status = format!("已把 {n} 个更新排进下载队列");
+            }
         }
     }
 }
