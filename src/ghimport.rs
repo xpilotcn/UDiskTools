@@ -10,7 +10,182 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
+use crate::variants::{Form, Platform, form_of, platform_of, usable};
 use crate::{fetch, model};
+
+/// v1.55：清单里的一条候选（新建软件包时给用户挑的那份"下载清单"）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cand {
+    pub name: String,
+    pub size: u64,
+    pub form: Form,
+}
+
+impl Cand {
+    /// 形态的中文标签（安装版 / 便携版 / 单文件 / 安装包 / 压缩包）
+    pub fn form_label(&self) -> &'static str {
+        self.form.label()
+    }
+}
+
+/// 用户挑完之后的下载要求：下哪个资产，包名要不要带形态后缀。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Want {
+    pub asset: String,
+    /// `""` 表示不加后缀；多选时填「（安装版）」这类，免得两个同名包。
+    pub suffix: String,
+}
+
+/// 32 位 / 非 x64 一律不列（一键导入的产物双击就得能跑）。
+fn arch_reject(n: &str) -> bool {
+    const NO_ARCH: &[&str] = &[
+        "arm64", "aarch64", "armv7", "armhf", "win32", "i386", "ia32", "32bit", "x86-32",
+    ];
+    (n.contains("x86") && !n.contains("x86_64") && !n.contains("x64"))
+        || NO_ARCH.iter().any(|k| n.contains(k))
+}
+
+/// v1.55：列出这个 release 里所有能给 Windows 用的资产，按「安装版 → 便携版 →
+/// 单文件 → 安装包 → 压缩包」排，同类体积大的在前。
+///
+/// 与 [`pick_windows`] 的区别：那个只回一个"默认答案"，这个回全部候选，
+/// 让新建软件包时把选择权交给用户（v1.55 需求方明确要求）。
+pub fn candidates(rel: &fetch::Release) -> Vec<Cand> {
+    let mut out: Vec<Cand> = Vec::new();
+    for a in &rel.assets {
+        if platform_of(&a.name) != Platform::Win || !usable(&a.name) {
+            continue;
+        }
+        let n = a.name.to_ascii_lowercase();
+        if arch_reject(&n) {
+            continue;
+        }
+        out.push(Cand {
+            name: a.name.clone(),
+            size: a.size,
+            form: form_of(&a.name, a.size),
+        });
+    }
+    let rank = |f: Form| match f {
+        Form::Installer => 0u8,
+        Form::Portable => 1,
+        Form::Single => 2,
+        Form::Bundle => 3,
+        Form::Archive => 4,
+    };
+    out.sort_by(|a, b| {
+        rank(a.form)
+            .cmp(&rank(b.form))
+            .then(b.size.cmp(&a.size))
+            .then(a.name.cmp(&b.name))
+    });
+    out
+}
+
+/// v1.55：读项目说明（release 正文 + README）判"用户更可能想要哪一种"。
+///
+/// 返回值里正数是便携倾向、负数是安装倾向。需求方点出的两类真实情况：
+/// 替换系统组件的工具（驱动 / 服务 / 右键菜单）必须走安装版才有权限；
+/// 纯工具类则便携版开箱即用，所以这里只认"说明里写明的倾向"，不猜。
+pub fn form_bias(text: &str) -> i32 {
+    const PORTABLE: &[(&str, i32)] = &[
+        ("portable", 2),
+        ("no install", 3),
+        ("no installer", 3),
+        ("without installation", 3),
+        ("standalone", 2),
+        ("unzip", 2),
+        ("extract and run", 2),
+        ("just run", 1),
+        ("绿色版", 2),
+        ("免安装", 3),
+        ("解压即用", 3),
+        ("无需安装", 3),
+    ];
+    const INSTALLER: &[(&str, i32)] = &[
+        ("installer", 2),
+        ("setup.exe", 2),
+        ("requires admin", 3),
+        ("run as admin", 2),
+        ("administrator", 2),
+        ("admin rights", 2),
+        ("shell extension", 3),
+        ("context menu", 1),
+        ("service", 1),
+        ("driver", 1),
+        ("安装程序", 2),
+        ("需要管理员", 3),
+        ("以管理员身份", 2),
+        ("写入系统", 2),
+    ];
+    let t = text.to_ascii_lowercase();
+    let mut score = 0;
+    for (k, w) in PORTABLE {
+        score += t.matches(k).count() as i32 * w;
+    }
+    for (k, w) in INSTALLER {
+        score -= t.matches(k).count() as i32 * w;
+    }
+    score
+}
+
+/// v1.55：给清单挑一个默认勾选，并给出"为什么选它"的一句话。
+///
+/// 顺序：只有一类 → 就选那类；两类都有 → 看说明文本倾向；
+/// 说明里没写倾向 → 回到 v1.30 定的"安装版优先"。
+pub fn suggest(rel: &fetch::Release, cands: &[Cand], readme: Option<&str>) -> (usize, String) {
+    if cands.is_empty() {
+        return (0, String::new());
+    }
+    let is_inst = |c: &Cand| c.form == Form::Installer;
+    let has_inst = cands.iter().any(is_inst);
+    let has_port = cands.iter().any(|c| !is_inst(c));
+    if has_inst && !has_port {
+        return (0, "上游只提供安装版".to_string());
+    }
+    if has_port && !has_inst {
+        let i = cands.iter().position(|c| !is_inst(c)).unwrap_or(0);
+        return (i, "上游只提供便携/免安装版本".to_string());
+    }
+    let mut text = rel.body.clone();
+    if let Some(r) = readme {
+        text.push('\n');
+        text.push_str(r);
+    }
+    let bias = form_bias(&text);
+    if bias > 0 {
+        let i = cands.iter().position(|c| !is_inst(c)).unwrap_or(0);
+        return (i, "说明里写明便携 / 免安装，默认选便携版".to_string());
+    }
+    if bias < 0 {
+        let i = cands.iter().position(is_inst).unwrap_or(0);
+        return (
+            i,
+            "说明里提到安装程序 / 需要管理员权限，默认选安装版".to_string(),
+        );
+    }
+    let i = cands.iter().position(is_inst).unwrap_or(0);
+    (
+        i,
+        "说明里没写明显倾向，按默认规则（安装版优先）".to_string(),
+    )
+}
+
+/// 从挑好的 [`Want`] 里取资产：名字精确匹配（忽略大小写）。
+fn asset_of<'a>(rel: &'a fetch::Release, want: &Want) -> Result<&'a fetch::Asset, String> {
+    rel.assets
+        .iter()
+        .find(|a| a.name.eq_ignore_ascii_case(&want.asset))
+        .ok_or_else(|| {
+            let names: Vec<String> = rel.assets.iter().take(6).map(|a| a.name.clone()).collect();
+            format!(
+                "release {} 里没有资产「{}」（可选：{}）",
+                rel.tag,
+                want.asset,
+                names.join(" / ")
+            )
+        })
+}
 
 /// 下载任务所处的阶段。数值用于 `AtomicU8` 存储。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -313,8 +488,18 @@ fn prune_payloads(stage_root: &Path, id: &str, keep: &Path) {
 ///
 /// 只认 `gh-<id>.<ext>` 与 `gh-<id>/`：同一个 staging 目录下还躺着别的仓库的分片，
 /// 一律不许碰——那是别人暂停中的任务。
-pub fn drop_partial(root: &Path, repo: &str) {
+/// staging 里的任务键：同一仓库多选资产时，每个资产各占一个目录 / 载荷名。
+pub fn stage_key(repo: &str, asset: Option<&str>) -> String {
     let id = model::slug(repo.split('/').nth(1).unwrap_or(repo));
+    match asset {
+        Some(a) => format!("{id}-{}", model::slug(a)),
+        None => id,
+    }
+}
+
+/// v1.55：按资产粒度清分片（多选时不能把兄弟资产的分片一起删掉）
+pub fn drop_partial_asset(root: &Path, repo: &str, asset: Option<&str>) {
+    let id = stage_key(repo, asset);
     let stage_root = root.join("data").join("staging");
     let _ = std::fs::remove_dir_all(stage_root.join(format!("gh-{id}")));
     let prefix = format!("gh-{id}.");
@@ -424,24 +609,42 @@ pub fn run(
     mirrors: &[String],
     live: &Live,
 ) -> Result<Imported, String> {
-    let id = model::slug(repo.split('/').nth(1).unwrap_or(repo));
+    run_with(repo, root, token, mirrors, live, None)
+}
+
+/// v1.55：带"用户挑过的资产"的版本。`want = None` 时行为与 v1.54 完全一致
+/// （走 [`pick_windows`] 的默认答案），老调用点不用改。
+pub fn run_with(
+    repo: &str,
+    root: &Path,
+    token: Option<&str>,
+    mirrors: &[String],
+    live: &Live,
+    want: Option<&Want>,
+) -> Result<Imported, String> {
     live.set(Phase::Api, 0, 0, format!("查询 {repo} 的最新 release"));
     let rel = fetch::latest(repo, token, 25_000)?;
     if live.cancelled() {
         live.set_phase(Phase::Cancelled);
         return Err("已取消".to_string());
     }
-    let asset = pick_windows(&rel).ok_or_else(|| {
-        format!(
-            "{repo} 的 {} 里没有可用的 Windows x64 资产（共 {} 个文件）。\
-             可以手动下载后拖到窗口里登记。",
-            rel.tag,
-            rel.assets.len()
-        )
-    })?;
+    let asset = match want {
+        Some(w) => asset_of(&rel, w)?,
+        None => pick_windows(&rel).ok_or_else(|| {
+            format!(
+                "{repo} 的 {} 里没有可用的 Windows x64 资产（共 {} 个文件）。\
+                 可以手动下载后拖到窗口里登记。",
+                rel.tag,
+                rel.assets.len()
+            )
+        })?,
+    };
 
+    // v1.55：多选下载时同一仓库会同时跑几个任务，临时目录与载荷必须按资产名分开，
+    // 否则后一个任务会把前一个的 staging 删掉。
+    let key = stage_key(repo, want.map(|w| w.asset.as_str()));
     let stage_root = root.join("data").join("staging");
-    let stage = stage_root.join(format!("gh-{id}"));
+    let stage = stage_root.join(format!("gh-{key}"));
     // 临时文件必须带原资产的扩展名：`fetch::unpack` 靠扩展名判断
     // "zip 要解、其它当单文件复制"，一律叫 .bin 的话 zip 会被原样复制进包目录。
     let ext = asset
@@ -449,12 +652,12 @@ pub fn run(
         .rsplit_once('.')
         .map(|(_, e)| e.to_ascii_lowercase())
         .unwrap_or_else(|| "bin".to_string());
-    let bin = stage_root.join(format!("gh-{id}.{ext}"));
+    let bin = stage_root.join(format!("gh-{key}.{ext}"));
     let _ = std::fs::remove_dir_all(&stage);
     // v1.39：`bin` **不再无条件删除**。它的存在代表"上次下到一半"，
     // `fetch::download_progress` 会用 Range 接着写（断点续传）。
     // 但扩展名变了（上次挑到 .zip、这次挑到 .exe）那份旧载荷没用了，删掉免得攒垃圾。
-    prune_payloads(&stage_root, &id, &bin);
+    prune_payloads(&stage_root, &key, &bin);
 
     let total = asset.size;
     live.set(
@@ -572,11 +775,16 @@ pub fn run(
         });
 
     let repo_name = repo.split('/').nth(1).unwrap_or(repo);
+    let mut name = display_name(repo_name, &exe_rel);
+    // v1.55：多选时同名两条包分不清是安装版还是便携版，按用户挑的形态补个后缀
+    if let Some(w) = want {
+        name.push_str(&w.suffix);
+    }
     let imported = Imported {
         repo: repo.to_string(),
         tag: rel.tag.clone(),
         version: rel.version.clone(),
-        name: display_name(repo_name, &exe_rel),
+        name,
         desc: digest(&rel.body),
         homepage: format!("https://github.com/{repo}"),
         asset: asset.name.clone(),
@@ -847,10 +1055,109 @@ mod tests {
     }
 
     fn asset(name: &str) -> fetch::Asset {
+        // 体积给个"正常安装包"的量级：`form_of` 会把几百 KB 的 setup 当在线引导器降级
         fetch::Asset {
             name: name.to_string(),
             url: format!("https://github.com/o/r/releases/download/v1/{name}"),
-            size: 1,
+            size: 120_000_000,
         }
+    }
+
+    fn rel_of(assets: Vec<&str>, body: &str) -> fetch::Release {
+        fetch::Release {
+            tag: "v1.9.4".into(),
+            version: "1.9.4".into(),
+            page: String::new(),
+            body: body.to_string(),
+            assets: assets.into_iter().map(asset).collect(),
+        }
+    }
+
+    /// v1.55：清单要列出全部 Windows 版本（按形态排序），arm/32 位/外平台一律不列
+    #[test]
+    fn candidates_lists_windows_forms_in_order() {
+        let rel = rel_of(
+            vec![
+                "tool-1.9.4-windows-portable.zip",
+                "tool-1.9.4.msi",
+                "tool-1.9.4-setup.exe",
+                "tool-1.9.4-arm64.zip",
+                "tool-1.9.4-win32.zip",
+                "tool-1.9.4.dmg",
+                "tool-1.9.4.AppImage",
+            ],
+            "",
+        );
+        let c = candidates(&rel);
+        let names: Vec<&str> = c.iter().map(|x| x.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec![
+                "tool-1.9.4-setup.exe",
+                "tool-1.9.4.msi",
+                "tool-1.9.4-windows-portable.zip"
+            ],
+            "安装版在前、便携版在后；arm64/win32/dmg/AppImage 都不列"
+        );
+        assert_eq!(c[0].form_label(), "安装版");
+        assert_eq!(c[1].form_label(), "安装版");
+        assert_eq!(c[2].form_label(), "便携版");
+    }
+
+    /// v1.55：说明文本里的倾向决定默认勾哪个
+    #[test]
+    fn form_bias_reads_docs() {
+        // 提到管理员 / 替换系统组件 → 偏安装版（负分）
+        assert!(form_bias("Requires administrator privileges to install the shell extension") < 0);
+        // 免安装 / 解压即用 → 偏便携（正分）
+        assert!(form_bias("Portable build, no installation required, just run the exe") > 0);
+        assert!(form_bias("绿色版，免安装") > 0);
+        assert_eq!(form_bias("A tiny tool for Windows."), 0);
+    }
+
+    /// v1.55：默认推荐与理由
+    #[test]
+    fn suggest_picks_by_docs_then_falls_back() {
+        let rel = rel_of(
+            vec!["tool-1.9.4.msi", "tool-1.9.4-windows-portable.zip"],
+            "",
+        );
+        let c = candidates(&rel);
+        // 说明里只提便携 → 便携
+        let (i, why) = suggest(&rel, &c, Some("Portable zip, no install needed."));
+        assert_eq!(c[i].form_label(), "便携版");
+        assert!(why.contains("便携"), "why={why}");
+        // 说明里提到需要管理员 → 安装版
+        let (i, why) = suggest(
+            &rel,
+            &c,
+            Some("Run as administrator: it replaces system components."),
+        );
+        assert_eq!(c[i].form_label(), "安装版");
+        assert!(why.contains("安装"), "why={why}");
+        // 说明里什么都没写 → 回到 v1.30 的安装版优先
+        let (i, _) = suggest(&rel, &c, None);
+        assert_eq!(c[i].form_label(), "安装版");
+        // 只有一类时不用看说明
+        let only = rel_of(vec!["tool-1.9.4-windows-portable.zip"], "administrator");
+        let oc = candidates(&only);
+        let (i, why) = suggest(&only, &oc, Some("requires admin"));
+        assert_eq!(oc[i].form_label(), "便携版");
+        assert!(why.contains("只提供"), "why={why}");
+    }
+
+    /// v1.55：同一仓库不同资产的 staging 键必须分开，否则互相删目录
+    #[test]
+    fn stage_key_separates_assets() {
+        let a = stage_key(
+            "o/komi-store",
+            Some("Komi-Store-1.9.4-windows-portable.zip"),
+        );
+        let b = stage_key("o/komi-store", Some("Komi-Store-1.9.4.msi"));
+        let d = stage_key("o/komi-store", None);
+        assert_ne!(a, b);
+        assert_ne!(a, d);
+        assert!(a.starts_with("komi-store-"), "a={a}");
+        assert_eq!(d, "komi-store");
     }
 }

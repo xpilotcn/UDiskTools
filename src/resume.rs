@@ -48,7 +48,16 @@ pub enum Task {
     /// 重查而不是存死 URL 的原因：资产链接是 302 短链，隔几小时就可能失效；
     /// 版本号变了下到的文件名也会变，自然就走"新包"，旧的半截文件由导入流程清掉。
     #[serde(rename = "gh-import")]
-    GhImport { repo: String, cat: String },
+    GhImport {
+        repo: String,
+        cat: String,
+        /// v1.55：用户挑定的资产名（`None` = 用默认挑法）
+        #[serde(default)]
+        asset: Option<String>,
+        /// v1.55：包名后缀（多选时区分同名包）
+        #[serde(default)]
+        suffix: String,
+    },
     /// 详情页"其他版本"下载：只下不装，URL 现成，直接存下来。
     #[serde(rename = "variant")]
     Variant {
@@ -71,7 +80,14 @@ impl Task {
     /// 这条记录该落在哪个文件上。任务身份 = 文件名，所以 `clear` 不用再存路径。
     pub fn file_name(&self) -> String {
         match self {
-            Task::GhImport { repo, .. } => format!("gh-{}.json", safe(&repo.replace('/', "-"))),
+            Task::GhImport { repo, asset, .. } => {
+                let base = format!("gh-{}", safe(&repo.replace('/', "-")));
+                match asset {
+                    // v1.55：多选时同一 repo 有多个任务，文件名必须带资产区分
+                    Some(a) => format!("{base}-{}.json", safe(&crate::model::slug(a))),
+                    None => format!("{base}.json"),
+                }
+            }
             Task::Variant { pkg_id, .. } => format!("var-{}.json", safe(pkg_id)),
             Task::Update { pkg_id, .. } => format!("upd-{}.json", safe(pkg_id)),
         }
@@ -80,7 +96,10 @@ impl Task {
     /// 给人看的短标签（日志 / 状态栏）
     pub fn label(&self) -> String {
         match self {
-            Task::GhImport { repo, .. } => format!("GitHub 导入 {repo}"),
+            Task::GhImport { repo, asset, .. } => match asset {
+                Some(a) => format!("GitHub 导入 {repo}（{a}）"),
+                None => format!("GitHub 导入 {repo}"),
+            },
             Task::Variant { name, .. } => format!("版本下载 {name}"),
             Task::Update { name, .. } => format!("更新 {name}"),
         }
@@ -177,6 +196,8 @@ mod tests {
         let gh = Task::GhImport {
             repo: "Ray-lea/Argus".into(),
             cat: "cat_optimize".into(),
+            asset: None,
+            suffix: String::new(),
         };
         let var = Task::Variant {
             pkg_id: "lightc".into(),
@@ -226,6 +247,27 @@ mod tests {
         assert_eq!(got.len(), 2, "只该删掉指定的那条");
         assert!(!got.iter().any(|t| matches!(t, Task::GhImport { .. })));
 
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v1.55：同一 repo 选了多个资产，续传记录不能互相覆盖
+    #[test]
+    fn multi_asset_same_repo_kept_apart() {
+        let root = tmp_root("multi-asset");
+        for (a, s) in [
+            ("b-portable.zip", "（便携版）"),
+            ("b-setup.exe", "（安装版）"),
+        ] {
+            let t = Task::GhImport {
+                repo: "a/b".into(),
+                cat: "cat_other".into(),
+                asset: Some(a.into()),
+                suffix: s.into(),
+            };
+            save(&root, &t).expect("写记录");
+        }
+        let got = scan(&root);
+        assert_eq!(got.len(), 2, "两个资产要各留一条记录");
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -203,6 +203,7 @@ fn main() -> eframe::Result {
         println!("  --show-update     启动即打开更新面板并拉取（文档截图用）");
         println!("  --show-settings   启动即打开设置面板（文档截图用）");
         println!("  --show-editor [ID]  启动即打开包编辑器：不带 ID = 新建，带 ID = 编辑该包");
+        println!("  --show-pick URL     启动即打开「下载清单」（会真查一次 GitHub，截图/自测用）");
         println!("  --show-detail ID    启动即打开该包的右侧详情抽屉（FR-05.21）");
         println!(
             "  --show-doc ID       同上，并立刻展开完整说明（截图 / 自测用；正常是手动点按钮）"
@@ -252,6 +253,8 @@ fn main() -> eframe::Result {
     let mut delete_id: Option<String> = None;
     let mut remove_only = false;
     let mut show_editor: Option<String> = None;
+    // v1.55：启动即打开「下载清单」弹窗（截图 / 自测）
+    let mut show_pick: Option<String> = None;
     let mut fake_apply = 0usize;
     let mut fake_upd = 0usize;
     let mut show_lib = false;
@@ -546,6 +549,15 @@ fn main() -> eframe::Result {
                 show_editor = Some(val);
                 i += step;
             }
+            // v1.55：启动即打开「下载清单」弹窗（截图 / 自测用，会真查一次 GitHub）
+            "--show-pick" => {
+                if let Some(v) = args.get(i + 1) {
+                    show_pick = Some(v.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
             "--shot-frame" => {
                 shot_frame = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(6);
                 i += 2;
@@ -818,6 +830,7 @@ fn main() -> eframe::Result {
                 show_update,
                 show_settings,
                 show_editor,
+                show_pick,
                 fake_apply,
                 fake_upd,
                 show_lib,

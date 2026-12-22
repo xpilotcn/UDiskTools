@@ -21,11 +21,17 @@ use std::path::{Path, PathBuf};
 /// 队列文件（相对 `<root>/data/`）
 pub const FILE: &str = "queue.json";
 
-/// 一条排队项。字段就两个：重跑一次导入所需的最小信息，别的都能重查。
+/// 一条排队项。字段是重跑一次导入所需的最小信息，别的都能重查。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Item {
     pub repo: String,
     pub cat: String,
+    /// v1.55：用户挑的那份资产；`None` = 沿用默认挑法（老队列文件读进来就是 None）
+    #[serde(default)]
+    pub asset: Option<String>,
+    /// v1.55：包名后缀，多选时用「（安装版）」这类区分同名包
+    #[serde(default)]
+    pub suffix: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -77,9 +83,12 @@ pub fn load(root: &Path) -> Vec<Item> {
         Ok(b) => {
             let mut out: Vec<Item> = Vec::new();
             for it in b.items {
-                // 同一个 repo 出现两次只留第一条：导入是按 repo 建包的，
-                // 排两遍只会让第二条撞 ID。
-                if it.repo.trim().is_empty() || out.iter().any(|x| x.repo == it.repo) {
+                // 同一个 repo + 同一个资产出现两次只留第一条：导入是按 repo 建包的，
+                // 排两遍只会让第二条撞 ID。v1.55 起同一 repo 的不同资产算两条
+                // （用户多选安装版 + 便携版是正常需求）。
+                if it.repo.trim().is_empty()
+                    || out.iter().any(|x| x.repo == it.repo && x.asset == it.asset)
+                {
                     continue;
                 }
                 out.push(it);
@@ -118,10 +127,14 @@ mod tests {
             Item {
                 repo: "Ray-lea/Argus".into(),
                 cat: "cat_optimize".into(),
+                asset: None,
+                suffix: String::new(),
             },
             Item {
                 repo: "qingjian-team/qingjian".into(),
                 cat: "cat_office".into(),
+                asset: Some("qingjian-portable.zip".into()),
+                suffix: "（便携版）".into(),
             },
         ]
     }
@@ -156,6 +169,23 @@ mod tests {
         assert_eq!(got[0].repo, "a/b");
         assert_eq!(got[0].cat, "c1");
         assert_eq!(got[1].repo, "d/e");
+    }
+
+    /// v1.55：同一 repo 的不同资产要各留一条（用户多选安装版 + 便携版）
+    #[test]
+    fn same_repo_different_asset_kept() {
+        let root = tmp_root("multi");
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let raw = r#"{"schema_version":1,"items":[
+            {"repo":"a/b","cat":"c1","asset":"b-portable.zip","suffix":"（便携版）"},
+            {"repo":"a/b","cat":"c1","asset":"b-setup.exe","suffix":"（安装版）"},
+            {"repo":"a/b","cat":"c1","asset":"b-portable.zip","suffix":"（便携版）"}
+        ]}"#;
+        std::fs::write(path(&root), raw.as_bytes()).unwrap();
+        let got = load(&root);
+        assert_eq!(got.len(), 2, "同资产重复要去重，不同资产要留");
+        assert_eq!(got[0].asset.as_deref(), Some("b-portable.zip"));
+        assert_eq!(got[1].asset.as_deref(), Some("b-setup.exe"));
     }
 
     /// 坏文件不能让启动失败：当空队列，原文件改名留证

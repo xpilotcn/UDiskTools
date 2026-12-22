@@ -301,6 +301,8 @@ pub struct LaunchArgs {
     pub show_settings: bool,
     /// 启动即打开包编辑器：`Some("")` = 新建，`Some(id)` = 编辑该包（文档截图用）
     pub show_editor: Option<String>,
+    /// v1.55：启动即打开「下载清单」（截图 / 自测用，会真查一次 GitHub）
+    pub show_pick: Option<String>,
     /// 启动即打开详情抽屉（截图 / 命令行用）
     pub show_detail: Option<String>,
     /// v1.36：配合 `show_detail`，启动即把完整说明展开（截图核验渲染与标注用）
@@ -406,6 +408,8 @@ pub struct App {
     /// 设置窗口是否打开（FR-10.1）
     show_settings: bool,
     show_editor: Option<String>,
+    /// v1.55：启动即打开「下载清单」（一次性，取走即清）
+    pick_demo: Option<String>,
     show_detail: Option<String>,
     /// v1.36：`--show-doc` 是否在打开详情后立刻展开完整说明
     show_doc: bool,
@@ -482,13 +486,69 @@ pub struct App {
     icon_done: bool,
     /// v1.40：上次装图标时的 pixels_per_point；跨屏拖动改变 DPI 后按新档重画，避免系统缩放发虚
     icon_ppp: f32,
-    /// v1.41：排队的 GitHub 一键导入（repo, 分类）。当前那条在跑时点"拉取并新建"就排这里，
+    /// v1.41：排队的 GitHub 一键导入。当前那条在跑时点"拉取并新建"就排这里，
     /// 一条结束自动接着起下一条——以前是直接拒绝，用户点了像"没反应"。
-    gh_queue: std::collections::VecDeque<(String, String)>,
+    /// v1.55：带上用户在下载清单里挑定的资产与包名后缀。
+    gh_queue: std::collections::VecDeque<GhQueued>,
     /// v1.43：详情页的 GitHub star 数，按 **repo** 缓存（换包看同一个仓库不重复请求）
     stars: std::collections::HashMap<String, (StarsState, Instant)>,
     /// v1.43：正在跑的那一发 star 查询（repo + 结果通道），同一时刻只查一个
     stars_rx: Option<(String, std::sync::mpsc::Receiver<Result<u64, String>>)>,
+    /// v1.55：新建软件包时的「下载清单」弹窗（挑版本用）
+    pick: Option<PickState>,
+    /// v1.55：清单探测的返回通道（查 release + 读说明）
+    pick_rx: Option<std::sync::mpsc::Receiver<Result<PickProbe, String>>>,
+}
+
+/// v1.55：探测到的一批候选（后台线程 → UI 线程的载荷）
+struct PickProbe {
+    tag: String,
+    cands: Vec<ghimport::Cand>,
+    rec: usize,
+    why: String,
+}
+
+/// v1.55：新建软件包时的「下载清单」。
+///
+/// 需求来自一个具体坑：`komi-store` 同时给了 `.msi` 和 `-portable.zip`，
+/// 老逻辑按"安装版优先"静默挑了 186 MB 的 msi，用户想要的却是便携版。
+/// 所以这里把全部 Windows 资产摆出来让用户勾，至少一个，默认帮用户猜一个。
+struct PickState {
+    repo: String,
+    cat: String,
+    /// 还在查 release / 读说明
+    busy: bool,
+    err: String,
+    tag: String,
+    cands: Vec<ghimport::Cand>,
+    checked: Vec<bool>,
+    /// 默认勾选的那一项（画「推荐」角标用）
+    rec: usize,
+    why: String,
+}
+
+/// v1.55：排队中的一条 GitHub 导入。
+///
+/// 与 v1.44 的 `(repo, cat)` 二元组相比多了 `asset`/`suffix`：用户在「下载清单」里
+/// 挑的是**具体哪个资产**，排队落盘再读回来必须能还原这个选择，不能又回到自动挑。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GhQueued {
+    repo: String,
+    cat: String,
+    /// `None` = 没弹清单 / 沿用默认挑法
+    asset: Option<String>,
+    /// 包名后缀：多选时用「（安装版）」这类区分同名包
+    suffix: String,
+}
+
+impl GhQueued {
+    /// 换成 `ghimport` 侧的要求结构（`None` = 让它自己挑）
+    fn want(&self) -> Option<ghimport::Want> {
+        self.asset.as_ref().map(|a| ghimport::Want {
+            asset: a.clone(),
+            suffix: self.suffix.clone(),
+        })
+    }
 }
 
 /// v1.25 GitHub 一键导入的 UI 侧任务。
@@ -504,6 +564,9 @@ struct DlJob {
     title: String,
     /// 落到哪个分类（点"提交"时编辑器里选中的那个）
     cat: String,
+    /// v1.55：这一条下的是哪个资产（`None` = 自动挑）。查重要看它，
+    /// 否则同一仓库的安装版 + 便携版会被当成重复任务。
+    asset: Option<String>,
     live: std::sync::Arc<ghimport::Live>,
     rx: std::sync::mpsc::Receiver<Result<ghimport::Imported, String>>,
     t0: Instant,
@@ -908,6 +971,7 @@ impl App {
             shot_frame: args.shot_frame,
             show_settings: args.show_settings,
             show_editor: args.show_editor,
+            pick_demo: args.show_pick,
             show_detail: args.show_detail,
             show_doc: args.show_doc,
             doc_hidden: args.doc_hidden,
@@ -949,6 +1013,8 @@ impl App {
             gh_queue: std::collections::VecDeque::new(),
             stars: std::collections::HashMap::new(),
             stars_rx: None,
+            pick: None,
+            pick_rx: None,
         };
         app.rebuild();
         // 截图/自测专用：预置一段假进度，用来目检进度条与按钮排版（不碰磁盘）
@@ -1109,6 +1175,7 @@ impl App {
                 repo: "ray-lea/argus".to_string(),
                 title: "Ray-lea/Argus · 最新 release".to_string(),
                 cat: String::new(),
+                asset: None,
                 live,
                 rx,
                 t0: Instant::now(),
@@ -1143,6 +1210,7 @@ impl App {
                     repo: format!("demo/proj{}", i + 1),
                     title: format!("demo/Proj{} · 最新 release", i + 1),
                     cat: String::new(),
+                    asset: None,
                     live,
                     rx,
                     t0: Instant::now(),
@@ -1183,6 +1251,7 @@ impl App {
                     repo: repo.to_string(),
                     title: title.to_string(),
                     cat: String::new(),
+                    asset: None,
                     live: std::sync::Arc::new(ghimport::Live::new()),
                     rx,
                     t0: Instant::now(),
@@ -2614,7 +2683,18 @@ impl App {
     ///
     /// v1.41：**正在下时不再拒绝**——校验通过就排进 `gh_queue`，有空槽自动接着起。
     /// v1.45：并发上限来自设置（1..5，默认 3），不是"同时只能一个"。
-    fn start_gh_import(&mut self, ctx: &egui::Context, url: &str, cat: String) -> bool {
+    /// v1.55：带"下载清单里挑定的资产"的启动入口。
+    ///
+    /// `asset = None` 时与老行为一致（自动挑一个）；`asset = Some(名字)` 时
+    /// 只下这个文件，`suffix` 用来给包名加「（安装版）」这类区分同名包。
+    fn start_gh_import_asset(
+        &mut self,
+        ctx: &egui::Context,
+        url: &str,
+        cat: String,
+        asset: Option<String>,
+        suffix: String,
+    ) -> bool {
         if self.readonly {
             self.status = "只读模式：不能新建软件包".to_string();
             return false;
@@ -2632,14 +2712,26 @@ impl App {
         if ghimport::parse_repo(&repo).is_err() {
             return false;
         }
-        let running: Vec<String> = self
+        let running: Vec<(String, Option<String>)> = self
             .dl
             .iter()
             .filter(|d| d.done.is_none())
-            .map(|d| d.repo.clone())
+            .map(|d| (d.repo.clone(), d.asset.clone()))
             .collect();
         let slot = self.running_n() < self.max_dl();
-        match queue_plan(&running, &self.gh_queue, &repo, slot) {
+        let queued = GhQueued {
+            repo: repo.clone(),
+            cat,
+            asset,
+            suffix,
+        };
+        match queue_plan(
+            &running,
+            &self.gh_queue,
+            &repo,
+            queued.asset.as_deref(),
+            slot,
+        ) {
             QueuePlan::Duplicate => {
                 self.status = format!("{repo} 已经在下载或排队中，不重复添加");
                 self.toast = Some((format!("{repo} 已在队列"), Instant::now()));
@@ -2647,7 +2739,7 @@ impl App {
                 true
             }
             QueuePlan::Enqueue => {
-                self.gh_queue.push_back((repo.clone(), cat));
+                self.gh_queue.push_back(queued);
                 let n = self.gh_queue.len();
                 self.status = format!("已排队：{repo}（排在 {n} 个之后，有空位就自动开始）");
                 self.toast = Some((format!("已排队 {repo}"), Instant::now()));
@@ -2658,7 +2750,7 @@ impl App {
                 ctx.request_repaint();
                 true
             }
-            QueuePlan::Start => self.spawn_gh_import(ctx, repo, cat),
+            QueuePlan::Start => self.spawn_gh_import_q(ctx, queued),
         }
     }
 
@@ -2673,8 +2765,13 @@ impl App {
         if !self.dl[pos].paused {
             return;
         }
-        let (repo, cat, title) = match self.dl[pos].journal.clone() {
-            Some(resume::Task::GhImport { repo, cat }) => (repo, cat, self.dl[pos].title.clone()),
+        let (repo, cat, asset, suffix, title) = match self.dl[pos].journal.clone() {
+            Some(resume::Task::GhImport {
+                repo,
+                cat,
+                asset,
+                suffix,
+            }) => (repo, cat, asset, suffix, self.dl[pos].title.clone()),
             _ => {
                 self.status = "续传信息缺失，已重新排队".to_string();
                 self.dl.remove(pos);
@@ -2682,7 +2779,15 @@ impl App {
             }
         };
         self.dl.remove(pos);
-        self.spawn_gh_import(ctx, repo, cat);
+        self.spawn_gh_import_q(
+            ctx,
+            GhQueued {
+                repo,
+                cat,
+                asset,
+                suffix,
+            },
+        );
         self.status = format!("继续下载：{title}（从断点接着下）");
         crate::log::info(format!("继续已暂停的 GitHub 导入：{title}"));
     }
@@ -2692,14 +2797,14 @@ impl App {
         let Some(pos) = self.dl.iter().position(|j| j.id == id) else {
             return;
         };
-        let Some(resume::Task::GhImport { repo, .. }) = self.dl[pos].journal.clone() else {
+        let Some(resume::Task::GhImport { repo, asset, .. }) = self.dl[pos].journal.clone() else {
             self.dl.remove(pos);
             return;
         };
         if let Some(t) = &self.dl[pos].journal {
             resume::clear(&self.root, t);
         }
-        crate::ghimport::drop_partial(&self.root, &repo);
+        crate::ghimport::drop_partial_asset(&self.root, &repo, asset.as_deref());
         self.dl.remove(pos);
         self.status = format!("已取消并清理：{repo}（分片已删）");
         crate::log::info(format!("取消暂停中的 GitHub 导入并清分片：{repo}"));
@@ -2783,12 +2888,13 @@ impl App {
             if guard > 32 {
                 break;
             }
-            if let Some((repo, cat)) = self.gh_queue.pop_front() {
+            if let Some(q) = self.gh_queue.pop_front() {
                 // v1.44：出队即落盘——这一条已经转进 `resume/`（或直接失败），
                 // 队列文件里就不该再有它，否则下次启动会重复导一遍
                 self.save_queue();
-                if !self.spawn_gh_import(ctx, repo.clone(), cat) {
-                    crate::log::warn(format!("队列里的 GitHub 导入起不来，已丢弃：{repo}"));
+                let label = q.repo.clone();
+                if !self.spawn_gh_import_q(ctx, q) {
+                    crate::log::warn(format!("队列里的 GitHub 导入起不来，已丢弃：{label}"));
                 }
                 continue;
             }
@@ -2942,9 +3048,11 @@ impl App {
         let items: Vec<crate::queue::Item> = self
             .gh_queue
             .iter()
-            .map(|(repo, cat)| crate::queue::Item {
-                repo: repo.clone(),
-                cat: cat.clone(),
+            .map(|q| crate::queue::Item {
+                repo: q.repo.clone(),
+                cat: q.cat.clone(),
+                asset: q.asset.clone(),
+                suffix: q.suffix.clone(),
             })
             .collect();
         let n = items.len();
@@ -2956,6 +3064,31 @@ impl App {
             }
             Err(e) => crate::log::warn(format!("队列落盘失败（本次退出会丢排队项）：{e}")),
         }
+    }
+
+    /// v1.55：清单里是否已经装过这个仓库的这个资产。
+    ///
+    /// `asset = None` 时只看仓库（老队列文件没有资产字段）；
+    /// 有资产时要求 `package_source.asset_include` 对得上，这样同一仓库的
+    /// 安装版 + 便携版才能各算一条。
+    fn already_installed(&self, repo: &str, asset: Option<&str>) -> bool {
+        self.catalog.packages.iter().any(|p| {
+            let src = p.extra.get("package_source");
+            let same_repo = src
+                .and_then(|v| v.get("repo"))
+                .and_then(|v| v.as_str())
+                .is_some_and(|r| r.eq_ignore_ascii_case(repo));
+            if !same_repo {
+                return false;
+            }
+            match asset {
+                None => true,
+                Some(a) => src
+                    .and_then(|v| v.get("asset_include"))
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(a)),
+            }
+        })
     }
 
     /// v1.44：启动时把上次没开始的排队项接回来，并立刻试着起队头。
@@ -2971,19 +3104,25 @@ impl App {
         let mut kept = 0usize;
         let mut skipped = 0usize;
         for it in items {
-            let installed = self.catalog.packages.iter().any(|p| {
-                p.extra
-                    .get("package_source")
-                    .and_then(|v| v.get("repo"))
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|r| r.eq_ignore_ascii_case(&it.repo))
-            });
-            if installed || self.gh_queue.iter().any(|(r, _)| r == &it.repo) {
+            // v1.55：判定"已装过"要看资产——同一仓库选了安装版 + 便携版时，
+            // 只按 repo 判会把第二条也当已完成跳过。
+            let installed = self.already_installed(&it.repo, it.asset.as_deref());
+            if installed
+                || self
+                    .gh_queue
+                    .iter()
+                    .any(|q| q.repo == it.repo && q.asset == it.asset)
+            {
                 skipped += 1;
                 crate::log::info(format!("排队项已存在，跳过：{}（{skipped}）", it.repo));
                 continue;
             }
-            self.gh_queue.push_back((it.repo, it.cat));
+            self.gh_queue.push_back(GhQueued {
+                repo: it.repo,
+                cat: it.cat,
+                asset: it.asset,
+                suffix: it.suffix,
+            });
             kept += 1;
         }
         if kept > 0 {
@@ -3002,6 +3141,26 @@ impl App {
 
     /// 真正起线程：repo 已校验过
     fn spawn_gh_import(&mut self, ctx: &egui::Context, repo: String, cat: String) -> bool {
+        self.spawn_gh_import_q(
+            ctx,
+            GhQueued {
+                repo,
+                cat,
+                asset: None,
+                suffix: String::new(),
+            },
+        )
+    }
+
+    /// v1.55：真正起线程——带上用户挑定的资产（`None` = 自动挑）。
+    fn spawn_gh_import_q(&mut self, ctx: &egui::Context, q: GhQueued) -> bool {
+        let want = q.want();
+        let GhQueued {
+            repo,
+            cat,
+            asset,
+            suffix,
+        } = q;
         let token = crate::cred::load_token(&self.root);
         let mirrors = self.prefs.mirrors.clone();
         let root = self.root.clone();
@@ -3013,21 +3172,35 @@ impl App {
         let journal = resume::Task::GhImport {
             repo: repo.clone(),
             cat: cat.clone(),
+            asset: asset.clone(),
+            suffix: suffix.clone(),
         };
         if let Err(e) = resume::save(&self.root, &journal) {
             crate::log::warn(format!("写续传记录失败（本次下载不可续传）：{e}"));
         }
         let repo_w = repo.clone();
         std::thread::spawn(move || {
-            let r = ghimport::run(&repo_w, &root, token.as_deref(), &mirrors, &live_w);
+            let r = ghimport::run_with(
+                &repo_w,
+                &root,
+                token.as_deref(),
+                &mirrors,
+                &live_w,
+                want.as_ref(),
+            );
             let _ = tx.send(r);
         });
         let id = self.next_task_id();
+        let title = match &asset {
+            Some(a) => format!("{repo} · {a}"),
+            None => format!("{repo} · 最新 release"),
+        };
         self.dl.push(DlJob {
             id,
             repo: repo.clone(),
-            title: format!("{repo} · 最新 release"),
+            title,
             cat,
+            asset,
             live,
             rx,
             t0: Instant::now(),
@@ -3039,7 +3212,7 @@ impl App {
             paused: false,
         });
         self.show_dl = true;
-        self.status = format!("正在从 GitHub 拉取 {repo} 的最新 Windows x64 包…");
+        self.status = format!("正在从 GitHub 拉取 {repo} …");
         crate::log::info(format!("GitHub 一键导入：{repo}"));
         ctx.request_repaint();
         true
@@ -3838,11 +4011,15 @@ impl App {
             });
         }
         // v1.41：排队中的一键导入也列出来——点了"拉取并新建"却没动静，就是因为看不到它
-        for (i, (repo, _cat)) in self.gh_queue.iter().enumerate() {
+        for (i, q) in self.gh_queue.iter().enumerate() {
+            let title = match &q.asset {
+                Some(a) => format!("{} · {a}", q.repo),
+                None => format!("{} · 最新 release", q.repo),
+            };
             items.push(Item {
                 kind: Kind::Queued,
                 id: None,
-                title: format!("{repo} · 最新 release"),
+                title,
                 tag: "排队中".to_string(),
                 line: format!("第 {} 位，有空位就自动开始", i + 1),
                 note: String::new(),
@@ -4738,10 +4915,10 @@ impl App {
             self.pump_jobs(ctx);
         }
         if let Some(i) = queue_drop
-            && let Some((repo, _)) = self.gh_queue.remove(i)
+            && let Some(q) = self.gh_queue.remove(i)
         {
-            self.status = format!("已把 {repo} 移出队列");
-            crate::log::info(format!("GitHub 导入出队：{repo}"));
+            self.status = format!("已把 {} 移出队列", q.repo);
+            crate::log::info(format!("GitHub 导入出队：{}", q.repo));
             self.save_queue();
         }
         if queue_clear && !self.gh_queue.is_empty() {
@@ -4756,6 +4933,313 @@ impl App {
         }
         if close {
             self.show_dl = false;
+        }
+    }
+
+    /// v1.55：点「拉取并新建」时先探一遍这个仓库有哪些 Windows 版本，
+    /// 拿回来摆成「下载清单」让用户勾——不再替用户决定安装版还是便携版。
+    fn begin_pick(&mut self, ctx: &egui::Context, url: &str, cat: String) {
+        if self.readonly {
+            self.status = "只读模式：不能新建软件包".to_string();
+            return;
+        }
+        let repo = match ghimport::parse_repo(url) {
+            Ok(r) => r,
+            Err(e) => {
+                if let Some(ed) = self.editor.as_mut() {
+                    ed.err = e.clone();
+                }
+                self.status = format!("GitHub 地址有误：{}", first_line(&e));
+                return;
+            }
+        };
+        self.pick = Some(PickState {
+            repo: repo.clone(),
+            cat,
+            busy: true,
+            err: String::new(),
+            tag: String::new(),
+            cands: Vec::new(),
+            checked: Vec::new(),
+            rec: 0,
+            why: String::new(),
+        });
+        self.pick_rx = None;
+        let root = self.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.pick_rx = Some(rx);
+        std::thread::spawn(move || {
+            let r = (|| -> Result<PickProbe, String> {
+                let token = crate::cred::load_token(&root);
+                let rel = crate::fetch::latest(&repo, token.as_deref(), 25_000)?;
+                let cands = ghimport::candidates(&rel);
+                if cands.is_empty() {
+                    return Err(format!(
+                        "{} 的 {} 里没有 Windows 版本（共 {} 个文件）",
+                        repo,
+                        rel.tag,
+                        rel.assets.len()
+                    ));
+                }
+                // 说明文档：先看 release 正文，没倾向再翻 README（多一次请求，只在需要时发）
+                let mut readme = None;
+                if ghimport::form_bias(&rel.body) == 0 {
+                    readme = crate::source::fetch_readme_auto(&root, &repo)
+                        .ok()
+                        .map(|(text, _from)| text);
+                }
+                let (rec, why) = ghimport::suggest(&rel, &cands, readme.as_deref());
+                Ok(PickProbe {
+                    tag: rel.tag.clone(),
+                    cands,
+                    rec,
+                    why,
+                })
+            })();
+            let _ = tx.send(r);
+        });
+        ctx.request_repaint();
+    }
+
+    /// v1.55：收「下载清单」探测结果（每帧调）
+    fn poll_pick(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.pick_rx else { return };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.pick_rx = None;
+                if let Some(p) = self.pick.as_mut() {
+                    p.busy = false;
+                    match r {
+                        Ok(probe) => {
+                            p.tag = probe.tag;
+                            p.checked = vec![false; probe.cands.len()];
+                            if let Some(slot) = p.checked.get_mut(probe.rec) {
+                                *slot = true;
+                            }
+                            p.rec = probe.rec;
+                            p.cands = probe.cands;
+                            p.why = probe.why;
+                        }
+                        Err(e) => {
+                            p.err = e;
+                        }
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pick_rx = None,
+        }
+    }
+
+    /// v1.55：「下载清单」弹窗——列出全部 Windows 版本，多选，至少一个。
+    fn pick_window(&mut self, ctx: &egui::Context) {
+        if self.pick.is_none() {
+            return;
+        }
+        let screen = ctx.content_rect();
+        let w = 620.0f32.min((screen.width() - 60.0).max(380.0));
+        let start = egui::pos2(
+            (screen.center().x - w * 0.5).max(screen.min.x + 12.0),
+            (screen.min.y + 60.0).max(screen.min.y + 8.0),
+        );
+        let mut cancel = false;
+        let mut confirm = false;
+        let mut clicked: Option<usize> = None;
+
+        egui::Area::new(egui::Id::unique("pick_area"))
+            .fixed_pos(start)
+            .order(egui::Order::Foreground)
+            .movable(true)
+            .show(ctx, |ui| {
+                let p = theme::pal(ui);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0, p.line))
+                    .corner_radius(egui::CornerRadius::same(14))
+                    .inner_margin(egui::Margin::symmetric(14, 10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 20,
+                        spread: 0,
+                        color: Color32::from_black_alpha(if p.dark { 90 } else { 26 }),
+                    })
+                    .show(ui, |ui| {
+                        ui.set_width(w);
+                        let Some(pk) = self.pick.as_ref() else { return };
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("下载清单")
+                                    .size(theme::fs(14.5))
+                                    .strong()
+                                    .color(p.text),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} {}",
+                                    pk.repo,
+                                    if pk.tag.is_empty() {
+                                        String::new()
+                                    } else {
+                                        pk.tag.clone()
+                                    }
+                                ))
+                                .size(theme::fs(11.5))
+                                .color(p.muted),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add_space(10.0);
+                                    if close_x(ui, p, "关闭").clicked() {
+                                        cancel = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.separator();
+
+                        if pk.busy {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new("正在查这个项目的版本列表与说明…")
+                                    .size(theme::fs(12.5))
+                                    .color(p.text2),
+                            );
+                            ui.add_space(6.0);
+                            return;
+                        }
+                        if !pk.err.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {}", first_line(&pk.err)))
+                                    .size(theme::fs(12.5))
+                                    .color(p.warn),
+                            );
+                            ui.add_space(6.0);
+                            return;
+                        }
+
+                        ui.add_space(2.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "上游有 {} 个 Windows 版本，勾选要下载的（可多选，至少一个）。",
+                                pk.cands.len()
+                            ))
+                            .size(theme::fs(12.0))
+                            .color(p.text2),
+                        );
+                        if !pk.why.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("已按说明默认勾选：{}", pk.why))
+                                    .size(theme::fs(11.5))
+                                    .color(p.accent_dark),
+                            );
+                        }
+                        ui.add_space(4.0);
+
+                        let max_h = (screen.max.y - start.y - 150.0).max(120.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt("pick_list")
+                            .max_height(max_h)
+                            // 竖直方向跟着内容收缩：三个版本时别留一大片空白
+                            .auto_shrink([false, true])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .show(ui, |ui| {
+                                for (i, c) in pk.cands.iter().enumerate() {
+                                    let on = pk.checked.get(i).copied().unwrap_or(false);
+                                    let resp = pick_row(ui, p, c, on, i == pk.rec);
+                                    if resp.clicked() {
+                                        clicked = Some(i);
+                                    }
+                                }
+                            });
+
+                        let n = pk.checked.iter().filter(|b| **b).count();
+                        let total: u64 = pk
+                            .cands
+                            .iter()
+                            .zip(pk.checked.iter())
+                            .filter(|(_, b)| **b)
+                            .map(|(c, _)| c.size)
+                            .sum();
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(if n == 0 {
+                                "⚠ 至少要选一个版本".to_string()
+                            } else {
+                                format!("已选 {n} 个，共 {}", human_bytes(total))
+                            })
+                            .size(theme::fs(11.5))
+                            .color(if n == 0 {
+                                p.warn
+                            } else {
+                                p.muted
+                            }),
+                        );
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if act_button(
+                                ui,
+                                p,
+                                None,
+                                "开始下载",
+                                ActKind::Primary,
+                                "按勾选的版本加入下载队列",
+                            )
+                            .clicked()
+                                && n > 0
+                            {
+                                confirm = true;
+                            }
+                            if act_button(ui, p, None, "取消", ActKind::Ghost, "先不下载").clicked()
+                            {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if let Some(i) = clicked
+            && let Some(pk) = self.pick.as_mut()
+            && let Some(slot) = pk.checked.get_mut(i)
+        {
+            *slot = !*slot;
+            ctx.request_repaint();
+        }
+        if cancel {
+            // 取消只关清单，编辑弹窗留着——用户可能只是改主意不想现在下
+            self.pick = None;
+            self.pick_rx = None;
+            return;
+        }
+        if confirm {
+            let Some(pk) = self.pick.take() else {
+                return;
+            };
+            self.pick_rx = None;
+            let sel: Vec<usize> = pk
+                .checked
+                .iter()
+                .enumerate()
+                .filter(|(_, b)| **b)
+                .map(|(i, _)| i)
+                .collect();
+            let multi = sel.len() > 1;
+            let url = format!("https://github.com/{}", pk.repo);
+            for i in sel {
+                let Some(c) = pk.cands.get(i) else { continue };
+                // 多选时包名带形态后缀，否则两个包的名称一模一样
+                let suffix = if multi {
+                    format!("（{}）", c.form_label())
+                } else {
+                    String::new()
+                };
+                self.start_gh_import_asset(ctx, &url, pk.cat.clone(), Some(c.name.clone()), suffix);
+            }
+            self.editor = None;
         }
     }
 
@@ -6077,8 +6561,14 @@ impl eframe::App for App {
             )
             .show(ui, |ui| self.status_bar(ui));
         self.tick_schedule_check(ui.ctx());
+        // v1.55：`--show-pick` 一次性打开「下载清单」（截图 / 自测）
+        if let Some(url) = self.pick_demo.take() {
+            self.begin_pick(ui.ctx(), &url, "cat_other".to_string());
+        }
         self.cat_editor_window(ui.ctx());
         self.editor_window(ui.ctx());
+        self.poll_pick(ui.ctx());
+        self.pick_window(ui.ctx());
         // 侧栏：v1.50 起恒显——没有「首页 / 软件库」两页了，导航全部在侧栏里
         // 侧栏宽度随字号放大；id 带字号档位，换档后按新档默认宽度重算（旧宽度记忆作废）
         // v1.53：分类名较长时原来会被省略号截断，默认宽度 214 → 248，可拖范围同步放宽
@@ -8843,10 +9333,8 @@ impl App {
                 .as_ref()
                 .map(|e| (e.gh_url.clone(), e.cat.clone()))
                 .unwrap_or_default();
-            if self.start_gh_import(ctx, &url, cat) {
-                // 关掉表单，把注意力交给状态栏进度条
-                self.editor = None;
-            }
+            // v1.55：先弹「下载清单」让用户挑版本，确认后才入队
+            self.begin_pick(ctx, &url, cat);
             return;
         }
 
@@ -8865,9 +9353,8 @@ impl App {
                     .as_ref()
                     .map(|e| (e.gh_url.clone(), e.cat.clone()))
                     .unwrap_or_default();
-                if self.start_gh_import(ctx, &url, cat) {
-                    self.editor = None;
-                }
+                // v1.55：同样先走「下载清单」
+                self.begin_pick(ctx, &url, cat);
                 return;
             }
             self.save_editor();
@@ -9679,17 +10166,29 @@ impl App {
             return;
         }
         type VarTask = (String, String, String, resume::AssetRef, Option<String>);
-        let mut gh: Option<(String, String)> = None;
+        // v1.55：一键导入允许同一仓库的多个资产各续一条，所以这里是列表不是 Option
+        let mut gh: Vec<GhQueued> = Vec::new();
         let mut var: Option<VarTask> = None;
         let mut upd: Vec<String> = Vec::new();
         for t in tasks {
             match &t {
-                resume::Task::GhImport { repo, cat } => {
-                    if gh.is_none() {
-                        gh = Some((repo.clone(), cat.clone()));
-                    } else {
+                resume::Task::GhImport {
+                    repo,
+                    cat,
+                    asset,
+                    suffix,
+                } => {
+                    let dup = gh.iter().any(|g| g.repo == *repo && g.asset == *asset);
+                    if dup {
                         crate::log::info(format!("同类任务已在续传，忽略：{}", t.label()));
                         resume::clear(&self.root, &t);
+                    } else {
+                        gh.push(GhQueued {
+                            repo: repo.clone(),
+                            cat: cat.clone(),
+                            asset: asset.clone(),
+                            suffix: suffix.clone(),
+                        });
                     }
                 }
                 resume::Task::Variant {
@@ -9721,10 +10220,12 @@ impl App {
         }
 
         let mut done: Vec<String> = Vec::new();
-        if let Some((repo, cat)) = gh
-            && self.start_gh_import(ctx, &format!("https://github.com/{repo}"), cat)
-        {
-            done.push(format!("导入 {repo}"));
+        for q in gh {
+            let url = format!("https://github.com/{}", q.repo);
+            let label = q.repo.clone();
+            if self.start_gh_import_asset(ctx, &url, q.cat, q.asset, q.suffix) {
+                done.push(format!("导入 {label}"));
+            }
         }
         if let Some((pkg_id, name, dir, asset, backup)) = var {
             if self.catalog.packages.iter().any(|p| p.id == pkg_id) {
@@ -12708,6 +13209,133 @@ enum ActKind {
 }
 
 /// 带图标的动作按钮：图标 + 文字一体绘制，按 `ActKind` 分视觉层级
+/// v1.55：下载清单里的一行——自绘勾选框 + 资产名 + 「推荐」角标 + 形态/体积。
+///
+/// 整行可点（不用 Tiny 的 checkbox），因为资产名很长，只点那个小方块太费劲。
+fn pick_row(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    c: &ghimport::Cand,
+    on: bool,
+    rec: bool,
+) -> egui::Response {
+    let s = theme::scale();
+    let h = 30.0 * s;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), h), Sense::click());
+    if !ui.is_rect_visible(rect) {
+        return resp;
+    }
+    let bg = if on {
+        p.accent_weak
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.inner
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
+
+    // 勾选框
+    let bx = rect.left() + 10.0 * s;
+    let box_r = Rect::from_center_size(
+        egui::pos2(bx + 7.5 * s, rect.center().y),
+        egui::vec2(15.0 * s, 15.0 * s),
+    );
+    if on {
+        ui.painter()
+            .rect_filled(box_r, CornerRadius::same(4), p.accent);
+        let cx = box_r.center();
+        let pts = vec![
+            egui::pos2(cx.x - 3.2 * s, cx.y + 0.2 * s),
+            egui::pos2(cx.x - 0.9 * s, cx.y + 2.8 * s),
+            egui::pos2(cx.x + 3.4 * s, cx.y - 2.8 * s),
+        ];
+        ui.painter()
+            .add(egui::Shape::line(pts, Stroke::new(1.9 * s, Color32::WHITE)));
+    } else {
+        ui.painter()
+            .rect_filled(box_r, CornerRadius::same(4), p.card);
+        ui.painter().rect_stroke(
+            box_r,
+            CornerRadius::same(4),
+            Stroke::new(1.3, p.muted),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    // 右侧：形态 · 体积（先量宽度，好算左边名称能占多少）
+    let meta = format!("{} · {}", c.form_label(), human_bytes(c.size));
+    let meta_font = FontId::proportional(theme::fs(10.5));
+    let meta_gal = ui.painter().layout_no_wrap(meta, meta_font, p.muted);
+    let meta_w = meta_gal.size().x;
+    ui.painter().galley(
+        egui::pos2(
+            rect.right() - 12.0 * s - meta_w,
+            rect.center().y - meta_gal.size().y * 0.5,
+        ),
+        meta_gal,
+        p.muted,
+    );
+
+    // 左中：资产名（按可用宽度截断）
+    let name_x = box_r.right() + 8.0 * s;
+    let mut name_right = rect.right() - 16.0 * s - meta_w;
+    let mut name = fit_text(&c.name, name_right - name_x, theme::fs(12.0));
+    // 「推荐」角标：给名称再让出位置
+    if rec {
+        let tag = "推荐";
+        let tag_font = FontId::proportional(theme::fs(9.8));
+        let tag_gal = ui
+            .painter()
+            .layout_no_wrap(tag.to_string(), tag_font, p.accent_dark);
+        let tw = tag_gal.size().x + 10.0 * s;
+        let tag_x = rect.right() - 12.0 * s - meta_w - 8.0 * s - tw;
+        let tag_rect = Rect::from_min_size(
+            egui::pos2(tag_x, rect.center().y - 8.0 * s),
+            egui::vec2(tw, 16.0 * s),
+        );
+        ui.painter()
+            .rect_filled(tag_rect, CornerRadius::same(4), p.accent);
+        ui.painter().galley(
+            egui::pos2(tag_x + 5.0 * s, rect.center().y - tag_gal.size().y * 0.5),
+            tag_gal,
+            Color32::WHITE,
+        );
+        name_right = tag_x - 8.0 * s;
+        name = fit_text(&c.name, name_right - name_x, theme::fs(12.0));
+    }
+    let name_gal = ui
+        .painter()
+        .layout_no_wrap(name, FontId::proportional(theme::fs(12.0)), p.text);
+    ui.painter().galley(
+        egui::pos2(name_x, rect.center().y - name_gal.size().y * 0.5),
+        name_gal,
+        p.text,
+    );
+    resp.on_hover_text(&c.name)
+}
+
+/// 按像素宽度把长文本截断并补省略号（画布上没法让 painter 自己换行）
+fn fit_text(s: &str, px: f32, font_px: f32) -> String {
+    if px <= 0.0 {
+        return String::new();
+    }
+    let mut w = 0.0f32;
+    let mut out = String::new();
+    for ch in s.chars() {
+        let cw = if ch.is_ascii() {
+            font_px * 0.56
+        } else {
+            font_px
+        };
+        if w + cw > px {
+            out.push('…');
+            return out;
+        }
+        w += cw;
+        out.push(ch);
+    }
+    out
+}
 fn act_button(
     ui: &mut egui::Ui,
     p: theme::Palette,
@@ -15352,13 +15980,15 @@ enum QueuePlan {
 }
 
 fn queue_plan(
-    running: &[String],
-    queue: &std::collections::VecDeque<(String, String)>,
+    running: &[(String, Option<String>)],
+    queue: &std::collections::VecDeque<GhQueued>,
     repo: &str,
+    asset: Option<&str>,
     slot_free: bool,
 ) -> QueuePlan {
-    if running.iter().any(|r| r.eq_ignore_ascii_case(repo)) || queue.iter().any(|(r, _)| r == repo)
-    {
+    // v1.55：判重看「仓库 + 资产」——同一仓库的安装版和便携版是两条不同的活儿
+    let same = |r: &str, a: &Option<String>| r.eq_ignore_ascii_case(repo) && a.as_deref() == asset;
+    if running.iter().any(|(r, a)| same(r, a)) || queue.iter().any(|q| same(&q.repo, &q.asset)) {
         return QueuePlan::Duplicate;
     }
     if slot_free && queue.is_empty() {
@@ -15402,22 +16032,47 @@ mod tests {
     #[test]
     fn queue_plan_queues_while_busy() {
         let mut q = std::collections::VecDeque::new();
-        let running = vec!["aaa/one".to_string()];
-        assert_eq!(queue_plan(&[], &q, "bbb/two", true), QueuePlan::Start);
+        let running = vec![("aaa/one".to_string(), None)];
+        assert_eq!(queue_plan(&[], &q, "bbb/two", None, true), QueuePlan::Start);
         // 槽位被占满（或还有排队的）→ 排队
         assert_eq!(
-            queue_plan(&running, &q, "bbb/two", false),
+            queue_plan(&running, &q, "bbb/two", None, false),
             QueuePlan::Enqueue
         );
         // 同一个 repo 重复点 → 只提示
         assert_eq!(
-            queue_plan(&running, &q, "aaa/one", false),
+            queue_plan(&running, &q, "aaa/one", None, false),
             QueuePlan::Duplicate
         );
         // 队列里已经有别人、当前还有空槽 → 仍然排队（不能插队抢跑）
-        q.push_back(("bbb/two".into(), "系统工具".into()));
-        assert_eq!(queue_plan(&[], &q, "ccc/three", true), QueuePlan::Enqueue);
-        assert_eq!(queue_plan(&[], &q, "bbb/two", true), QueuePlan::Duplicate);
+        q.push_back(GhQueued {
+            repo: "bbb/two".into(),
+            cat: "系统工具".into(),
+            asset: None,
+            suffix: String::new(),
+        });
+        assert_eq!(
+            queue_plan(&[], &q, "ccc/three", None, true),
+            QueuePlan::Enqueue
+        );
+        assert_eq!(
+            queue_plan(&[], &q, "bbb/two", None, true),
+            QueuePlan::Duplicate
+        );
+        // v1.55：同一仓库的另一个资产不算重复（队列非空所以是排队，不是立即开工）
+        assert_eq!(
+            queue_plan(&[], &q, "bbb/two", Some("b-portable.zip"), true),
+            QueuePlan::Enqueue
+        );
+        let empty: std::collections::VecDeque<GhQueued> = std::collections::VecDeque::new();
+        assert_eq!(
+            queue_plan(&[], &empty, "bbb/two", Some("b-portable.zip"), true),
+            QueuePlan::Start
+        );
+        assert_eq!(
+            queue_plan(&running, &q, "aaa/one", Some("a-setup.exe"), false),
+            QueuePlan::Enqueue
+        );
     }
 
     /// v1.43：★ 数字要短，别把详情页那行 meta 挤换行
