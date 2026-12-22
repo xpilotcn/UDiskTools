@@ -405,9 +405,84 @@ pub fn sibling_dirs(base: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// v1.56：把包目录连同它的变体兄弟目录整体搬到 `to`，返回 `(原位置, 新位置)` 清单。
+///
+/// 清单是给上层回滚用的：清单落盘失败时按逆序搬回来即可。
+/// 目标已存在直接拒绝——同名包该由上层报错，静默合并会变成两个包抢一个目录。
+pub fn move_dir_with_siblings(from: &Path, to: &Path) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    if to.exists() {
+        return Err(format!("目标目录已经有了：{}", to.display()));
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目标分类目录失败：{e}"))?;
+    }
+    if !from.exists() {
+        return Ok(Vec::new());
+    }
+    std::fs::rename(from, to).map_err(|e| format!("移动包目录失败（被占用？）：{e}"))?;
+    let mut moved = vec![(from.to_path_buf(), to.to_path_buf())];
+    for sib in sibling_dirs(from) {
+        let Some(name) = sib.file_name().map(|s| s.to_string_lossy().to_string()) else {
+            continue;
+        };
+        let Some(parent) = to.parent() else { continue };
+        let dst = parent.join(&name);
+        if dst.exists() {
+            continue;
+        }
+        match std::fs::rename(&sib, &dst) {
+            Ok(()) => moved.push((sib, dst)),
+            Err(e) => crate::log::warn(format!(
+                "变体目录随包移动失败 {}：{e}（原样保留）",
+                sib.display()
+            )),
+        }
+    }
+    Ok(moved)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v1.56：搬包目录（换分类时用）要连变体兄弟目录一起搬，并给出可回滚的清单。
+    #[test]
+    fn move_with_siblings_carries_variants() {
+        let d = std::env::temp_dir().join(format!("udt-mvsib-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let from = d.join("apps").join("02-optimize").join("demo");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::write(from.join("tool.txt"), b"x").unwrap();
+        let sib = d.join("apps").join("02-optimize").join("demo_macos");
+        std::fs::create_dir_all(&sib).unwrap();
+        std::fs::write(sib.join("tool"), b"y").unwrap();
+
+        let to = d.join("apps").join("05-network").join("demo");
+        let moved = move_dir_with_siblings(&from, &to).expect("搬家应当成功");
+        assert_eq!(moved.len(), 2, "包目录 + 一个变体目录");
+        assert!(to.join("tool.txt").exists());
+        assert!(
+            d.join("apps/05-network/demo_macos/tool").exists(),
+            "变体要跟着走"
+        );
+        assert!(!from.exists() && !sib.exists(), "原地不该留残骸");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 目标已存在时不能覆盖（同名包应当由上层拒绝，而不是静默合并）
+    #[test]
+    fn move_with_siblings_refuses_existing_target() {
+        let d = std::env::temp_dir().join(format!("udt-mvexist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let from = d.join("a").join("demo");
+        let to = d.join("b").join("demo");
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&to).unwrap();
+        let err = move_dir_with_siblings(&from, &to).unwrap_err();
+        assert!(err.contains("已经有了"), "{err}");
+        assert!(from.exists(), "失败时源目录必须原地不动");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     fn asset(name: &str, size: u64) -> Asset {
         Asset {

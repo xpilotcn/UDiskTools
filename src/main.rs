@@ -21,9 +21,11 @@ mod md;
 mod model;
 mod net;
 mod picker;
+mod picks;
 mod pinyin;
 mod queue;
 mod resume;
+mod selfup;
 mod settings;
 mod shell;
 mod single;
@@ -165,6 +167,9 @@ fn main() -> eframe::Result {
         println!("  --set-token T     用 DPAPI 加密保存 GitHub PAT 到 data/credentials.bin 后退出");
         println!("  --clear-token     删除已保存的凭据后退出");
         println!("  --check-update    不开窗口：拉源 + 比对，结果打到 stdout 后退出");
+        println!(
+            "  --self-check      不开窗口：查本程序在 GitHub 上的最新版本，结果打到 stdout 后退出"
+        );
         println!("  --apply-update    不开窗口：按比对结果下载并替换（只覆盖 github/bundle 程序）");
         println!(
             "  --only ID         --apply-update 时只处理这一个包（可跳过版本差判断配合 --force）"
@@ -233,6 +238,7 @@ fn main() -> eframe::Result {
     let mut set_token = None::<String>;
     let mut clear_token = false;
     let mut check_update = false;
+    let mut self_check = false;
     let mut json_out = false;
     // FR-09.1：导出清单（与界面里「导出清单 JSON」同一条路）
     let mut export = false;
@@ -414,6 +420,11 @@ fn main() -> eframe::Result {
                 check_update = true;
                 i += 1;
             }
+            // v1.56：只查程序自己的新版本（只读，不动 exe、不下载）
+            "--self-check" => {
+                self_check = true;
+                i += 1;
+            }
             "--json" => {
                 json_out = true;
                 i += 1;
@@ -588,6 +599,7 @@ fn main() -> eframe::Result {
         || (bench == 0
             && shot.is_none()
             && !check_update
+            && !self_check
             && !json_out
             && fetch_doc.is_none()
             && gh_fetch.is_none()
@@ -630,6 +642,11 @@ fn main() -> eframe::Result {
     if bench == 0 && shot.is_none() {
         log::init(&root);
         log::install_panic_hook();
+        // v1.56：清掉自更新上一轮留下的 `UDiskTools.old.exe`。
+        // 拿到单实例锁才做——被拒的进程说明已经有 GUI 在跑，别去动同一个目录。
+        if _instance.is_some() {
+            selfup::sweep_old();
+        }
         log::info(format!(
             "启动 v{} root={} args={}",
             env!("CARGO_PKG_VERSION"),
@@ -760,6 +777,10 @@ fn main() -> eframe::Result {
     }
     if let Some(dir) = cmp_dir.as_deref() {
         std::process::exit(run_compare(&root, dir, json_out));
+    }
+    // v1.56：只查程序自己的新版本（只读）
+    if self_check {
+        std::process::exit(run_self_check());
     }
     if check_update {
         let code = run_check_update(&root, &url, json_out);
@@ -1499,6 +1520,47 @@ fn save_direct_baselines(
     match cat.save(root) {
         Ok(_) => println!("已记录 {n} 个直链包的基线（下次探测就能判断上游有没有变）"),
         Err(e) => println!("直链基线写入清单失败：{e}"),
+    }
+}
+
+/// --self-check：只查本程序的最新发布，结果打到 stdout。
+///
+/// 不下载、不动 exe、不写配置，所以自动化脚本可以随时跑。
+fn run_self_check() -> i32 {
+    let root = model::program_root();
+    let token = cred::load_token(&root);
+    println!("本机版本：v{}", selfup::VERSION);
+    println!("仓库：{}", selfup::REPO);
+    match selfup::check(token.as_deref()) {
+        Ok(info) => {
+            println!(
+                "线上最新：{}（{}）",
+                info.tag,
+                crate::app::human_bytes(info.size)
+            );
+            println!(
+                "资产校验：{}",
+                match &info.sha256 {
+                    Some(h) => format!("上游带 SHA-256 {h}"),
+                    None => "上游没给校验值（只能比体积）".to_string(),
+                }
+            );
+            if !info.notes.is_empty() {
+                println!("更新说明：{}", info.notes);
+            }
+            if info.newer {
+                println!("结论：有新版 v{}，可以下载", info.version);
+                println!("下载地址：{}", info.url);
+                1
+            } else {
+                println!("结论：已是最新（线上不低于本机）");
+                0
+            }
+        }
+        Err(e) => {
+            eprintln!("查询失败：{e}");
+            2
+        }
     }
 }
 

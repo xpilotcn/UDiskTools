@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.60%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.81%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **带上 U 盘，双击 `UDiskTools.exe` 和一份你收集多年的软件清单（可选），就能在任何一台新 PC 上还原你积攒多年的一整套 Windows 工具。**
@@ -15,7 +15,7 @@ UDiskTools 是一个 Rust 开发的高效的 U盘便携软件集合管理器：�
 
 ### 一、直接从 GitHub 装开源软件
 
-粘贴一个项目地址（`https://github.com/owner/repo`），剩下的它自己做：取最新版release → 挑出 Windows x64 那个资产（优先下载安装版，也可以自己下载其他版本）→ 下载解压 → 认出主程序 → 建成条目并归到分类里。
+粘贴一个项目地址（`https://github.com/owner/repo`），剩下的它自己做：取最新版 release → 列出所有 Windows 版本（安装版 / 便携版 / 压缩包）让你勾，可多选 → 按项目说明文档先替你勾好默认项 → 下载解压 → 认出主程序 → 建成条目并归到分类里。同一个项目下次再建，会沿用你上次的勾选。
 
 不用再去网页翻"到底哪个才是 Windows 版、哪个是源码包"。
 
@@ -35,6 +35,7 @@ UDiskTools 是一个 Rust 开发的高效的 U盘便携软件集合管理器：�
 - 收藏、最近使用、按名称/版本/体积/最近启动排序
 - 搜索框边打边筛，**中文、标签、拼音首字母都认**（打 `wlgj` 能搜到「网络工具」）
 - 详情抽屉里能看简介、上游 README、写自己的笔记
+- 分类记错了不用重建包：卡片右键「移动到分类」，目录跟着一起搬
 
 ## 换电脑怎么用
 
@@ -61,4 +62,6 @@ U盘\
 - Windows 10 / 11 x64，单文件，**不需要装任何运行库**（不装 .NET、不装 VC++）
 - 只适合绿色版 / 便携软件；要装服务、写驱动的软件不适合放进来
 - 只从软件作者公开发布的 release 取文件，不提供任何破解或修改版
+- 程序自己也能升级：设置 → 本程序 → 检查新版本，下完校验通过再替换（旧版留成 `UDiskTools.old.exe`，随时能退回）
+- 常用快捷键：`F5` 刷新检查、`Ctrl+F` 查询、`Ctrl+N` 新建、`Ctrl+,` 设置、`Esc` 关弹窗
 - 版本记录见 [Releases](../../releases)，需求与实现细节见 `doc/01-需求规格说明书.md`

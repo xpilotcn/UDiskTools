@@ -4,3 +4,6 @@
 /apps/
 /export/
 /UDiskTools.exe
+# v1.56：改代码时留的临时备份，不进货架
+*.bak
+*.bak-*

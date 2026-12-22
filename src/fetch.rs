@@ -176,7 +176,7 @@ fn parse_release(body: &[u8], repo: &str) -> Result<Release, String> {
 /// 规则：从第一个数字开始截取，只要剩下的都是数字和点就直接用；
 /// 带后缀（`1.8.2-rc1`）就原样保留整段，交给 `cmp_version` 按段比较。
 /// 没有数字的 tag（如 `nightly`）原样返回，表示"非语义化版本"。
-fn normalize_version(tag: &str) -> String {
+pub fn normalize_version(tag: &str) -> String {
     let t = tag.trim();
     let Some(pos) = t.find(|c: char| c.is_ascii_digit()) else {
         return t.to_string();

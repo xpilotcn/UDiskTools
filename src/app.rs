@@ -498,6 +498,56 @@ pub struct App {
     pick: Option<PickState>,
     /// v1.55：清单探测的返回通道（查 release + 读说明）
     pick_rx: Option<std::sync::mpsc::Receiver<Result<PickProbe, String>>>,
+    /// v1.56：每个仓库上次勾了哪几个版本（`data/picks.json`），下次打开清单先按它预勾
+    picks: std::collections::BTreeMap<String, Vec<String>>,
+    /// v1.56：Ctrl+F 请求的"把光标跳进查询框"，下一帧绘制到查询框时消费掉
+    focus_search: bool,
+    /// v1.56：程序自身更新（设置页「本程序」区）
+    selfup: Option<SelfUp>,
+    /// v1.56：自检／下载的后台通道
+    selfup_rx: Option<std::sync::mpsc::Receiver<Result<crate::selfup::Info, String>>>,
+    selfup_dl_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+}
+
+/// v1.56：程序自更新的界面状态。
+///
+/// 只做"查—下—换"三件事，状态也就三个：检查结论（`info`）、下载进度（`live`）、
+/// 下载落点（`staged`）。三者都为空的 `SelfUp` 就是"还没查过"。
+#[derive(Default)]
+struct SelfUp {
+    checking: bool,
+    info: Option<crate::selfup::Info>,
+    err: String,
+    live: Option<std::sync::Arc<crate::selfup::Live>>,
+    staged: Option<PathBuf>,
+    /// 下载失败的文案（与检查失败分开显示，否则一刷新就互相冲掉）
+    dl_err: String,
+}
+
+/// v1.56：设置面板「本程序」区的只读快照。
+///
+/// 面板那一大段是 `&mut self` 上的闭包，直接在里面借 `self.selfup` 会撞借用检查，
+/// 所以每帧开头拷一份出来（`Live` 是 `Arc`，拷贝很轻）。
+struct SuView {
+    checking: bool,
+    err: String,
+    info: Option<crate::selfup::Info>,
+    live: Option<std::sync::Arc<crate::selfup::Live>>,
+    staged: Option<PathBuf>,
+    dl_err: String,
+}
+
+impl SuView {
+    fn of(s: &SelfUp) -> Self {
+        SuView {
+            checking: s.checking,
+            err: s.err.clone(),
+            info: s.info.clone(),
+            live: s.live.clone(),
+            staged: s.staged.clone(),
+            dl_err: s.dl_err.clone(),
+        }
+    }
 }
 
 /// v1.55：探测到的一批候选（后台线程 → UI 线程的载荷）
@@ -524,6 +574,8 @@ struct PickState {
     checked: Vec<bool>,
     /// 默认勾选的那一项（画「推荐」角标用）
     rec: usize,
+    /// 这次的勾选是沿用上次的记忆（不画「推荐」角标，改说"沿用上次勾选"）
+    from_memo: bool,
     why: String,
 }
 
@@ -861,6 +913,8 @@ impl App {
         };
 
         let mut prefs = Settings::load(&root);
+        // v1.56：下载清单的选择记忆（`root` 随后会被 move 进结构体，先读出来）
+        let picks_memo = crate::picks::load(&root);
         if let Some(v) = args.view {
             prefs.view = v;
         }
@@ -1015,6 +1069,11 @@ impl App {
             stars_rx: None,
             pick: None,
             pick_rx: None,
+            picks: picks_memo,
+            focus_search: false,
+            selfup: None,
+            selfup_rx: None,
+            selfup_dl_rx: None,
         };
         app.rebuild();
         // 截图/自测专用：预置一段假进度，用来目检进度条与按钮排版（不碰磁盘）
@@ -4962,6 +5021,7 @@ impl App {
             cands: Vec::new(),
             checked: Vec::new(),
             rec: 0,
+            from_memo: false,
             why: String::new(),
         });
         self.pick_rx = None;
@@ -5012,10 +5072,17 @@ impl App {
                     match r {
                         Ok(probe) => {
                             p.tag = probe.tag;
-                            p.checked = vec![false; probe.cands.len()];
-                            if let Some(slot) = p.checked.get_mut(probe.rec) {
-                                *slot = true;
-                            }
+                            // v1.56：记得住上次勾哪几个就沿用（用户已经用一次勾选表达过意见）
+                            let names: Vec<String> =
+                                probe.cands.iter().map(|c| c.name.clone()).collect();
+                            let memo_hit = crate::picks::has_hit(&self.picks, &p.repo, &names);
+                            p.checked = crate::picks::initial_checks(
+                                &self.picks,
+                                &p.repo,
+                                &names,
+                                probe.rec,
+                            );
+                            p.from_memo = memo_hit;
                             p.rec = probe.rec;
                             p.cands = probe.cands;
                             p.why = probe.why;
@@ -5129,7 +5196,13 @@ impl App {
                             .size(theme::fs(12.0))
                             .color(p.text2),
                         );
-                        if !pk.why.is_empty() {
+                        if pk.from_memo {
+                            ui.label(
+                                egui::RichText::new("已沿用上次给这个项目勾的版本，可以改")
+                                    .size(theme::fs(11.5))
+                                    .color(p.accent_dark),
+                            );
+                        } else if !pk.why.is_empty() {
                             ui.label(
                                 egui::RichText::new(format!("已按说明默认勾选：{}", pk.why))
                                     .size(theme::fs(11.5))
@@ -5227,6 +5300,18 @@ impl App {
                 .filter(|(_, b)| **b)
                 .map(|(i, _)| i)
                 .collect();
+            // v1.56：把这次的勾选记下来，下次同一个仓库直接预勾
+            let chosen: Vec<String> = sel
+                .iter()
+                .filter_map(|i| pk.cands.get(*i).map(|c| c.name.clone()))
+                .collect();
+            if crate::picks::remember(&mut self.picks, &pk.repo, &chosen)
+                && !self.readonly
+                && self.shot.is_none()
+                && let Err(e) = crate::picks::save(&self.root, &self.picks)
+            {
+                crate::log::warn(format!("选择记忆落盘失败：{e}"));
+            }
             let multi = sel.len() > 1;
             let url = format!("https://github.com/{}", pk.repo);
             for i in sel {
@@ -6203,6 +6288,99 @@ impl App {
     /// `meta_only = false` → 整个包目录 rename 进 `data/.trash/<时间戳>-<id>/`（同盘秒完成，进程句柄占用会失败并原样保留）；
     /// `meta_only = true`  → 只清清单条目，文件原地不动。
     /// 清单保存失败会把目录搬回原位、把条目插回原下标，做到"要么全成、要么没动"。
+    /// v1.56：把一个包挪到另一个分类。目录跟着走，清单最后才落盘，落盘失败原样退回。
+    ///
+    /// 引用模式（`ref_path`）不动文件——那个目录不属于本 U 盘，只改登记的分类。
+    fn move_package_to(&mut self, pkg_idx: usize, new_cat: String) {
+        if let Some(why) = self.write_gate() {
+            self.status = why;
+            return;
+        }
+        if self.shot.is_some() || !self.persist_prefs {
+            self.status = "试运行/截图模式不改清单".to_string();
+            return;
+        }
+        let Some(pkg) = self.catalog.packages.get(pkg_idx).cloned() else {
+            return;
+        };
+        if pkg.category_id == new_cat {
+            return;
+        }
+        let Some(cat) = self
+            .catalog
+            .categories
+            .iter()
+            .find(|c| c.id == new_cat)
+            .cloned()
+        else {
+            self.status = "目标分类不存在".to_string();
+            return;
+        };
+        let cat_dir = if cat.dir.is_empty() {
+            cat.id.clone()
+        } else {
+            cat.dir.clone()
+        };
+        let rel = format!("apps/{cat_dir}/{}", pkg.id);
+        let from = self.pkg_dir(pkg_idx);
+        let to = self.root.join(&rel);
+        let reference = pkg.ref_path().is_some();
+
+        // 包目录 + 它的变体兄弟目录（`_macos` / `_win-arm64` …）都要一起搬，
+        // 否则换完分类这些目录就成了清单外的孤儿，静静占着 U 盘。
+        let mut moved: Vec<(PathBuf, PathBuf)> = Vec::new();
+        if !reference && from.exists() && from != to {
+            match crate::variants::move_dir_with_siblings(&from, &to) {
+                Ok(v) => moved = v,
+                Err(e) => {
+                    self.status = format!("「{}」移动失败：{e}", pkg.name);
+                    return;
+                }
+            }
+        }
+
+        let old_dir = pkg.dir.clone();
+        let old_cat = pkg.category_id.clone();
+        {
+            let p = &mut self.catalog.packages[pkg_idx];
+            p.category_id = new_cat.clone();
+            if !reference {
+                p.dir = rel;
+            }
+        }
+        if let Err(e) = self.catalog.save(&self.root) {
+            // 清单存不下去：目录按逆序搬回去，字段复原
+            for (src, dst) in moved.iter().rev() {
+                if let Err(e2) = std::fs::rename(dst, src) {
+                    crate::log::warn(format!(
+                        "回滚目录失败 {} → {}：{e2}",
+                        dst.display(),
+                        src.display()
+                    ));
+                }
+            }
+            if let Some(p) = self.catalog.packages.get_mut(pkg_idx) {
+                p.category_id = old_cat;
+                p.dir = old_dir;
+            }
+            self.status = format!("移动失败（清单无法保存，已回滚）：{e}");
+            return;
+        }
+        self.status = format!("「{}」已移动到「{}」", pkg.name, cat.name);
+        crate::log::info(format!(
+            "包移动分类：{} {} → {}（{}）",
+            pkg.id,
+            pkg.category_id,
+            new_cat,
+            if reference {
+                "引用模式，未动文件"
+            } else {
+                "目录已搬迁"
+            }
+        ));
+        self.rebuild();
+    }
+
     fn delete_package(&mut self, pkg_idx: usize, meta_only: bool) {
         if self.readonly {
             self.status = "只读模式：数据目录不可写，登记 / 更新 / 删除均已禁用".to_string();
@@ -6454,6 +6632,8 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
         self.sync_theme(ui.ctx());
+        // v1.56：全局快捷键（F5 刷新检查 / Ctrl+F 查询 / Ctrl+N 新建 / Ctrl+, 设置 / Esc 关弹窗）
+        self.hotkeys(ui.ctx());
         // v1.40：任务栏 / 标题栏图标——按当前 DPI 现生成 16/32 px 真图标后显式 WM_SETICON，
         // 不再只靠 winit 给的那张 64 px（系统缩到 16 px 会发虚，个别环境还会退回默认图标）。
         // 窗口句柄首帧才有，所以失败就留着下一帧再试；跨屏换 DPI 时按新档重画。
@@ -6569,6 +6749,9 @@ impl eframe::App for App {
         self.editor_window(ui.ctx());
         self.poll_pick(ui.ctx());
         self.pick_window(ui.ctx());
+        // v1.56：程序自更新的查询 / 下载结果（每帧收一次）
+        self.poll_self_check(ui.ctx());
+        self.poll_self_download(ui.ctx());
         // 侧栏：v1.50 起恒显——没有「首页 / 软件库」两页了，导航全部在侧栏里
         // 侧栏宽度随字号放大；id 带字号档位，换档后按新档默认宽度重算（旧宽度记忆作废）
         // v1.53：分类名较长时原来会被省略号截断，默认宽度 214 → 248，可拖范围同步放宽
@@ -6853,12 +7036,16 @@ impl App {
                         p.accent_dark
                     },
                 );
-                let typed = te_field(ui, &mut self.search, None, |b| {
+                let search_resp = te_field(ui, &mut self.search, None, |b| {
                     egui::TextEdit::singleline(b)
                         .hint_text("查询：名称 / 标签 / 拼音 / 简介")
                         .desired_width(252.0)
-                })
-                .changed();
+                });
+                let typed = search_resp.changed();
+                // v1.56：Ctrl+F 把光标送进查询框（用响应自带 id，不另造 Id 免得对不上）
+                if std::mem::take(&mut self.focus_search) {
+                    search_resp.request_focus();
+                }
                 if typed {
                     self.sel = None;
                     self.rebuild();
@@ -7973,6 +8160,11 @@ impl App {
             Some(WallAction::ToggleFav(pos)) => {
                 if let Some(&idx) = self.visible.get(pos) {
                     self.toggle_fav(idx);
+                }
+            }
+            Some(WallAction::MoveTo(pos, cat)) => {
+                if let Some(&idx) = self.visible.get(pos) {
+                    self.move_package_to(idx, cat);
                 }
             }
             Some(WallAction::SetPolicy(pos, key)) => {
@@ -11256,6 +11448,152 @@ impl App {
         }
     }
 
+    // ------------------------------------------------------------ 程序自更新（v1.56）
+
+    /// 开一次自检：后台查本仓库最新 release，回来和本机版本比。
+    fn begin_self_check(&mut self, ctx: &egui::Context) {
+        let st = self.selfup.get_or_insert_with(SelfUp::default);
+        if st.checking {
+            return;
+        }
+        st.checking = true;
+        st.err.clear();
+        let root = self.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.selfup_rx = Some(rx);
+        std::thread::spawn(move || {
+            let token = crate::cred::load_token(&root);
+            let _ = tx.send(crate::selfup::check(token.as_deref()));
+        });
+        ctx.request_repaint();
+    }
+
+    /// 收自检结果（每帧调）。
+    fn poll_self_check(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.selfup_rx else { return };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.selfup_rx = None;
+                let st = self.selfup.get_or_insert_with(SelfUp::default);
+                st.checking = false;
+                match r {
+                    Ok(info) => {
+                        self.status = if info.newer {
+                            format!(
+                                "发现新版本 {}（本机 v{}）",
+                                info.version,
+                                crate::selfup::VERSION
+                            )
+                        } else {
+                            format!(
+                                "已是最新：本机 v{} · 线上 {}",
+                                crate::selfup::VERSION,
+                                info.version
+                            )
+                        };
+                        st.info = Some(info);
+                    }
+                    Err(e) => {
+                        st.err = e.clone();
+                        self.status = format!("检查新版本失败：{}", first_line(&e));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.selfup_rx = None,
+        }
+    }
+
+    /// 开下载：把新版本下到 `<程序目录>/UDiskTools.new.exe`。
+    fn begin_self_download(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.selfup.as_ref().and_then(|s| s.info.clone()) else {
+            return;
+        };
+        let live = crate::selfup::Live::new();
+        let mirrors = self.prefs.mirrors.clone();
+        let ver = info.version.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.selfup_dl_rx = Some(rx);
+        let st = self.selfup.get_or_insert_with(SelfUp::default);
+        st.dl_err.clear();
+        st.staged = None;
+        st.live = Some(live.clone());
+        std::thread::spawn(move || {
+            let r = crate::selfup::fetch_to_staging(&info, &mirrors, &live);
+            let _ = tx.send(r);
+        });
+        self.status = format!("正在下载新版本 {ver}");
+        ctx.request_repaint();
+    }
+
+    /// 收下载结果（每帧调）。下载中顺带把进度写进状态栏。
+    fn poll_self_download(&mut self, ctx: &egui::Context) {
+        // 进度先刷新：下载中哪怕还没结束也要能看到动
+        if let Some(st) = self.selfup.as_ref()
+            && let Some(live) = &st.live
+            && st.staged.is_none()
+            && st.dl_err.is_empty()
+        {
+            let got = live.got();
+            let total = live.total.load(std::sync::atomic::Ordering::Relaxed);
+            if got > 0 {
+                self.status = format!(
+                    "正在下载新版本：{} / {}（{}）",
+                    human_bytes(got),
+                    human_bytes(total),
+                    live.hint()
+                );
+            }
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let Some(rx) = &self.selfup_dl_rx else { return };
+        match rx.try_recv() {
+            Ok(r) => {
+                self.selfup_dl_rx = None;
+                let st = self.selfup.get_or_insert_with(SelfUp::default);
+                match r {
+                    Ok(p) => {
+                        let n = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                        self.status = format!("新版本已下载：{}", human_bytes(n));
+                        st.staged = Some(p);
+                    }
+                    Err(e) => {
+                        st.dl_err = e.clone();
+                        self.status = format!("下载新版本失败：{}", first_line(&e));
+                    }
+                }
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.selfup_dl_rx = None,
+        }
+    }
+
+    /// 把下载好的新版本换上来并重启；失败只提示，不回滚已就位的新文件。
+    fn swap_self(&mut self) {
+        let Some(staged) = self.selfup.as_ref().and_then(|s| s.staged.clone()) else {
+            return;
+        };
+        if self.readonly {
+            self.status = "只读模式：不能替换程序本身".to_string();
+            return;
+        }
+        match crate::selfup::install(&staged) {
+            Ok(()) => {
+                // 新进程已经起来了，这边立刻退出，避免两个实例抢同一份清单
+                self.prefs.save(&self.root).ok();
+                std::process::exit(0);
+            }
+            Err(e) => {
+                self.status = format!("替换失败：{}", first_line(&e));
+                if let Some(st) = self.selfup.as_mut() {
+                    st.dl_err = e;
+                }
+            }
+        }
+    }
+
     // ------------------------------------------------------------ 更新面板（M3）
 
     /// 设置窗口（FR-10.1）。改动即时生效并落盘，不设"保存"按钮。
@@ -11270,6 +11608,13 @@ impl App {
         // v1.49：顶栏那个「两盘对比」图标挪进来了——它一年也用不上几次，
         // 却和「刷新」「设置」挤在同一排图标里；这里点一下记个标志，出面板的代码留在本函数末尾。
         let mut want_cmp = false;
+        // v1.56：自更新区的状态先取一份只读快照——下面那一大段闭包同时持着 `&mut self`
+        // 和 ui，直接借 `self.selfup` 会和它打架
+        let su = self.selfup.as_ref().map(SuView::of);
+        let mut want_self_check = false;
+        let mut want_self_dl = false;
+        let mut want_self_swap = false;
+        let mut want_self_page = false;
         // 固定尺寸 + 自绘外框：字号改成纯字体缩放后，egui::Window 的自动尺寸会让面板随字号长，
         // 而 200% 下它的标题栏背景还会画到窗口外面（实测有多余白块）。
         // 换成 Area + Frame 完全自控：面板恒为 560×700，内容超了就滚动。
@@ -12013,6 +12358,168 @@ impl App {
                 );
                 theme::section_sep(ui, theme::pal(ui));
 
+                // ---- 本程序（v1.56：自更新）
+                {
+                    let pal = theme::pal(ui);
+                    theme::section_title(ui, "本程序");
+                    ui.add_space(2.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "版本 v{} · 单文件，更新只替换 UDiskTools.exe 这一份",
+                            crate::selfup::VERSION
+                        ))
+                        .small()
+                        .color(weak),
+                    );
+                    ui.add_space(3.0);
+                    let checking = su.as_ref().is_some_and(|s| s.checking);
+                    ui.horizontal_wrapped(|ui| {
+                        if act_button(
+                            ui,
+                            pal,
+                            None,
+                            if checking {
+                                "正在查询…"
+                            } else {
+                                "检查新版本"
+                            },
+                            ActKind::Tonal,
+                            "查本项目在 GitHub 上的最新发布，和本机版本比对。只查询，不改任何文件",
+                        )
+                        .clicked()
+                        {
+                            want_self_check = true;
+                        }
+                        if let Some(info) = su.as_ref().and_then(|s| s.info.as_ref())
+                            && !info.page.is_empty()
+                            && act_button(
+                                ui,
+                                pal,
+                                None,
+                                "看发布页",
+                                ActKind::Ghost,
+                                "在浏览器打开这次发布的更新说明",
+                            )
+                            .clicked()
+                        {
+                            want_self_page = true;
+                        }
+                    });
+                    if let Some(s) = &su {
+                        if !s.err.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {}", s.err))
+                                    .small()
+                                    .color(pal.warn),
+                            );
+                        }
+                        if !s.dl_err.is_empty() {
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {}", s.dl_err))
+                                    .small()
+                                    .color(pal.warn),
+                            );
+                        }
+                        if let Some(info) = &s.info {
+                            if s.staged.is_some() {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "新版本 v{} 已下载（{}），等替换",
+                                        info.version,
+                                        human_bytes(info.size)
+                                    ))
+                                    .small()
+                                    .color(pal.accent_dark),
+                                );
+                                ui.add_space(2.0);
+                                if act_button(
+                                    ui,
+                                    pal,
+                                    None,
+                                    "立即重启并替换",
+                                    ActKind::Primary,
+                                    "关掉当前进程，把新版本换上来并重新打开；旧版本留成 UDiskTools.old.exe，想退回改个名字即可",
+                                )
+                                .clicked()
+                                {
+                                    want_self_swap = true;
+                                }
+                            } else if let Some(live) = &s.live {
+                                ui.add_space(2.0);
+                                ui.add(
+                                    egui::ProgressBar::new(live.ratio())
+                                        .desired_width(240.0)
+                                        .text(format!(
+                                            "{} / {}",
+                                            human_bytes(live.got()),
+                                            human_bytes(info.size)
+                                        )),
+                                );
+                                let hint = live.hint();
+                                if !hint.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(format!("来源：{hint}"))
+                                            .small()
+                                            .color(weak),
+                                    );
+                                }
+                            } else if info.newer {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "发现新版本 {}（{}）{}",
+                                        info.tag,
+                                        human_bytes(info.size),
+                                        if info.sha256.is_some() {
+                                            " · 上游带 SHA-256"
+                                        } else {
+                                            " · 上游没给校验值"
+                                        }
+                                    ))
+                                    .small()
+                                    .color(pal.accent_dark),
+                                );
+                                if !info.notes.is_empty() {
+                                    ui.label(
+                                        egui::RichText::new(&info.notes).small().color(weak),
+                                    );
+                                }
+                                ui.add_space(2.0);
+                                if act_button(
+                                    ui,
+                                    pal,
+                                    None,
+                                    "下载新版本",
+                                    ActKind::Primary,
+                                    "把新版本下到程序目录（UDiskTools.new.exe），校验体积与 SHA-256 通过后再让你决定什么时候替换",
+                                )
+                                .clicked()
+                                {
+                                    want_self_dl = true;
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "线上最新 v{}，本机 v{} 不比它旧（可能还没发布）",
+                                        info.version,
+                                        crate::selfup::VERSION
+                                    ))
+                                    .small()
+                                    .color(weak),
+                                );
+                            }
+                        }
+                    }
+                    ui.label(
+                        egui::RichText::new(
+                            "下载走设置里的镜像链；校验不过不会换上去，旧版本永远留着能回退",
+                        )
+                        .small()
+                        .color(weak),
+                    );
+                }
+
+                theme::section_sep(ui, theme::pal(ui));
+
                 // ---- 只读信息
                 theme::section_title(ui, "当前环境");
                 ui.add_space(2.0);
@@ -12040,21 +12547,27 @@ impl App {
                 );
                 ui.add_space(6.0);
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("扫描损坏文件")
-                        .on_hover_text(
-                            "逐包重算校验值，列出被改动或缺失的文件。单个包也可以右键「重算校验值」单独检查",
-                        )
-                        .clicked()
+                    if act_button(
+                        ui,
+                        theme::pal(ui),
+                        None,
+                        "扫描损坏文件",
+                        ActKind::Ghost,
+                        "逐包重算校验值，列出被改动或缺失的文件。单个包也可以右键「重算校验值」单独检查",
+                    )
+                    .clicked()
                     {
                         self.scan_pkgs();
                     }
-                    if ui
-                        .button("与另一块 U 盘对比")
-                        .on_hover_text(
-                            "选另一块 U 盘的根目录，列出仅本地有 / 仅对方有 / 版本不同的包。只读，两边都不改动",
-                        )
-                        .clicked()
+                    if act_button(
+                        ui,
+                        theme::pal(ui),
+                        None,
+                        "与另一块 U 盘对比",
+                        ActKind::Ghost,
+                        "选另一块 U 盘的根目录，列出仅本地有 / 仅对方有 / 版本不同的包。只读，两边都不改动",
+                    )
+                    .clicked()
                     {
                         want_cmp = true;
                     }
@@ -12070,6 +12583,27 @@ impl App {
         if want_cmp {
             // v1.49：设置面板留在原地（用户可能还要继续调），对比面板盖在上面
             self.cmp = Some(CmpPanel::new());
+        }
+        // v1.56：自更新区四个动作（都在设置面板关掉之后做，避免在闭包里改 self）
+        if want_self_page
+            && let Some(page) = self
+                .selfup
+                .as_ref()
+                .and_then(|s| s.info.as_ref())
+                .map(|i| i.page.clone())
+            && !page.is_empty()
+            && let Err(e) = crate::shell::open_url(&page)
+        {
+            self.status = format!("打不开发布页：{}", first_line(&e));
+        }
+        if want_self_dl {
+            self.begin_self_download(ctx);
+        }
+        if want_self_swap {
+            self.swap_self();
+        }
+        if want_self_check {
+            self.begin_self_check(ctx);
         }
         if apply_tray {
             if self.prefs.tray_icon {
@@ -12296,6 +12830,73 @@ impl App {
             self.cmp = None;
         } else {
             self.cmp = Some(panel);
+        }
+    }
+
+    /// v1.56：全局快捷键。只在"没有正在输入文字"时生效，避免抢输入框的按键。
+    ///
+    /// | 键 | 作用 |
+    /// |---|---|
+    /// | F5 | 重新扫描软件库更新（等同顶栏那个按钮） |
+    /// | Ctrl+F | 光标跳到查询框 |
+    /// | Ctrl+N | 新建软件包 |
+    /// | Ctrl+, | 打开设置 |
+    /// | Esc | 关掉最上层那层弹窗 |
+    fn hotkeys(&mut self, ctx: &egui::Context) {
+        // 输入法/输入框正在吃键时，除 Esc 交给 egui 自己失焦外一律不抢
+        let typing = ctx.memory(|m| m.focused().is_some());
+        let f5 = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5));
+        let find = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        let newp = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::N));
+        let comma = ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Comma));
+        let esc = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+
+        if find && !typing {
+            // 先把挡在前面的弹窗收掉，否则焦点给了查询框也看不见
+            self.focus_search = true;
+            ctx.request_repaint();
+        }
+        if newp && !typing {
+            if let Some(why) = self.write_gate() {
+                self.status = why;
+            } else {
+                self.open_new_editor();
+            }
+        }
+        if comma && !typing {
+            self.show_settings = true;
+        }
+        if f5 && !typing {
+            let scanning = self.lib.as_ref().is_some_and(|l| l.done < l.total);
+            if scanning {
+                self.status = "正在检查软件库更新，稍等一下".to_string();
+            } else {
+                self.show_lib = true;
+                self.start_lib_scan(ctx);
+            }
+        }
+        // Esc：从最上层往下关一层。输入框有焦点时不动——那是 egui 的"取消输入"
+        if esc && !typing {
+            if self.pick.is_some() {
+                self.pick = None;
+                self.pick_rx = None;
+            } else if self.cmp.is_some() {
+                self.cmp = None;
+            } else if self.editor.is_some() {
+                self.editor = None;
+            } else if self.cat_edit.is_some() {
+                self.cat_edit = None;
+            } else if self.show_settings {
+                self.show_settings = false;
+            } else if self.show_dl {
+                self.show_dl = false;
+            } else if self.show_lib {
+                self.show_lib = false;
+            } else if self.detail.is_some() {
+                self.detail = None;
+                self.detail_closed = true;
+            }
+            ctx.request_repaint();
         }
     }
 
@@ -14405,6 +15006,8 @@ enum WallAction {
     PullList,
     /// v1.52 迁移：从本地 json 文件导入清单
     ImportList,
+    /// v1.56：把这个包挪到另一个分类（包下标, 目标分类 id）
+    MoveTo(usize, String),
 }
 
 /// FR-05.6：空状态引导卡要按"为什么空"给不同的下一步
@@ -14468,7 +15071,13 @@ enum CatAct {
 
 /// FR-08.10 + FR-14.5 的界面入口：任意视图右键一张卡片/一行，
 /// 可打开包目录、改条目级更新策略、删除（进回收站 / 只清清单）。
-fn card_menu(resp: egui::Response, pos: usize, pkg: &Package, action: &mut Option<WallAction>) {
+fn card_menu(
+    resp: egui::Response,
+    pos: usize,
+    pkg: &Package,
+    cats: &[model::Category],
+    action: &mut Option<WallAction>,
+) {
     let cur = policy_of(pkg);
     resp.context_menu(|ui| {
         if ui
@@ -14508,6 +15117,23 @@ fn card_menu(resp: egui::Response, pos: usize, pkg: &Package, action: &mut Optio
                     *action = Some(WallAction::SetPolicy(pos, key));
                     ui.close();
                 }
+            }
+        });
+        // v1.56：分类记错了（或新建时选错）不用重建包——直接挪，文件也跟着走
+        ui.menu_button("移动到分类", |ui| {
+            let mut shown = 0;
+            for c in cats {
+                if c.id == pkg.category_id {
+                    continue;
+                }
+                if ui.button(&c.name).clicked() {
+                    *action = Some(WallAction::MoveTo(pos, c.id.clone()));
+                    ui.close();
+                }
+                shown += 1;
+            }
+            if shown == 0 {
+                ui.label(egui::RichText::new("还没有别的分类").small());
             }
         });
         if ui.button("查看详情").clicked() {
@@ -14903,7 +15529,7 @@ fn draw_wall(
                                         action = Some(WallAction::Select(pos));
                                     }
                                     paint_ref_badge(ui, resp.rect, pkg);
-                                    card_menu(resp, pos, pkg, &mut action);
+                                    card_menu(resp, pos, pkg, &catalog.categories, &mut action);
                                 }
                                 continue;
                             }
@@ -14927,7 +15553,7 @@ fn draw_wall(
                                 action = Some(WallAction::Select(pos));
                             }
                             paint_ref_badge(ui, resp.rect, pkg);
-                            card_menu(resp, pos, pkg, &mut action);
+                            card_menu(resp, pos, pkg, &catalog.categories, &mut action);
                         }
                     });
                 }
@@ -14961,7 +15587,7 @@ fn draw_wall(
                                 action = Some(WallAction::Select(pos));
                             }
                             paint_ref_badge(ui, resp.rect, pkg);
-                            card_menu(resp, pos, pkg, &mut action);
+                            card_menu(resp, pos, pkg, &catalog.categories, &mut action);
                         }
                     });
                 }
@@ -15085,7 +15711,7 @@ fn draw_wall(
                             action = Some(WallAction::Select(pos));
                         }
                         paint_ref_badge(ui, resp.rect, pkg);
-                        card_menu(resp, pos, pkg, &mut action);
+                        card_menu(resp, pos, pkg, &catalog.categories, &mut action);
                     }
                 }
 
@@ -15126,7 +15752,7 @@ fn draw_wall(
                             action = Some(WallAction::Select(pos));
                         }
                         paint_ref_badge(ui, resp.rect, pkg);
-                        card_menu(resp, pos, pkg, &mut action);
+                        card_menu(resp, pos, pkg, &catalog.categories, &mut action);
                     }
                 }
             }
@@ -15608,7 +16234,7 @@ fn fmt_stars(n: u64) -> String {
 }
 
 /// 下载进度用的字节数：0 显示 0 B 而不是 "—"
-fn human_bytes(b: u64) -> String {
+pub(crate) fn human_bytes(b: u64) -> String {
     if b < 1024 {
         format!("{b} B")
     } else {
