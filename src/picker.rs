@@ -2,6 +2,9 @@
 //!
 //! 只为一个按钮服务：新建包时挑一个 exe。刻意不引入 rfd / winapi crate，
 //! 手写 60 行 FFI 换来的是 exe 体积不涨（NFR-02 体积敏感）。
+//!
+//! v1.52：同一个对话框要给"导入软件包清单（.json）"用，所以把参数抽成
+//! `open_file(title, filter, def_ext, init_dir)`，剩下两个薄封装：`pick_exe` / `pick_json`。
 
 #[cfg(windows)]
 mod imp {
@@ -46,7 +49,14 @@ mod imp {
         fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
     }
 
-    pub fn pick_exe() -> Option<PathBuf> {
+    /// 通用"打开文件"：`filter` 用 Win32 的 `描述\0通配\0…\0\0` 形式，
+    /// `def_ext` 不带点（如 `"exe"` / `"json"`），`init_dir` 给个起始目录（None = 系统默认）。
+    pub fn open_file(
+        title: &str,
+        filter: &str,
+        def_ext: &str,
+        init_dir: Option<&str>,
+    ) -> Option<PathBuf> {
         const OFN_READONLY: u32 = 0x0000_0001;
         const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
         const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
@@ -58,11 +68,14 @@ mod imp {
         unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
 
         let mut buf = vec![0u16; 2048];
-        let filter: Vec<u16> = "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
-        let title: Vec<u16> = "选择要加入软件包的程序\0".encode_utf16().collect();
-        let def_ext: Vec<u16> = "exe\0".encode_utf16().collect();
+        // 末尾双 NUL 由调用方给足（Win32 要求这个格式）
+        let filter: Vec<u16> = filter.encode_utf16().collect();
+        let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let def_ext: Vec<u16> = def_ext.encode_utf16().chain(std::iter::once(0)).collect();
+        // 起始目录必须是活到调用结束的缓冲，不能用临时的
+        let init: Vec<u16> = init_dir
+            .map(|d| d.encode_utf16().chain(std::iter::once(0)).collect())
+            .unwrap_or_default();
 
         let mut ofn = OpenFileNameW {
             l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
@@ -76,7 +89,11 @@ mod imp {
             n_max_file: buf.len() as u32,
             lpstr_file_title: std::ptr::null_mut(),
             n_max_file_title: 0,
-            lpstr_initial_dir: std::ptr::null(),
+            lpstr_initial_dir: if init.is_empty() {
+                std::ptr::null()
+            } else {
+                init.as_ptr()
+            },
             lpstr_title: title.as_ptr(),
             flags: OFN_EXPLORER
                 | OFN_FILEMUSTEXIST
@@ -103,6 +120,15 @@ mod imp {
             return None;
         }
         Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
+
+    pub fn pick_exe() -> Option<PathBuf> {
+        open_file(
+            "选择要加入软件包的程序",
+            "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0",
+            "exe",
+            None,
+        )
     }
 
     #[cfg(test)]
@@ -193,6 +219,22 @@ pub fn pick_dir(_title: &str) -> Option<std::path::PathBuf> {
 
 #[cfg(windows)]
 pub use imp::pick_exe;
+
+/// v1.52：挑一份软件包清单（`appsource.json` / `catalog.json` 这类 json）。
+#[cfg(windows)]
+pub fn pick_json(init_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    imp::open_file(
+        "选择软件包清单（appsource.json）",
+        "软件包清单 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
+        "json",
+        init_dir,
+    )
+}
+
+#[cfg(not(windows))]
+pub fn pick_json(_init_dir: Option<&str>) -> Option<std::path::PathBuf> {
+    None
+}
 
 #[cfg(not(windows))]
 pub fn pick_exe() -> Option<std::path::PathBuf> {

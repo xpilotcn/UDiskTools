@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.55%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.60%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **插上 U 盘、双击一个 exe，就能用上自己攒了多年的那一整套 Windows 工具。**
@@ -153,6 +153,21 @@ U 盘里塞几十个绿色软件的人大概都遇到过这些事：
 
 ![界面字号是档位按钮，不再拖滑块——不会边拖边抖](docs/screenshots/19-ui-scale.png)
 
+### 换新电脑：只带 exe + 一份清单
+
+整个库的"有哪些软件、各自上游在哪"全在 `data/catalog.json` 里，所以要搬到另一台电脑，**拷走 `UDiskTools.exe` 就够了**——最多再带一份清单 json（离线时用）。
+
+- **拉取清单**：空库首启的引导卡上第一颗按钮，从本仓库的 `appsource.json` 把条目一次性拿回来，不下载软件文件
+- **导入清单…**：选本地任意 `appsource.json` / `catalog.json`；**也可以直接把 json 拖进窗口**
+- 合并规则是**只补缺、本地优先**：分类缺就补，包按 `id` 去重，本地已有条目一个字段都不动；包引用了不存在的分类会被兜底建成最小分类，不会"导入成功但界面上看不见"
+- 清单到位后内容区顶部会出现「**N 个软件包还没有文件**」+ 绿色「全部下载」：按每个包绑定的 GitHub 上游逐个下回来（孤版没有上游的会跳过并说明），下完自动纠正程序路径
+- 设置 → 数据区常驻三个入口：`拉取清单` / `导入清单…` / `补齐缺失文件`，不必先把库清空才能导入
+- 命令行也能干同一件事：`--pull-list`、`--import-list <文件>`
+
+![光标停在「全部下载」上：清单就位、文件还没下回来的状态](docs/screenshots/29-migrate-banner.png)
+
+![空库引导：拉取清单 / 导入清单 / 新建软件包](docs/screenshots/30-migrate-empty.png)
+
 ---
 
 ## 功能一览
@@ -171,6 +186,7 @@ U 盘里塞几十个绿色软件的人大概都遇到过这些事：
 
 **导入**
 - 拖入 exe、文件夹（整棵复制）、zip、7z 都能导入
+- 拖入软件包清单 `.json`（或空库时点「拉取清单 / 导入清单」）可把整库条目搬到新电脑，缺的文件按需补下载
 - GitHub 一键导入（见上）；也支持从任意直链导入
 - 包编辑器：名称、分类、版本、标签、简介、程序级来源与参数
 

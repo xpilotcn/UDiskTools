@@ -185,6 +185,12 @@ fn main() -> eframe::Result {
             "  --gh-add URL      一键导入并登记：[--gh-cat ID] 指定分类，默认落 cat_other（与界面同一份落盘逻辑）"
         );
         println!(
+            "  --import-list FILE  从本地 json 导入软件包清单（只补缺、不动已有条目；换新电脑的离线路径）"
+        );
+        println!(
+            "  --pull-list       从默认源（GitHub 上的 appsource.json）拉清单并只登记，不下载文件"
+        );
+        println!(
             "  --gh-assets URL   只列上游 release 的全部资产，按平台/形态归类并标出「← 默认」"
         );
         println!(
@@ -262,6 +268,10 @@ fn main() -> eframe::Result {
     // v1.25：拉取 + 落盘 + 登记（批量补包 / 回归验证）
     let mut gh_add: Option<String> = None;
     let mut gh_cat = "cat_other".to_string();
+    // v1.52 迁移：从本地 json 导入软件包清单（离线搬运整库）
+    let mut import_list: Option<String> = None;
+    // v1.52 迁移：从云端（默认源）拉清单并只登记
+    let mut pull_list = false;
     // v1.30：只列 release 的全部资产（平台 / 形态 / 默认项），不下载
     let mut gh_assets: Option<String> = None;
     // v1.30：下载指定资产品种到 apps/<cat>/<pkg>[_平台]/
@@ -300,6 +310,14 @@ fn main() -> eframe::Result {
             "--gh-add" => {
                 gh_add = args.get(i + 1).cloned();
                 i += 2;
+            }
+            "--import-list" => {
+                import_list = args.get(i + 1).cloned();
+                i += 2;
+            }
+            "--pull-list" => {
+                pull_list = true;
+                i += 1;
             }
             "--gh-assets" => {
                 gh_assets = args.get(i + 1).cloned();
@@ -543,6 +561,9 @@ fn main() -> eframe::Result {
     let writes_disk = !imports.is_empty()
         || delete_id.is_some()
         || apply_update
+        || gh_add.is_some()
+        || import_list.is_some()
+        || pull_list
         || (bench == 0
             && shot.is_none()
             && !check_update
@@ -647,7 +668,13 @@ fn main() -> eframe::Result {
         return Ok(());
     }
     // FR-01.4：命令行写操作也走同一道只读门禁（界面侧在 App::write_gate）
-    if (delete_id.is_some() || apply_update || gh_add.is_some()) && !root_writable(&root) {
+    if (delete_id.is_some()
+        || apply_update
+        || gh_add.is_some()
+        || import_list.is_some()
+        || pull_list)
+        && !root_writable(&root)
+    {
         log::warn(format!(
             "只读模式：{} 不可写，命令行写操作被拒绝",
             root.display()
@@ -683,6 +710,15 @@ fn main() -> eframe::Result {
     }
     if let Some(url) = gh_add {
         let code = run_gh_add(&root, &url, &gh_cat, &prefs);
+        std::process::exit(code);
+    }
+    // v1.52 迁移：清单搬运（本地文件 / 云端拉取）
+    if let Some(file) = import_list {
+        let code = run_import_list(&root, &file);
+        std::process::exit(code);
+    }
+    if pull_list {
+        let code = run_pull_list(&root, &url);
         std::process::exit(code);
     }
     if let Some(dir) = cmp_dir.as_deref() {
@@ -1173,6 +1209,79 @@ fn run_gh_add(root: &std::path::Path, input: &str, cat: &str, prefs: &settings::
             1
         }
     }
+}
+
+/// v1.52：`--import-list FILE` —— 从本地 json 导入软件包清单（离线换机路径）。
+///
+/// 与界面上的"导入清单…"共用同一份 `read_list_file` + `merge_catalog_into` 语义：
+/// 只补缺，不动已有条目；分类缺则补；写完打印新增/跳过各多少。
+fn run_import_list(root: &std::path::Path, file: &str) -> i32 {
+    let path = std::path::Path::new(file);
+    let remote = match app::read_list_file(path) {
+        Ok(c) => c,
+        Err(e) => {
+            println!("[list] 读取失败：{e}");
+            return 2;
+        }
+    };
+    println!(
+        "[list] {}：{} 个包 / {} 个分类",
+        path.display(),
+        remote.packages.len(),
+        remote.categories.len()
+    );
+    let (mut cat, _origin, _warn) = model::Catalog::load(root);
+    let before = cat.packages.len();
+    let (added, skipped, new_cats) = app::merge_catalog_into(&mut cat, remote, "local");
+    if (added > 0 || new_cats > 0)
+        && let Err(e) = cat.save(root)
+    {
+        println!("[list] 写入失败：{e}");
+        return 1;
+    }
+    println!(
+        "[list] 完成：新增 {added} 个包 / {new_cats} 个分类，跳过已有 {skipped} 个；本地条目 {} → {}",
+        before,
+        cat.packages.len()
+    );
+    log::info(format!("命令行导入清单：+{added} / skip {skipped}"));
+    0
+}
+
+/// v1.52：`--pull-list` —— 从默认源（GitHub 上的 appsource.json）拉清单并只登记。
+///
+/// 不下载任何软件文件（那是界面里"全部下载"按钮的活），只把条目落到 `data/catalog.json`。
+fn run_pull_list(root: &std::path::Path, url: &str) -> i32 {
+    let token = cred::load_token(root);
+    println!("[list] 拉取清单：{url}");
+    let cat = match source::refresh(root, url, token.as_deref(), 15_000) {
+        Ok(r) => r.catalog,
+        Err(e) => {
+            println!("[list] 拉取失败：{e}");
+            return 1;
+        }
+    };
+    println!(
+        "[list] 拿到 {} 个包 / {} 个分类",
+        cat.packages.len(),
+        cat.categories.len()
+    );
+    let (mut local, _origin, _warn) = model::Catalog::load(root);
+    let before = local.packages.len();
+    let (added, skipped, new_cats) = app::merge_catalog_into(&mut local, cat, "github");
+    if (added > 0 || new_cats > 0)
+        && let Err(e) = local.save(root)
+    {
+        println!("[list] 写入失败：{e}");
+        return 1;
+    }
+    println!(
+        "[list] 完成：新增 {added} 个包 / {new_cats} 个分类，跳过已有 {skipped} 个；本地条目 {} → {}",
+        before,
+        local.packages.len()
+    );
+    log::info(format!("命令行拉取清单：+{added} / skip {skipped}"));
+    0
 }
 
 fn hsize(b: u64) -> String {
@@ -1772,18 +1881,22 @@ mod tests {
         let id = egui::Id::unique("paste-regression");
         let mut text = String::new();
         // 第 1 帧：建立控件并让它拿到焦点（egui 0.38 的 run_ui 直接给 &mut Ui）
-        let _ = ctx.run_ui(raw(), |ui| {
+        // 注意：FullOutput 里的 textures_delta 必须显式处理（epaint 0.38 在 Drop 时断言未应用的 delta），
+        // 测试里没有真实渲染后端，直接 clear 掉即可。
+        let mut out = ctx.run_ui(raw(), |ui| {
             ui.add(egui::TextEdit::singleline(&mut text).id(id))
                 .request_focus();
         });
+        out.textures_delta.clear();
         // 第 2 帧：注入框架层的 Paste 事件（egui-winit 把 Ctrl+V 翻成的就是它）
         let mut paste = raw();
         paste.events.push(egui::Event::Paste(
             "https://github.com/owner/repo".to_owned(),
         ));
-        let _ = ctx.run_ui(paste, |ui| {
+        let mut out2 = ctx.run_ui(paste, |ui| {
             ui.add(egui::TextEdit::singleline(&mut text).id(id));
         });
+        out2.textures_delta.clear();
         assert_eq!(text, "https://github.com/owner/repo");
     }
 }

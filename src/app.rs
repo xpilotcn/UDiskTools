@@ -11,7 +11,7 @@ use crate::theme;
 use crate::updater::{self, Plan};
 use eframe::egui::{self, Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, Vec2};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// 图标显示边长（逻辑点），各视图的档位
@@ -362,6 +362,17 @@ pub struct App {
     upd: UpdState,
     /// 后台线程结果通道
     upd_rx: Option<UpdRx>,
+    /// v1.52 迁移：从云端拉"软件包清单"（appsource.json）的后台通道。
+    /// 与 `upd_rx` 分开——那条路要算 diff 并弹变更面板，这条路只做**登记**
+    /// （换新电脑时把清单里的条目一次性搬进来），语义与结果都不同。
+    list_rx: Option<std::sync::mpsc::Receiver<Result<(crate::model::Catalog, String), String>>>,
+    /// v1.52 迁移：清单里有、本地缺文件的包，按 id 排队补下载（串行，一次一个）。
+    fill_q: std::collections::VecDeque<String>,
+    /// 当前正在补下载的那一个：(包 id, 结果通道, 进度共享量)
+    fill_rx: Option<FillJob>,
+    /// 补下载进度（已完成 / 本轮总数），状态栏据此写"3/9"
+    fill_done: usize,
+    fill_total: usize,
     /// FR-08.2：下一次运行期定时检查的时刻（None = 不做定时检查）
     next_check: Option<Instant>,
     /// 变更面板是否展开
@@ -731,6 +742,13 @@ type ApplyMsg = Result<(Vec<String>, usize, usize, Catalog, Vec<String>, Vec<Str
 /// v1.45：一次"软件库更新"的回传（结果 + 更新后的清单副本）
 type UpdMsg = Result<(crate::install::Outcome, crate::model::Catalog), String>;
 
+/// v1.52：补下载一个缺失包的在跑任务（包 id / 结果通道 / 进度共享量）
+type FillJob = (
+    String,
+    std::sync::mpsc::Receiver<Result<String, String>>,
+    std::sync::Arc<crate::ghimport::Live>,
+);
+
 /// 后台拉源结果：比对计划 + 说明 + 远程清单
 type UpdRx = std::sync::mpsc::Receiver<
     Result<
@@ -851,6 +869,11 @@ impl App {
             source_url: args.source_url,
             upd: UpdState::Idle,
             upd_rx: None,
+            list_rx: None,
+            fill_q: std::collections::VecDeque::new(),
+            fill_rx: None,
+            fill_done: 0,
+            fill_total: 0,
             next_check: None,
             l2_rx: None,
             apply: ApplyState::Idle,
@@ -1013,7 +1036,10 @@ impl App {
             }
             // v1.50：左侧状态栏已经报了"分类名 + N 个包"，这里不再重复包数
             (Origin::Local, _) => format!("本地清单 · {} 个分类", app.catalog.categories.len()),
-            (Origin::Empty, _) => "首次运行：清单为空，可把 exe 或文件夹拖进窗口登记".to_string(),
+            // v1.52：空库不再只是"拖 exe"，换电脑最省事的是把清单 json 拖进来
+            (Origin::Empty, _) => {
+                "首次运行：拖入软件包清单（json）或 exe / 文件夹都能开始".to_string()
+            }
         };
         // 截图/自测：造一个"有 N 个包可更新"的比对结果，用来验侧栏角标
         if args.fake_upd > 0 {
@@ -1440,7 +1466,316 @@ impl App {
             .collect()
     }
 
-    /// 后台线程拉源 + 比对（不阻塞 UI，不自动下载）
+    // ------------------------------------------------- v1.52 迁移：清单搬运
+    //
+    // 场景：换一台新电脑，只拷走这个 exe（最多再带一个清单 json）。
+    // 两条路都能把"有哪些软件、各自的上游在哪"搬过去：
+    //   ① 从云端拉：默认源就是项目仓库里的 `appsource.json`（无需配置）；
+    //   ② 从本地文件导入：离线也能用（U 盘、邮件、微信传过来的 json）。
+    // 两条路最后都落到 `merge_list()`——**只补缺的条目**，已有的一个字都不动
+    // （收藏、笔记、分类、目录都是用户的东西，不能被一次"搬运"覆盖）。
+
+    /// 从云端拉一份清单（后台线程），回来后只登记、不算 diff。
+    fn pull_list(&mut self, ctx: &egui::Context) {
+        if self.list_rx.is_some() {
+            return;
+        }
+        if let Some(why) = self.write_gate() {
+            self.status = why.clone();
+            crate::log::warn(format!("拉取清单被拒绝：{why}"));
+            return;
+        }
+        let root = self.root.clone();
+        let url = self.source_url.clone();
+        let extras = self.prefs.extra_sources.clone();
+        let token = crate::cred::load_token(&root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.list_rx = Some(rx);
+        self.status = "正在从 GitHub 拉取软件包清单…".to_string();
+        crate::log::info(format!("拉取软件包清单：{url}"));
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let out = crate::source::refresh_multi(&root, &url, &extras, token.as_deref(), 15_000)
+                .map(|r| {
+                    let mut note = r.note;
+                    for s in &r.notes {
+                        note.push('；');
+                        note.push_str(s);
+                    }
+                    (r.catalog, note)
+                });
+            let _ = tx.send(out);
+            ctx.request_repaint();
+        });
+    }
+
+    /// 每帧收一次"拉清单"的结果。
+    fn poll_list(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.list_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((remote, note))) => {
+                self.list_rx = None;
+                let (added, skipped) = self.merge_list(remote, "github");
+                let msg = if added == 0 {
+                    format!("清单里没有新条目（已有 {skipped} 个都在本地）；{note}")
+                } else {
+                    format!(
+                        "已从 GitHub 登记 {added} 个条目{}{note}",
+                        if skipped > 0 {
+                            format!("（{skipped} 个本地已有，未改动）")
+                        } else {
+                            String::new()
+                        }
+                    )
+                };
+                self.status = msg.clone();
+                self.toast = Some((format!("清单已导入：{added} 个新条目"), Instant::now()));
+                crate::log::info(format!("拉取清单完成：{msg}"));
+                crate::log::info(msg);
+                ctx.request_repaint();
+            }
+            Ok(Err(e)) => {
+                self.list_rx = None;
+                self.status = format!("拉取清单失败：{}", first_line(&e));
+                crate::log::warn(format!("拉取清单失败：{e}"));
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.list_rx = None;
+                self.status = "拉取清单失败：后台线程意外退出".to_string();
+            }
+        }
+    }
+
+    /// 从本地 json 导入清单（离线路径）。返回是否成功。
+    fn import_list_file(&mut self, path: &Path) -> bool {
+        if let Some(why) = self.write_gate() {
+            self.status = why.clone();
+            crate::log::warn(format!("导入清单被拒绝：{why}"));
+            return false;
+        }
+        let remote = match read_list_file(path) {
+            Ok(c) => c,
+            Err(e) => {
+                self.status = format!("导入清单失败：{e}");
+                crate::log::warn(format!("导入清单失败（{}）：{e}", path.display()));
+                return false;
+            }
+        };
+        let n = remote.packages.len();
+        let (added, skipped) = self.merge_list(remote, "local");
+        let msg = format!(
+            "已从 {} 导入清单：新增 {added} 个条目{}（文件里共 {n} 个）",
+            path.file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| path.display().to_string()),
+            if skipped > 0 {
+                format!("，{skipped} 个本地已有")
+            } else {
+                String::new()
+            }
+        );
+        self.status = msg.clone();
+        self.toast = Some((format!("清单已导入：{added} 个新条目"), Instant::now()));
+        crate::log::info(msg);
+        true
+    }
+
+    /// 把远端清单**只补缺**地并进本地：分类缺则补，包按 id 去重（本地优先）。
+    ///
+    /// 返回 `(新增条目数, 已有跳过数)`。写盘失败会把新增的那些撤回，保持内存与盘一致。
+    fn merge_list(&mut self, remote: crate::model::Catalog, origin: &str) -> (usize, usize) {
+        let base_len = self.catalog.packages.len();
+        let (added, skipped, new_cats) = merge_catalog_into(&mut self.catalog, remote, origin);
+        if (added > 0 || new_cats > 0)
+            && let Err(e) = self.catalog.save(&self.root)
+        {
+            self.catalog.packages.truncate(base_len);
+            self.status = format!("清单写入失败：{e}");
+            crate::log::warn(format!("清单写入失败：{e}"));
+            return (0, 0);
+        }
+        // 分类顺序按 order 重新排一遍（新补的分类可能插在中间）
+        self.catalog.categories.sort_by_key(|c| c.order);
+        self.sel = None;
+        self.rebuild();
+        (added, skipped)
+    }
+
+    /// v1.52 迁移（第二步）：把缺文件的包逐个下回来。
+    ///
+    /// 只处理**有 GitHub 上游**的包（孤版没有可下载地址，只能手工拷）；
+    /// 串行跑——这一步通常发生在刚换电脑、网络还没热起来的时候，
+    /// 并发抢带宽反而更慢，也不便在一个状态行里讲清楚进度。
+    fn fetch_missing(&mut self, ctx: &egui::Context) {
+        if self.fill_rx.is_some() || !self.fill_q.is_empty() {
+            self.status = "已经在补下载缺失的软件包…".to_string();
+            return;
+        }
+        if let Some(why) = self.write_gate() {
+            self.status = why.clone();
+            crate::log::warn(format!("补下载被拒绝：{why}"));
+            return;
+        }
+        let mut ids: Vec<String> = Vec::new();
+        let mut no_src = 0usize;
+        for p in &self.catalog.packages {
+            if p.is_reference() {
+                continue;
+            }
+            let missing = match p.programs.first() {
+                Some(prog) => !self.root.join(&p.dir).join(&prog.exe).exists(),
+                None => true,
+            };
+            if !missing {
+                continue;
+            }
+            if Self::pkg_repos(p).is_empty() {
+                no_src += 1;
+                continue;
+            }
+            ids.push(p.id.clone());
+        }
+        if ids.is_empty() {
+            self.status = if no_src > 0 {
+                format!("{no_src} 个包缺文件但没有 GitHub 上游，需手工拷入")
+            } else {
+                "所有包的文件都在，无需下载".to_string()
+            };
+            return;
+        }
+        self.fill_total = ids.len();
+        self.fill_done = 0;
+        self.fill_q = ids.into();
+        crate::log::info(format!(
+            "开始补下载 {} 个缺失包{}",
+            self.fill_total,
+            if no_src > 0 {
+                format!("（另有 {no_src} 个无上游已跳过）")
+            } else {
+                String::new()
+            }
+        ));
+        self.pump_fill(ctx);
+    }
+
+    /// 起下一个补下载任务（队列空时收尾）。
+    fn pump_fill(&mut self, ctx: &egui::Context) {
+        if self.fill_rx.is_some() {
+            return;
+        }
+        let Some(id) = self.fill_q.pop_front() else {
+            let n = self.fill_done;
+            self.fill_total = 0;
+            self.status = format!("清单补全完成：{n} 个包已下回本地");
+            self.toast = Some((format!("已补回 {n} 个软件包"), Instant::now()));
+            self.rebuild();
+            return;
+        };
+        let Some(pkg) = self.catalog.packages.iter().find(|p| p.id == id) else {
+            self.pump_fill(ctx);
+            return;
+        };
+        let Some(repo) = Self::pkg_repos(pkg).into_iter().next() else {
+            self.pump_fill(ctx);
+            return;
+        };
+        let name = pkg.name.clone();
+        let rel_dir = pkg.dir.clone();
+        let root = self.root.clone();
+        let token = crate::cred::load_token(&root);
+        let mirrors = self.prefs.mirrors.clone();
+        let live = std::sync::Arc::new(crate::ghimport::Live::new());
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.fill_rx = Some((id.clone(), rx, live.clone()));
+        self.status = format!(
+            "补下载 {}（{}/{}）：{}",
+            name,
+            self.fill_done + 1,
+            self.fill_total,
+            repo
+        );
+        crate::log::info(format!("补下载缺失包：{name} ← {repo}"));
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let out = crate::ghimport::run(&repo, &root, token.as_deref(), &mirrors, &live)
+                .and_then(|imp| crate::ghimport::install_into(&root, &rel_dir, imp));
+            let _ = tx.send(out);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 每帧收一次补下载的结果，并接着起下一个。
+    fn poll_fill(&mut self, ctx: &egui::Context) {
+        let Some((id, rx, live)) = &self.fill_rx else {
+            return;
+        };
+        // 下载中的百分比写进状态栏（这一步没有独立卡片，状态行就是唯一的进度条）
+        let snap = live.snap();
+        if snap.phase == crate::ghimport::Phase::Download && snap.total > 0 {
+            let pct = (snap.got as f64 / snap.total as f64 * 100.0).round() as u32;
+            self.status = format!(
+                "补下载（{}/{}）{}%",
+                self.fill_done + 1,
+                self.fill_total,
+                pct
+            );
+        }
+        match rx.try_recv() {
+            Ok(Ok(exe_rel)) => {
+                let id = id.clone();
+                self.fill_rx = None;
+                self.fill_done += 1;
+                if let Some(p) = self.catalog.packages.iter_mut().find(|p| p.id == id) {
+                    // 清单里的主程序路径若与上游实际解出的不一致，以实际为准纠正，
+                    // 否则包虽然装好了，双击仍然找不到程序。
+                    if let Some(prog) = p.programs.first_mut()
+                        && prog.exe != exe_rel
+                        && !p.dir.is_empty()
+                    {
+                        crate::log::info(format!(
+                            "补下载纠正主程序路径：{} → {}",
+                            prog.exe, exe_rel
+                        ));
+                        prog.exe = exe_rel;
+                    }
+                    p.extra.insert(
+                        "fetched_at".to_string(),
+                        serde_json::json!(crate::model::now_local_iso()),
+                    );
+                }
+                if let Err(e) = self.catalog.save(&self.root) {
+                    crate::log::warn(format!("补下载后写清单失败：{e}"));
+                }
+                self.rebuild();
+                self.pump_fill(ctx);
+            }
+            Ok(Err(e)) => {
+                let name = self
+                    .catalog
+                    .packages
+                    .iter()
+                    .find(|p| &p.id == id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                self.fill_rx = None;
+                self.fill_done += 1;
+                self.status = format!("{} 补下载失败：{}", name, first_line(&e));
+                crate::log::warn(format!("补下载失败（{name}）：{e}"));
+                self.pump_fill(ctx);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.fill_rx = None;
+                self.fill_done += 1;
+                self.status = "补下载线程意外退出".to_string();
+                self.pump_fill(ctx);
+            }
+        }
+    }
+
     fn start_update_check(&mut self, ctx: &egui::Context) {
         if matches!(self.upd, UpdState::Running(_)) {
             return;
@@ -4599,6 +4934,21 @@ impl App {
         if paths.is_empty() {
             return;
         }
+        // v1.52 迁移：拖进来的 `.json` 当成**软件包清单**处理（"换电脑只带一个 json"这条路）。
+        // 必须先于下面的 exe/压缩包分支判断——json 不是可登记的程序，走老路只会报"没找到 exe"。
+        let (lists, rest): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().partition(|p| {
+            p.extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        });
+        if !lists.is_empty() {
+            for p in &lists {
+                self.import_list_file(p);
+            }
+        }
+        if rest.is_empty() {
+            return;
+        }
+        let paths = rest;
         if self.readonly {
             self.status = "只读模式：数据目录不可写，登记 / 更新 / 删除均已禁用".to_string();
             crate::log::warn("导入被拒绝：只读模式");
@@ -5445,6 +5795,9 @@ impl eframe::App for App {
         }
         self.poll_update(ui.ctx());
         self.poll_lib(ui.ctx());
+        // v1.52 迁移：拉清单 / 补下载两条链路各自收一次结果
+        self.poll_list(ui.ctx());
+        self.poll_fill(ui.ctx());
         self.poll_apply(ui.ctx());
         self.poll_dls(ui.ctx());
         self.poll_l2();
@@ -6759,7 +7112,73 @@ impl App {
 
     // ------------------------------------------------------------ 软件库
 
+    /// v1.52 迁移横幅：清单里有包、文件却不在本地时显示，右侧一个「全部下载」。
+    /// 返回 true 表示用户点了下载。只按当前分类的可见包判断，避免在"收藏"视图里瞎提示。
+    fn missing_banner(&mut self, ui: &mut egui::Ui) -> bool {
+        let n = self
+            .visible
+            .iter()
+            .filter(|&&idx| {
+                let p = &self.catalog.packages[idx];
+                if p.is_reference() {
+                    return false;
+                }
+                match p.programs.first() {
+                    Some(prog) => !self.root.join(&p.dir).join(&prog.exe).exists(),
+                    None => true,
+                }
+            })
+            .count();
+        if n == 0 {
+            return false;
+        }
+        let p = theme::pal(ui);
+        let s = theme::scale();
+        let mut go = false;
+        egui::Frame::new()
+            .fill(p.accent_weak)
+            .corner_radius(CornerRadius::same(9))
+            .inner_margin(egui::Margin::symmetric(12, 7))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("{n} 个软件包还没有文件"))
+                            .size(theme::fs(11.8))
+                            .strong()
+                            .color(p.accent_dark),
+                    );
+                    ui.label(
+                        egui::RichText::new(
+                            "清单已经就位，点右边可一次下回来（只下有 GitHub 上游的）",
+                        )
+                        .size(theme::fs(10.8))
+                        .color(p.muted),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let btn = egui::Button::new(
+                            egui::RichText::new("全部下载")
+                                .size(theme::fs(11.5))
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(p.accent)
+                        .corner_radius(CornerRadius::same(7))
+                        .min_size(egui::vec2(88.0 * s, 26.0));
+                        if ui.add(btn).clicked() {
+                            go = true;
+                        }
+                    });
+                });
+            });
+        ui.add_space(6.0);
+        go
+    }
+
     fn wall(&mut self, ui: &mut egui::Ui) {
+        // v1.52 迁移：清单到位但文件还没下回来时，先给一条能一眼看到、一键能动的横幅。
+        // 放在墙的最上面而不是状态栏——状态栏的字很小，且换电脑的人第一眼看的是内容区。
+        if self.missing_banner(ui) {
+            self.fetch_missing(ui.ctx());
+        }
         // 先按当前视图与 DPI 补齐可见卡的图标纹理（懒加载 + 失败缓存），再纯只读地画
         let ctx = ui.ctx().clone();
         let ppp = ctx.pixels_per_point().clamp(1.0, 3.0);
@@ -6864,7 +7283,13 @@ impl App {
                     self.open_new_editor();
                 }
             }
-            Some(WallAction::CheckUpd) => self.start_update_check(ui.ctx()),
+            Some(WallAction::PullList) => self.pull_list(ui.ctx()),
+            Some(WallAction::ImportList) => {
+                let dir = self.root.to_string_lossy().to_string();
+                if let Some(p) = crate::picker::pick_json(Some(&dir)) {
+                    self.import_list_file(&p);
+                }
+            }
             Some(WallAction::ToggleFav(pos)) => {
                 if let Some(&idx) = self.visible.get(pos) {
                     self.toggle_fav(idx);
@@ -10453,11 +10878,38 @@ impl App {
                     {
                         self.export_catalog();
                     }
+                    // v1.52 迁移：两个方向都能走——从云端拉（默认源）或从本地文件导入。
+                    if ui
+                        .button("拉取清单")
+                        .on_hover_text("从默认源（GitHub 上的 appsource.json）拉清单并只登记，不下载软件文件")
+                        .clicked()
+                    {
+                        self.pull_list(ui.ctx());
+                    }
+                    if ui
+                        .button("导入清单…")
+                        .on_hover_text("选一个 appsource.json / catalog.json：只补缺，不动已有条目（也可直接把 json 拖进窗口）")
+                        .clicked()
+                    {
+                        let dir = self.root.to_string_lossy().to_string();
+                        if let Some(p) = crate::picker::pick_json(Some(&dir)) {
+                            self.import_list_file(&p);
+                        }
+                    }
+                    if ui
+                        .button("补齐缺失文件")
+                        .on_hover_text("清单里有、本地却没文件的包，逐个从各自 GitHub 上游下回来")
+                        .clicked()
+                    {
+                        self.fetch_missing(ui.ctx());
+                    }
                 });
                 ui.label(
-                    egui::RichText::new("导出文件含全部分类与条目，可直接当软件源分享或做备份")
-                        .small()
-                        .color(weak),
+                    egui::RichText::new(
+                        "导出文件含全部分类与条目，可直接当软件源分享或做备份；换新电脑时把 exe + 这份 json 带过去，「导入清单」即可恢复整库",
+                    )
+                    .small()
+                    .color(weak),
                 );
                 ui.add_space(4.0);
                 if ui
@@ -12646,7 +13098,10 @@ enum WallAction {
     ClearSearch,
     GotoAll,
     NewPkg,
-    CheckUpd,
+    /// v1.52 迁移：从云端拉软件包清单（appsource.json）并登记
+    PullList,
+    /// v1.52 迁移：从本地 json 文件导入清单
+    ImportList,
 }
 
 /// FR-05.6：空状态引导卡要按"为什么空"给不同的下一步
@@ -12952,9 +13407,11 @@ fn empty_state(ui: &mut egui::Ui, hint: EmptyHint, action: &mut Option<WallActio
     let p = theme::pal(ui);
     let s = theme::scale();
     let (title, desc) = match hint {
+        // v1.52：空库最常见的原因不再是"忘了拖 exe"，而是**换了台电脑**——
+        // 主文案直接指向迁移（只拷 exe + 一份清单就能整库回来）。
         EmptyHint::All => (
-            "清单还是空的",
-            "把 exe 或文件夹拖进窗口即可登记，也可点「检查更新」拉取。",
+            "清单是空的：把旧电脑的软件带过来",
+            "只拷了 exe 也没关系：拉取云端清单，或导入离线清单文件即可。",
         ),
         EmptyHint::Cat => (
             "这个分类下还没有软件",
@@ -13034,8 +13491,9 @@ fn empty_state(ui: &mut egui::Ui, hint: EmptyHint, action: &mut Option<WallActio
             EmptyHint::Fav | EmptyHint::Recent => vec![("看全部软件", WallAction::GotoAll)],
             EmptyHint::Cat => vec![("新建软件包…", WallAction::NewPkg)],
             EmptyHint::All => vec![
+                ("拉取清单", WallAction::PullList),
+                ("导入清单…", WallAction::ImportList),
                 ("新建软件包…", WallAction::NewPkg),
-                ("检查更新", WallAction::CheckUpd),
             ],
         };
         let total = labels.len() as f32 * bw + (labels.len() as f32 - 1.0) * 8.0 * s;
@@ -13044,7 +13502,9 @@ fn empty_state(ui: &mut egui::Ui, hint: EmptyHint, action: &mut Option<WallActio
             let r = Rect::from_min_size(egui::pos2(x, by), egui::vec2(bw, bh));
             let id = ui.scope_id().with(("empty_act", label));
             let resp = ui.interact(r, id, Sense::click());
-            let primary = matches!(act, WallAction::NewPkg | WallAction::ClearSearch);
+            // v1.52：空库时"拉取清单"才是主推动作（一次把整库搬回来），
+            // 新建单个包退成次级——空清单上最常见的意图是"恢复"，不是"加一个新的"。
+            let primary = matches!(act, WallAction::PullList | WallAction::ClearSearch);
             ui.painter().rect_filled(
                 r,
                 8.0,
@@ -13869,6 +14329,117 @@ fn first_line(s: &str) -> String {
     s.lines().next().unwrap_or(s).to_string()
 }
 
+/// v1.52：把一份远端清单**只补缺**地并进 `dst`（界面导入与命令行共用这一份语义）。
+///
+/// 规则：分类按 id 补、包按 id 去重且**本地优先**（本地已有的条目一个字段都不动，
+/// 免得把用户改过的分类/备注/备注路径冲掉）；新补的包在 `extra.source_origin` 里记下
+/// 来源（`github` / `local`），方便以后排查"这个条目哪来的"。
+///
+/// 返回 `(新增包数, 已有跳过数, 新增分类数)`。
+pub(crate) fn merge_catalog_into(
+    dst: &mut crate::model::Catalog,
+    remote: crate::model::Catalog,
+    origin: &str,
+) -> (usize, usize, usize) {
+    let mut added = 0usize;
+    let mut skipped = 0usize;
+    let mut new_cats = 0usize;
+    for c in remote.categories {
+        if !dst.categories.iter().any(|x| x.id == c.id) {
+            dst.categories.push(c);
+            new_cats += 1;
+        }
+    }
+    for p in remote.packages {
+        if dst.packages.iter().any(|x| x.id == p.id) {
+            skipped += 1;
+            continue;
+        }
+        let mut q = p;
+        q.extra.insert(
+            "source_origin".to_string(),
+            serde_json::Value::String(origin.to_string()),
+        );
+        dst.packages.push(q);
+        added += 1;
+    }
+    dst.categories.sort_by_key(|c| c.order);
+    (added, skipped, new_cats)
+}
+
+/// v1.52：读一份"软件包清单"文件（`appsource.json` 同一格式）。
+///
+/// 容忍三件现实中都会遇到的事：
+///   ① **UTF-8 BOM**——从 Windows 记事本另存、或被人用 Excel/PowerShell 转过一道的 json
+///      十有八九带 BOM，`serde_json` 见到 BOM 直接报"expected value"；
+///   ② **外层包一层**——有人手工整理成 `{"catalog": {...}}` 或 `{"packages": [...]}`；
+///   ③ 纯 BOM/空文件——给一句人话，而不是 serde 的行列号。
+pub(crate) fn read_list_file(path: &Path) -> Result<crate::model::Catalog, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("读不到文件：{e}"))?;
+    if bytes.is_empty() {
+        return Err("文件是空的".to_string());
+    }
+    let text = String::from_utf8_lossy(&bytes);
+    let text = text.trim_start_matches('\u{feff}');
+    if text.trim().is_empty() {
+        return Err("文件里只有空白".to_string());
+    }
+    let v: serde_json::Value =
+        serde_json::from_str(text).map_err(|e| format!("不是合法的 JSON：{e}"))?;
+    // ① 标准形态：顶层就是 {categories, packages}
+    if let Ok(c) = serde_json::from_value::<crate::model::Catalog>(v.clone())
+        && (!c.packages.is_empty() || !c.categories.is_empty())
+    {
+        return Ok(fill_missing_categories(c));
+    }
+    // ② 被包了一层：catalog / data / source 三选一
+    for key in ["catalog", "data", "source"] {
+        if let Some(inner) = v.get(key)
+            && let Ok(c) = serde_json::from_value::<crate::model::Catalog>(inner.clone())
+            && (!c.packages.is_empty() || !c.categories.is_empty())
+        {
+            return Ok(fill_missing_categories(c));
+        }
+    }
+    // ③ 只有 packages 数组：自己补分类（按包里出现的 category_id 生成最小分类）
+    if let Some(list) = v.get("packages").and_then(|x| x.as_array()) {
+        let pkgs: Vec<crate::model::Package> =
+            serde_json::from_value(serde_json::Value::Array(list.clone()))
+                .map_err(|e| format!("packages 数组解析失败：{e}"))?;
+        if pkgs.is_empty() {
+            return Err("清单里一个软件包都没有".to_string());
+        }
+        let mut cat = crate::model::Catalog::empty_with_categories();
+        cat.packages = pkgs;
+        return Ok(fill_missing_categories(cat));
+    }
+    Err("认不出这份清单：既不是软件包清单，也没有 catalog / packages 字段".to_string())
+}
+
+/// v1.52：给"包里引用了、分类表里却没有"的 `category_id` 补一个最小分类。
+///
+/// 换电脑时最常见的畸形清单就是"有包没分类"（有人手工裁过 json，或者只导出了
+/// `packages` 数组）。分类缺失会让包在界面上直接不显示——比名字难看严重得多，
+/// 所以这里一律按 id 兜底补一个，让包至少能出现在"其他"里被看到。
+fn fill_missing_categories(mut cat: crate::model::Catalog) -> crate::model::Catalog {
+    let mut i = 0;
+    while i < cat.packages.len() {
+        let cid = cat.packages[i].category_id.clone();
+        if !cid.is_empty() && !cat.categories.iter().any(|c| c.id == cid) {
+            let order = cat.categories.len() as i32 + 50;
+            cat.categories.push(crate::model::Category {
+                id: cid.clone(),
+                name: cid,
+                dir: String::new(),
+                order,
+                extra: crate::model::Extra::new(),
+            });
+        }
+        i += 1;
+    }
+    cat
+}
+
 /// v1.39：把路径写成"相对数据根"的形式，供续传记录落盘。
 ///
 /// U 盘的盘符会变（今天 E:、明天 F:），记绝对路径下次就找不到文件了；
@@ -14166,5 +14737,134 @@ mod tests {
         assert_eq!(fmt_stars(1234), "1.2k");
         assert_eq!(fmt_stars(12_400), "12k");
         assert_eq!(fmt_stars(1_200_000), "1.2m");
+    }
+
+    // ---- v1.52 迁移：清单搬运 ----
+
+    fn tmp_json(name: &str, body: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join("udt-v152-tests");
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        p
+    }
+
+    /// 干净形态：顶层就是 {categories, packages}
+    #[test]
+    fn read_list_plain() {
+        let p = tmp_json(
+            "plain.json",
+            r#"{"categories":[{"id":"c1","name":"系统"}],"packages":[{"id":"p1","name":"A","category_id":"c1","dir":"apps/c1/p1"}]}"#,
+        );
+        let c = read_list_file(&p).unwrap();
+        assert_eq!(c.categories.len(), 1);
+        assert_eq!(c.packages.len(), 1);
+        assert_eq!(c.packages[0].id, "p1");
+    }
+
+    /// 带 UTF-8 BOM（记事本另存 / PowerShell 转一道都会带上）必须照读不误
+    #[test]
+    fn read_list_tolerates_bom() {
+        let body = "\u{feff}{\"packages\":[{\"id\":\"p1\",\"name\":\"A\",\"category_id\":\"c1\"}]}";
+        let p = tmp_json("bom.json", body);
+        let c = read_list_file(&p).unwrap();
+        assert_eq!(c.packages.len(), 1);
+    }
+
+    /// 被包了一层（catalog / data / source）也要认
+    #[test]
+    fn read_list_wrapped() {
+        let body = r#"{"catalog":{"packages":[{"id":"p2","name":"B","category_id":"c2"}]}}"#;
+        let p = tmp_json("wrapped.json", body);
+        let c = read_list_file(&p).unwrap();
+        assert_eq!(c.packages[0].id, "p2");
+    }
+
+    /// 只有 packages 数组：按包里出现的 category_id 自建最小分类，别把包弄丢
+    #[test]
+    fn read_list_packages_only_builds_categories() {
+        let body = r#"{"packages":[
+            {"id":"p1","name":"A","category_id":"c1"},
+            {"id":"p2","name":"B","category_id":"c2"},
+            {"id":"p3","name":"C","category_id":"c1"}]}"#;
+        let p = tmp_json("pkgs.json", body);
+        let c = read_list_file(&p).unwrap();
+        assert_eq!(c.packages.len(), 3);
+        let mut ids: Vec<&str> = c.categories.iter().map(|x| x.id.as_str()).collect();
+        ids.sort();
+        assert_eq!(ids, vec!["c1", "c2"]);
+    }
+
+    /// 空文件 / 非 json / 认不出的 json 都要给人话，而不是 serde 的行列号
+    #[test]
+    fn read_list_errors_are_readable() {
+        let empty = tmp_json("empty.json", "");
+        assert!(read_list_file(&empty).unwrap_err().contains("空"));
+        let bad = tmp_json("bad.json", "{不是 json");
+        assert!(read_list_file(&bad).unwrap_err().contains("JSON"));
+        let odd = tmp_json("odd.json", r#"{"foo":1}"#);
+        assert!(read_list_file(&odd).unwrap_err().contains("认不出"));
+    }
+
+    /// 合并语义：分类缺则补、包按 id 去重且本地优先、新条目标来源
+    #[test]
+    fn merge_only_fills_gaps_local_wins() {
+        let mut local = crate::model::Catalog::empty_with_categories();
+        local.categories.push(crate::model::Category {
+            id: "c1".into(),
+            name: "本地起的名字".into(),
+            dir: String::new(),
+            order: 0,
+            extra: crate::model::Extra::new(),
+        });
+        local.packages.push(crate::model::Package {
+            id: "p1".into(),
+            name: "本地版本".into(),
+            category_id: "c1".into(),
+            ..Default::default()
+        });
+
+        let mut remote = crate::model::Catalog::empty_with_categories();
+        remote.categories.push(crate::model::Category {
+            id: "c1".into(),
+            name: "远端名字".into(),
+            dir: String::new(),
+            order: 0,
+            extra: crate::model::Extra::new(),
+        });
+        remote.categories.push(crate::model::Category {
+            id: "c9".into(),
+            name: "远端独有".into(),
+            dir: String::new(),
+            order: 9,
+            extra: crate::model::Extra::new(),
+        });
+        remote.packages.push(crate::model::Package {
+            id: "p1".into(),
+            name: "远端版本".into(),
+            category_id: "c1".into(),
+            ..Default::default()
+        });
+        remote.packages.push(crate::model::Package {
+            id: "p2".into(),
+            name: "新的".into(),
+            category_id: "c9".into(),
+            ..Default::default()
+        });
+
+        let (added, skipped, new_cats) = merge_catalog_into(&mut local, remote, "local");
+        assert_eq!((added, skipped, new_cats), (1, 1, 1));
+        // 本地已有的包一个字段都没被动过
+        let p1 = local.packages.iter().find(|p| p.id == "p1").unwrap();
+        assert_eq!(p1.name, "本地版本");
+        // 本地分类名没被远端冲掉
+        let c1 = local.categories.iter().find(|c| c.id == "c1").unwrap();
+        assert_eq!(c1.name, "本地起的名字");
+        // 新包带来源标记
+        let p2 = local.packages.iter().find(|p| p.id == "p2").unwrap();
+        assert_eq!(
+            p2.extra.get("source_origin").and_then(|v| v.as_str()),
+            Some("local")
+        );
     }
 }

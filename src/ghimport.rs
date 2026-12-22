@@ -607,6 +607,29 @@ fn display_name(repo_name: &str, exe_rel: &str) -> String {
     }
 }
 
+/// v1.52 迁移：把下载好的产物装进**清单里已存在的包目录**（而不是新建条目）。
+///
+/// 用途只有一个：换新电脑时清单先到位、文件还没下回来，点「下载缺失」就逐包补文件。
+/// 语义与 `add_imported` 的区别：
+///   · 不新建包、不改分类、不动收藏/笔记/标签；
+///   · 目标目录是清单里记的那个 `pkg.dir`（相对数据根），**清空后整树搬入**——
+///     半装状态（上次下到一半、目录里有残留 dll）继续叠加只会更难救；
+///   · 只回填 `version` 与「程序清单里那条主 exe 的相对路径是否仍存在」由调用方判定，
+///     这里只返回实际落地的 exe 相对路径，让调用方决定要不要纠正 `programs[].exe`。
+pub fn install_into(root: &Path, rel_dir: &str, imp: Imported) -> Result<String, String> {
+    let dest = root.join(rel_dir);
+    if dest.exists() {
+        std::fs::remove_dir_all(&dest).map_err(|e| format!("清空旧目录失败：{e}"))?;
+    }
+    std::fs::create_dir_all(&dest).map_err(|e| format!("创建目录失败：{e}"))?;
+    if let Err(e) = crate::unpack::copy_tree(&imp.staging, &dest) {
+        let _ = std::fs::remove_dir_all(&dest);
+        return Err(format!("搬运文件失败：{e}"));
+    }
+    let _ = std::fs::remove_dir_all(&imp.staging);
+    Ok(imp.exe_rel)
+}
+
 /// 把 staging 产物搬进 `apps/<分类>/<id>/` 并登记进清单。
 ///
 /// GUI（点"拉取并新建"）与 CLI（`--gh-add`）共用这一份，保证两条路的落盘结果一致。
