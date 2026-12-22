@@ -6337,7 +6337,7 @@ impl App {
                 }
                 // v1.49：原来这里还有个「两盘对比」图标（低频率，和刷新/设置挤一排），
                 // 现在挪进 设置 → 数据 →「与另一块 U 盘对比」。
-                if glyph_button(ui, p, Glyph::Plus, "新建软件包").clicked() {
+                if glyph_button_tinted(ui, p, Glyph::Plus, "新建软件包", true).clicked() {
                     self.open_new_editor();
                 }
             });
@@ -8741,16 +8741,20 @@ impl App {
                                 }
                         }
 
-                        if !ed.err.is_empty() {
-                            ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(&ed.err)
-                                    .size(theme::fs(11.5))
-                                    .color(p.warn),
-                            );
-                        }
-
                         }); // ← 表单滚动区到此结束，「保存 / 取消」固定在外
+
+                        // v1.54f：错误提示固定在滚动区之外——原来它排在表单最末尾，
+                        // 窗口不高、表单又长时用户根本滚不到，表现就是"点保存没反应"。
+                        if !ed.err.is_empty() {
+                            ui.add_space(6.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("⚠ {}", ed.err))
+                                        .size(theme::fs(12.0))
+                                        .color(p.warn),
+                                );
+                            });
+                        }
 
                         ui.add_space(8.0);
                         ui.separator();
@@ -8774,12 +8778,17 @@ impl App {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
+                                    // 新建时把「保存」和「拉取并新建」的分工写在旁边，
+                                    // 省得以为两个按钮干同一件事
+                                    let tail = if ed.id.is_none() {
+                                        "保存只登记本地包，不下载；填了 GitHub 地址就走「拉取并新建」"
+                                    } else {
+                                        "每个程序都要有来源：GitHub 上游 / 随包更新 / 孤本说明"
+                                    };
                                     ui.label(
-                                        egui::RichText::new(
-                                            "每个程序都要有来源：GitHub 上游 / 随包更新 / 孤本说明",
-                                        )
-                                        .size(theme::fs(10.0))
-                                        .color(p.muted),
+                                        egui::RichText::new(tail)
+                                            .size(theme::fs(10.0))
+                                            .color(p.muted),
                                     );
                                 },
                             );
@@ -8842,6 +8851,25 @@ impl App {
         }
 
         if save {
+            // v1.54f：新建时填了 GitHub 地址、又没给本地 exe，点「保存」直接按「拉取并新建」走。
+            // 否则会存出一个永远没有文件的空包，看着就像"保存没生效"。
+            let to_gh = self.editor.as_ref().is_some_and(|e| {
+                e.id.is_none()
+                    && !e.gh_url.trim().is_empty()
+                    && e.exe.trim().is_empty()
+                    && e.programs.iter().all(|d| d.exe.trim().is_empty())
+            });
+            if to_gh {
+                let (url, cat) = self
+                    .editor
+                    .as_ref()
+                    .map(|e| (e.gh_url.clone(), e.cat.clone()))
+                    .unwrap_or_default();
+                if self.start_gh_import(ctx, &url, cat) {
+                    self.editor = None;
+                }
+                return;
+            }
             self.save_editor();
         } else if cancel {
             self.editor = None;
@@ -12228,14 +12256,46 @@ enum Glyph {
 /// 缩放——原来是 26 箱配 5 px 图标，150% 字号下字体变大、图标不变，看着更小更难点。
 /// 图仍然纯几何绘制（不依赖字体里有没有符号字形）。
 fn glyph_button(ui: &mut egui::Ui, p: theme::Palette, kind: Glyph, tip: &str) -> egui::Response {
+    glyph_button_tinted(ui, p, kind, tip, false)
+}
+
+/// `tinted = true`：常显淡绿底 + 品牌绿图标（用于「新建软件包」这类主操作，
+/// 一眼能和旁边几个次级图标区分开）。
+fn glyph_button_tinted(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    kind: Glyph,
+    tip: &str,
+    tinted: bool,
+) -> egui::Response {
     let z = theme::scale();
     let side = theme::hit(theme::HIT_ICON);
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());
-    let bg = if resp.hovered() { p.hover } else { p.canvas };
-    if resp.hovered() {
+    let bg = if tinted {
+        if resp.hovered() {
+            theme::mix(p.accent_weak, p.accent, 0.28)
+        } else {
+            p.accent_weak
+        }
+    } else if resp.hovered() {
+        p.hover
+    } else {
+        p.canvas
+    };
+    if tinted || resp.hovered() {
         ui.painter().rect_filled(rect, CornerRadius::same(8), bg);
     }
-    let c = if resp.hovered() { p.text } else { p.text2 };
+    let c = if tinted {
+        if resp.hovered() {
+            p.accent_dark
+        } else {
+            p.accent
+        }
+    } else if resp.hovered() {
+        p.text
+    } else {
+        p.text2
+    };
     let painter = ui.painter();
     let ctr = rect.center();
     let r = side * 0.25;
