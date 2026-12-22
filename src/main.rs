@@ -192,7 +192,10 @@ fn main() -> eframe::Result {
             "  --gh-add URL      一键导入并登记：[--gh-cat ID] 指定分类，默认落 cat_other（与界面同一份落盘逻辑）"
         );
         println!(
-            "  --net-add URL     从第三方固定地址拉整包并登记：[--net-cat ID] 指定分类；登记时把文件大小写进基线，此后只比大小"
+            "  --net-add URL     从第三方固定地址拉整包并登记：[--net-cat ID] 指定分类；登记时写入多因子基线，此后只探测不下载"
+        );
+        println!(
+            "  --net-probe URL   只探测第三方直链的多因子判据（版本号/304/首尾采样/大小），不下载、不写文件"
         );
         println!(
             "  --import-list FILE  从本地 json 导入软件包清单（只补缺、不动已有条目；换新电脑的离线路径）"
@@ -294,6 +297,7 @@ fn main() -> eframe::Result {
     let mut gh_cat = "cat_other".to_string();
     // v1.60：第三方固定地址整包导入（网络孤版）+ 落哪个分类
     let mut net_add: Option<String> = None;
+    let mut net_probe: Option<String> = None;
     let mut net_cat = "cat_other".to_string();
     // v1.52 迁移：从本地 json 导入软件包清单（离线搬运整库）
     let mut import_list: Option<String> = None;
@@ -345,6 +349,11 @@ fn main() -> eframe::Result {
             }
             "--net-add" => {
                 net_add = args.get(i + 1).cloned();
+                i += 2;
+            }
+            // v1.61：只探测第三方直链的多因子判据（不下载、不写文件），自测判更新逻辑用
+            "--net-probe" => {
+                net_probe = args.get(i + 1).cloned();
                 i += 2;
             }
             "--net-cat" => {
@@ -810,6 +819,11 @@ fn main() -> eframe::Result {
     }
     if let Some(url) = gh_add {
         let code = run_gh_add(&root, &url, &gh_cat, &prefs);
+        std::process::exit(code);
+    }
+    // v1.61：只探测第三方直链判据（只读，不下载整包）
+    if let Some(url) = net_probe {
+        let code = run_net_probe(&url);
         std::process::exit(code);
     }
     // v1.60：第三方固定地址整包导入（网络孤版）
@@ -1333,6 +1347,88 @@ fn run_gh_add(root: &std::path::Path, input: &str, cat: &str, prefs: &settings::
 ///
 /// 与界面上的"拉取并新建"共用 `netpkg::fetch` + `netpkg::add_imported`；
 /// 登记后会把这次的文件大小写进 `appsource.json` 当更新基线（以后只比大小）。
+/// v1.61：`--net-probe URL` —— 只读探测一个第三方直链的多因子判据，不下载整包、不写文件。
+///
+/// 连探两次，第二次带上第一次的结果做条件请求，把「304 / 版本号 / 首尾采样 / 大小」
+/// 逐项打出来，方便离线核对判更新逻辑的实际效果。
+fn run_net_probe(url: &str) -> i32 {
+    if !netpkg::looks_like_file(url) {
+        println!("这不是软件包地址：要 http(s) 开头、以 .zip / .exe / .7z 等结尾");
+        return 2;
+    }
+    let t0 = std::time::Instant::now();
+    let base = match direct::probe(url, 25_000) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("[probe] 失败：{e}");
+            return 1;
+        }
+    };
+    println!("[probe] 地址：{url}");
+    println!("[probe] 首次探测（{} ms）", t0.elapsed().as_millis());
+    println!("[probe]   摘要：{}", base.brief());
+    println!("[probe]   大小：{} 字节", base.len);
+    println!(
+        "[probe]   上游版本：{}",
+        if base.version.is_empty() {
+            "（地址与附件名里都没有版本号）".to_string()
+        } else {
+            base.version.clone()
+        }
+    );
+    println!(
+        "[probe]   首段采样：{}",
+        if base.head.is_empty() {
+            "（取不到）"
+        } else {
+            &base.head
+        }
+    );
+    println!(
+        "[probe]   尾段采样：{}",
+        if base.tail.is_empty() {
+            "（服务器不支持 Range）"
+        } else {
+            &base.tail
+        }
+    );
+    println!("[probe]   指纹：{}", base.fingerprint());
+
+    // 第二次：把首次结果当基线做条件请求，理论上应命中 304
+    let now = match direct::probe_with(url, 25_000, Some(&base)) {
+        Ok(p) => p,
+        Err(e) => {
+            println!("[probe] 二次探测失败：{e}");
+            return 1;
+        }
+    };
+    println!("[probe] 二次探测（带 If-None-Match / If-Modified-Since）");
+    println!("[probe]   304 命中：{}", now.fresh);
+    println!("[probe]   摘要：{}", now.brief());
+
+    let d = direct::Direct {
+        url: url.to_string(),
+        version: String::new(),
+    };
+    let mut pkg = model::Package {
+        id: "probe".into(),
+        name: "probe".into(),
+        // 用 0.0.1 当本地版本，好让"上游版本更高"这一条能被观察到
+        version: "0.0.1".into(),
+        ..Default::default()
+    };
+    println!(
+        "[probe] 判定（无基线）：{:?}",
+        direct::verdict(&pkg, &d, &now)
+    );
+    direct::save_probe(&mut pkg, &base);
+    println!(
+        "[probe] 判定（有基线）：{:?}",
+        direct::verdict(&pkg, &d, &now)
+    );
+    0
+}
+
 fn run_net_add(root: &std::path::Path, url: &str, cat: &str, prefs: &settings::Settings) -> i32 {
     if !netpkg::looks_like_file(url) {
         println!("这不是软件包地址：要 http(s) 开头、以 .zip / .exe / .7z 等结尾");

@@ -9861,17 +9861,14 @@ impl App {
                                     ui.add_space(3.0);
                                     ui.label(
                                         egui::RichText::new(
-                                            "粘 GitHub 项目地址即可：自动挑 Windows 64 位包，下载不卡界面。\
-                                             下面这些字段可以留空，导入后会按 release 自动填。",
+                                            "GitHub项目导入 粘：https://github.com/Koimsurai/Arke",
                                         )
                                         .size(theme::fs(10.0))
                                         .color(pc.muted),
                                     );
                                     ui.label(
                                         egui::RichText::new(
-                                            "也可以填第三方网站给出的完整包地址（网络孤版），例：\
-                                             https://releases.landrop.app/landrop-v2-qt/LANDrop-latest-win.zip\
-                                             ——拉下来后按文件大小记基线，以后检查更新只比大小，变了才重新下。",
+                                            "第三方项目导入 粘：https://releases.landrop.app/landrop-v2-qt/LANDrop-latest-win.zip",
                                         )
                                         .size(theme::fs(10.0))
                                         .color(pc.muted),

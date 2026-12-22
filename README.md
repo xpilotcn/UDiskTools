@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.89%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.92%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **带上 U 盘，双击 `UDiskTools.exe` 和一份你收集多年的软件清单（可选），就能在任何一台新 PC 上还原你积攒多年的一整套 Windows 工具。**
@@ -21,7 +21,14 @@ UDiskTools 是一个 Rust 开发的高效的 U盘便携软件集合管理器：�
 
 ### 二、官网直链也能一键收进来（网络孤版）
 
-有些软件只在自己的网站发整包，没有 GitHub 项目。新建软件包时把**完整下载地址**粘进同一个输入框（例如 \https://releases.landrop.app/landrop-v2-qt/LANDrop-latest-win.zip\），它会下载、解压、认出主程序、建成条目，并把这次的**文件大小**记成更新基线。以后检查更新时它只比对这个地址上的文件大小（不下载整包），大小变了才判定上游更新并重新拉取。
+有些软件只在自己的网站发整包，没有 GitHub 项目。新建软件包时把**完整下载地址**粘进同一个输入框（例如 \https://releases.landrop.app/landrop-v2-qt/LANDrop-latest-win.zip\），它会下载、解压、认出主程序、建成条目，并把这次的**上游特征**记成更新基线。以后检查更新时**不下载整包**，按这几条依次判断：
+
+1. **上游版本号**：地址或附件名里的版本（如 `x-2.2.1-win.zip` → `2.2.1`）比记录的更新
+2. **`ETag` 条件请求**：服务器回 `304 Not Modified` 就直接判"没变"，一个字节都不多花
+3. **首尾各 64 KB 采样哈希**：zip 的目录在尾部、PE 头在首部，两段任一处变了就能发现（大小相同也能抓到）
+4. **文件大小**：兜底判据
+
+判定为上游已更新时才会重新拉取。想单独看看某个地址的判据，用 `udisktools.exe --net-probe <URL>`（只探测，不下载、不写文件）。
 
 ### 三、一手实时更新
 

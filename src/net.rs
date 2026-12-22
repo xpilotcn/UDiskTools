@@ -92,6 +92,14 @@ const QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 const QUERY_RAW_HEADERS_CRLF: u32 = 22;
 /// WINHTTP_OPTION_REDIRECT_POLICY
 const OPTION_REDIRECT_POLICY: u32 = 110;
+/// v1.61：WINHTTP_OPTION_URL —— 自动跟随重定向后实际命中的地址
+const OPTION_URL: u32 = 34;
+
+/// v1.61：sink 返回它表示"我要的字节已经够了"，`exchange` 照常收尾并返回响应头。
+///
+/// 有了这条通道，`Range` 采样可以只读前 64 KB 就主动断开——服务器要是忽略了
+/// `Range`（回 200 全量），也不会稀里糊涂把几十 MB 拖完。
+pub const EARLY_STOP: &str = "__udt_early_stop__";
 
 #[link(name = "winhttp")]
 unsafe extern "system" {
@@ -133,6 +141,7 @@ unsafe extern "system" {
     fn WinHttpReadData(request: Handle, buffer: *mut c_void, to_read: u32, read: *mut u32) -> i32;
     fn WinHttpCloseHandle(handle: Handle) -> i32;
     fn WinHttpSetOption(handle: Handle, option: u32, buf: *mut c_void, len: u32) -> i32;
+    fn WinHttpQueryOption(handle: Handle, option: u32, buf: *mut c_void, len: *mut u32) -> i32;
     fn WinHttpSetTimeouts(handle: Handle, resolve: i32, connect: i32, send: i32, recv: i32) -> i32;
 }
 
@@ -219,6 +228,31 @@ fn err_text(prefix: &str, e: std::io::Error) -> String {
     format!("{prefix}（WinHTTP {code}{hint}）")
 }
 
+/// v1.61：取这次请求**最终落到的 URL**（自动跟随重定向之后的地址）。
+///
+/// 用途：`xxx/latest.zip` 这类地址常常 302 到带版本号的文件名，重定向目标本身就是
+/// 最便宜的"上游发新版了"信号，而且零额外流量——请求反正已经发过一次了。
+fn query_final_url(req: Handle) -> Option<String> {
+    let mut len: u32 = 0;
+    unsafe {
+        WinHttpQueryOption(req, OPTION_URL, std::ptr::null_mut(), &mut len);
+    }
+    if len < 4 {
+        return None;
+    }
+    let mut buf = vec![0u16; (len as usize / 2) + 2];
+    let mut got = (buf.len() * 2) as u32;
+    let ok =
+        unsafe { WinHttpQueryOption(req, OPTION_URL, buf.as_mut_ptr() as *mut c_void, &mut got) };
+    if ok == 0 {
+        return None;
+    }
+    let used = (got as usize / 2).min(buf.len());
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(used);
+    let s = String::from_utf16_lossy(&buf[..end]);
+    if s.is_empty() { None } else { Some(s) }
+}
+
 /// 同步 GET。`headers` 形如 `[("Accept", "..."), ("Authorization", "Bearer x")]`
 pub fn get(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> Result<Response, String> {
     request("GET", url, headers, None, timeout_ms)
@@ -230,6 +264,36 @@ pub fn get(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> Result<Respo
 /// 靠 `ETag` / `Last-Modified` / `Content-Length` 就够，没必要把几 MB 拖下来。
 pub fn head(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> Result<Response, String> {
     request("HEAD", url, headers, None, timeout_ms)
+}
+
+/// v1.61：只取响应体**开头最多 `limit` 字节**就主动断开。
+///
+/// 给直链更新判定做首尾采样用：`Range: bytes=0-65535` 正常只回 64 KB；
+/// 万一服务器忽略 `Range` 回 200 全量，这里读满 `limit` 就断，最多多花一个
+/// 64 KB 读块，绝不会把几十 MB 的包拖下来。
+///
+/// 返回 `(状态码, 响应头, 已读字节)`；状态码由调用方判断 206 / 200。
+pub fn get_prefix(
+    url: &str,
+    headers: &[(&str, &str)],
+    limit: usize,
+    timeout_ms: u32,
+) -> Result<(u32, String, Vec<u8>), String> {
+    let mut buf: Vec<u8> = Vec::with_capacity(limit.min(1 << 20));
+    let mut sink = |_s: u32, c: &[u8]| -> Result<(), String> {
+        let room = limit.saturating_sub(buf.len());
+        if room == 0 {
+            return Err(EARLY_STOP.to_string());
+        }
+        buf.extend_from_slice(&c[..c.len().min(room)]);
+        if buf.len() >= limit {
+            return Err(EARLY_STOP.to_string());
+        }
+        Ok(())
+    };
+    let (status, hs) = exchange("GET", url, headers, None, timeout_ms, MAX_JSON, &mut sink)?;
+    drop(sink);
+    Ok((status, hs, buf))
 }
 
 /// 同步 POST（JSON body）。M3 不需要，留给后续 T3/T4（GitHub API 写入、上报）
@@ -430,6 +494,14 @@ fn exchange(
             }
         }
 
+        // v1.61：把"最终落到的地址"塞成伪头，供直链更新判定从重定向目标里取版本号
+        // （`/latest.zip` → `/LANDrop-2.2.1-win.zip` 这类站点，看到地址就知道版本变了）
+        if let Some(u) = query_final_url(req) {
+            headers_str.push_str("X-UDT-Final-Url: ");
+            headers_str.push_str(&u);
+            headers_str.push_str("\r\n");
+        }
+
         // 响应体：流式读取，逐块交给 sink（上限防呆见 max_bytes）
         let mut chunk = vec![0u8; 64 * 1024];
         let mut total: u64 = 0;
@@ -463,9 +535,15 @@ fn exchange(
                 ));
             }
             if let Err(e) = sink(status, &chunk[..read as usize]) {
+                // v1.61：sink 主动喊停（"我要的字节够了"）不算失败——照常交回响应头，
+                // 调用方要的采样数据已经在自己的缓冲里
+                let early = e == EARLY_STOP;
                 WinHttpCloseHandle(req);
                 WinHttpCloseHandle(connect);
                 WinHttpCloseHandle(session);
+                if early {
+                    return Ok((status, headers_str));
+                }
                 return Err(e);
             }
         }

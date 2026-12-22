@@ -156,12 +156,14 @@ pub fn guess_version(url: &str) -> String {
 /// 只读大小：先 HEAD；对方不认 HEAD（405/501）或不给长度时，用 `Range: bytes=0-0` 取 1 字节。
 ///
 /// 这是"检查更新不下载"的技术底：整包几 MB 到几十 MB，检查阶段一个字节都不该白拉。
+/// v1.61 起底层探测会顺带取首尾各 64 KB 采样（约 128 KB），用来做"大小没变但内容变了"
+/// 的判定；新建包时反正要下整包，这点流量可忽略。
 pub fn probe_len(url: &str, timeout_ms: u32) -> Result<Probe, String> {
-    // HEAD / Range 兜底都在 `direct::probe` 里（v1.60 起两处共用同一套探测）
+    // HEAD / Range 兜底 / 首尾采样都在 `direct::probe` 里（两处共用同一套探测）
     let p = direct::probe(url, timeout_ms)?;
     if p.len == 0 {
         return Err(format!(
-            "{} 没给出文件大小（既没有 Content-Length 也没有 Content-Range），没法用大小判更新",
+            "{} 没给出文件大小（既没有 Content-Length 也没有 Content-Range），没法判断更新",
             host_of(url)
         ));
     }

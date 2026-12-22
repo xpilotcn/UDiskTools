@@ -2,7 +2,7 @@
 
 随身 U 盘里的软件集合管理器：插上 U 盘、双击一个 exe，就能看到自己收集的全部工具——左侧分类导航，右侧图标墙，点图标直接启动；首页一眼看清当前这台电脑的软硬件底细；需要时从 GitHub 上游把软件更新到新版。
 
-- 用 Rust + eframe/egui 写成，**单个 exe，7.89 MB，无运行库依赖**
+- 用 Rust + eframe/egui 写成，**单个 exe，7.92 MB，无运行库依赖**
 - **零第三方 HTTP 依赖**：网络层自己绑 WinHTTP，凭据用 DPAPI 加密
 - 便携：所有数据都在 exe 旁边（`data/`、`apps/`），不写注册表、不写 AppData
 - 离线可用：源拉不到就用本地缓存，功能与纯离线一致
@@ -63,7 +63,8 @@ udisktools.exe --gh-assets <URL>     # 只列该 release 的全部资产（平�
 udisktools.exe --gh-variant <URL> --asset <文件名> --pkg <目录名> [--gh-cat cat_x]
                                      # 下载指定的其它版本到 apps/<分类>/<目录名>_<平台>/，原样保存不解压
 udisktools.exe --gh-add <URL> --gh-cat cat_optimize   # 同上，指定落哪个分类（默认 cat_other）
-udisktools.exe --net-add <URL> [--net-cat cat_x]     # 第三方固定地址整包导入（网络孤版）：下载解压登记，并把文件大小记成更新基线
+udisktools.exe --net-add <URL> [--net-cat cat_x]     # 第三方固定地址整包导入（网络孤版）：下载解压登记，并写入多因子更新基线
+udisktools.exe --net-probe <URL>     # 只探测该地址的多因子判据（版本号 / 304 / 首尾采样 / 大小），不下载、不写文件
 udisktools.exe --net-demo <URL>      # 启动即跑一次网络孤版拉取并打开下载中心（截图/自测用，会真联网）
 udisktools.exe --gh-fetch <URL>      # 只下载解压、不登记（验证会挑到哪个资产，产物留 data/staging/）
 udisktools.exe --apply-update        # 命令行里执行更新
@@ -94,7 +95,7 @@ cargo clippy --release
 cargo test --release
 ```
 
-`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,279,040 B（≈7.89 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**121 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份。
+`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,302,592 B（≈7.92 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**123 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份。
 
 `build.rs` 只用系统自带的 `rc.exe`（Windows Kits）把 `res/app.rc` 编成资源，把 `assets/udisktools.ico` 嵌进 exe——**不引 winres/embed-resource**；本机找不到 `rc.exe` 时只打印 warning，编译照常通过（只是 exe 没有图标）。
 
@@ -126,6 +127,10 @@ cargo test --release
 - 排队中的写操作只在内存里：更新进行时强杀进程，排队项会丢（更新本身也需要重启后确认）
 - 失败重试没有退避间隔：上游限流（403）时会连续失败两次并停止自动更新，改由手动处理
 - 自动检查只在**程序运行期间**生效（无自启、无常驻），关掉就不再检查
+- 网络孤版的更新判据是"探测"而非"校验"：能发现上游文件变化，但**发现不了"内容变了而字节数与首尾各 64 KB 都没变"**（例如只改了文件中段），这是采样法的固有边界；要彻底解决得整包下载后比全量 SHA-256，与"不下载"的目标冲突
+- 网络孤版的 `ETag` 只用来证明"没变"（304）：部分 CDN 的 ETag 带时间戳、回源就翻新，拿它判"变了"会天天误报
+- 直链检查每包每次约多花 128 KB（首尾各 64 KB 采样）；能命中 304 时一个字节都不多花
+- 直链更新不读同目录的 `latest.yml` / `*.sha256` 清单（会为每个包多一次请求，且只覆盖 electron 系项目），需要时另行加
 - 分类维护在右键菜单里：新建是侧栏「+」，改名 / 排序 / 删除要右键分类项；删除只允许空分类。改单个包的分类：编辑弹窗里改，或卡片右键「移动到分类」（v1.56，目录跟着搬）；批量换分类仍需逐个处理
 - 视图切换是**四个图标按钮**（悬停看提示），主界面不再放「小 / 中 / 大」；大图标尺寸改在设置「界面」→「大图标尺寸」（64 / 48 / 32）
 - 二级弹窗（设置、新建 / 编辑软件包）按"主窗口可用空间"自适应，内部可滚动、滚动条常驻；程序是单窗口渲染，**弹窗不会跑到主窗口外面**去（要跨屏得另开窗口，本版没做）
