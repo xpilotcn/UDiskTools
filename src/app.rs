@@ -5891,11 +5891,12 @@ impl eframe::App for App {
         self.editor_window(ui.ctx());
         // 侧栏：v1.50 起恒显——没有「首页 / 软件库」两页了，导航全部在侧栏里
         // 侧栏宽度随字号放大；id 带字号档位，换档后按新档默认宽度重算（旧宽度记忆作废）
+        // v1.53：分类名较长时原来会被省略号截断，默认宽度 214 → 248，可拖范围同步放宽
         let s = theme::scale();
-        egui::Panel::left(("side_bar", (s * 100.0) as u32))
+        egui::Panel::left(("side_bar2", (s * 100.0) as u32))
             .resizable(true)
-            .default_size(214.0 * s)
-            .size_range(180.0 * s..=300.0 * s)
+            .default_size(248.0 * s)
+            .size_range(208.0 * s..=340.0 * s)
             .frame(
                 egui::Frame::new()
                     .fill(pl.canvas)

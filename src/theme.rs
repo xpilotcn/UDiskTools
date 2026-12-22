@@ -219,15 +219,26 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.spacing.interact_size.y = 26.0 * s;
     style.spacing.slider_width = 120.0 * s;
 
-    // 滚动条：两个默认行为叠在一起导致"完全看不见"——
-    // ① 主题把 `widgets.inactive.bg_fill` 设成卡片色，滑块取 bg_fill 就等于白底白条；
-    // ② egui 默认 `ScrollStyle::floating()`，`dormant_handle_opacity = 0`，静止时干脆不画。
-    // 弹窗被主窗口压扁后全靠滚动条提示"下面还有内容"，所以换成常驻（solid）+ 前景色滑块。
-    let mut scroll = egui::style::ScrollStyle::solid();
-    scroll.bar_width = 6.0 * s;
-    scroll.handle_min_length = 26.0 * s;
-    scroll.bar_outer_margin = 2.0;
+    // 滚动条：v1.53 换成"细常驻 + 悬停变粗"的悬浮条。
+    // 之前是 solid 模式 + 6 px 实心 text2(#55555D)：在白卡上像一根黑杠，又细又抓不住
+    // （用户反馈"深灰刺眼、太细、不好拖"）。floating 模式的好处是不透明度可分三档：
+    //   静止 55%（淡显、不抢眼）→ 鼠标进滚动区 70% → 压到把手上 100% 实心（明确可拖）。
+    // 宽度同档位从 7 px 展开到 12 px，可点范围随之变大；`floating_allocated_width`
+    // 让内容让出同宽，所以既不压字、也不会因为变宽而挤动布局。
+    let mut scroll = egui::style::ScrollStyle::floating();
+    scroll.floating_allocated_width = 14.0 * s;
+    scroll.floating_width = 9.0 * s;
+    scroll.bar_width = 14.0 * s;
+    scroll.handle_min_length = 44.0 * s;
+    scroll.bar_inner_margin = 0.0;
+    scroll.bar_outer_margin = 0.0;
     scroll.foreground_color = true;
+    scroll.dormant_handle_opacity = 0.62;
+    scroll.active_handle_opacity = 0.78;
+    scroll.interact_handle_opacity = 1.0;
+    scroll.dormant_background_opacity = 0.0;
+    scroll.active_background_opacity = 0.5;
+    scroll.interact_background_opacity = 1.0;
     style.spacing.scroll = scroll;
 
     ctx.set_style_of(theme, style);
