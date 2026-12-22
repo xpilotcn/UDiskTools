@@ -1672,6 +1672,62 @@ impl App {
         }
     }
 
+    /// v1.54e：把外部 json 落到程序目录并登记为离线源。
+    ///
+    /// 原「选择…」按钮的职责并入「导入清单…」——离线模式下选完文件，
+    /// 既要把条目导进本地清单，也要让这份文件成为下次启动读的离线源。
+    fn adopt_local_source(&mut self, p: &Path) -> bool {
+        let name = p
+            .file_name()
+            .map(|s| s.to_os_string())
+            .unwrap_or_else(|| "appsource.json".into());
+        let dst = self.root.join(name);
+        let same = dst
+            .canonicalize()
+            .ok()
+            .zip(p.canonicalize().ok())
+            .map(|(a, b)| a == b)
+            .unwrap_or(false);
+        let landed = if same {
+            Ok(dst.clone())
+        } else {
+            std::fs::copy(p, &dst)
+                .map(|_| dst.clone())
+                .map_err(|e| format!("复制到程序目录失败（{}）：{e}", dst.to_string_lossy()))
+        };
+        match landed {
+            Ok(dst) => {
+                let ds = dst.to_string_lossy().to_string();
+                // 按源的严格口径再读一遍：当不了离线源就不写进配置
+                match crate::source::read_local_source(&self.root, &ds) {
+                    Ok(cat) => {
+                        self.prefs.source_file = ds;
+                        self.src_msg = Some((
+                            true,
+                            format!(
+                                "离线源已设为 {}：{} 个分类 / {} 个包（已放到程序目录）",
+                                dst.file_name()
+                                    .map(|s| s.to_string_lossy().to_string())
+                                    .unwrap_or_default(),
+                                cat.categories.len(),
+                                cat.packages.len()
+                            ),
+                        ));
+                        true
+                    }
+                    Err(e) => {
+                        self.src_msg = Some((false, format!("这个文件不能当离线源：{e}")));
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                self.src_msg = Some((false, e));
+                false
+            }
+        }
+    }
+
     /// 从本地 json 导入清单（离线路径）。返回是否成功。
     fn import_list_file(&mut self, path: &Path) -> bool {
         if let Some(why) = self.write_gate() {
@@ -10882,78 +10938,19 @@ impl App {
                                 egui::Label::new(egui::RichText::new(shown).color(weak_s))
                                     .truncate(),
                             )
-                            .on_hover_text(self.prefs.source_file.clone());
-                            if ui
-                                .button("选择…")
-                                .on_hover_text(
-                                    "选一份 appsource.json 或本程序导出过的清单 json。\n选完会复制到程序目录（和 UDiskTools.exe 放一起），离线源会一直跟着这个 U 盘",
-                                )
-                                .clicked()
-                            {
-                                // v1.54b：默认就打开程序所在目录——离线源必须和 exe 待在一起
-                                let dir = self.root.to_string_lossy().to_string();
-                                if let Some(p) = crate::picker::pick_json(Some(&dir)) {
-                                    // ① 先落到程序目录：换机/换盘只拷整个目录时，源不会留在原地丢掉
-                                    let name = p
-                                        .file_name()
-                                        .map(|s| s.to_os_string())
-                                        .unwrap_or_else(|| "appsource.json".into());
-                                    let dst = self.root.join(name);
-                                    let same = dst
-                                        .canonicalize()
-                                        .ok()
-                                        .zip(p.canonicalize().ok())
-                                        .map(|(a, b)| a == b)
-                                        .unwrap_or(false);
-                                    let landed = if same {
-                                        Ok(dst.clone())
-                                    } else {
-                                        std::fs::copy(&p, &dst)
-                                            .map(|_| dst.clone())
-                                            .map_err(|e| {
-                                                format!(
-                                                    "复制到程序目录失败（{}）：{e}",
-                                                    dst.to_string_lossy()
-                                                )
-                                            })
-                                    };
-                                    match landed {
-                                        // ② 按源的严格口径读一遍：不能当源就别存进去
-                                        Ok(dst) => {
-                                            let ds = dst.to_string_lossy().to_string();
-                                            match crate::source::read_local_source(
-                                                &self.root,
-                                                &ds,
-                                            ) {
-                                                Ok(cat) => {
-                                                    self.prefs.source_file = ds;
-                                                    self.src_msg = Some((
-                                                        true,
-                                                        format!(
-                                                            "本地源可用：{} 个分类 / {} 个包（已放到程序目录）",
-                                                            cat.categories.len(),
-                                                            cat.packages.len()
-                                                        ),
-                                                    ));
-                                                    changed = true;
-                                                }
-                                                Err(e) => {
-                                                    self.src_msg = Some((
-                                                        false,
-                                                        format!("这个文件不能当源：{e}"),
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        Err(e) => self.src_msg = Some((false, e)),
-                                    }
+                            .on_hover_text({
+                                let f = self.prefs.source_file.trim();
+                                if f.is_empty() {
+                                    "还没选文件：点下面的「导入清单…」选一份".to_string()
+                                } else {
+                                    f.to_string()
                                 }
-                            }
+                            });
                         });
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "离线模式下只读这份文件、不联网；没有选文件时会直接提示，不会自动改为联网",
+                                    "离线模式只读这份文件、不联网；还没选文件时用下面的「导入清单…」选一份，选完它就是离线源",
                                 )
                                 .small()
                                 .color(weak_s),
@@ -10987,13 +10984,20 @@ impl App {
                         }
                         if ui
                             .button("导入清单…")
-                            .on_hover_text(
-                                "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动（也可以把 json 直接拖进窗口）",
-                            )
+                            .on_hover_text(if self.prefs.source_mode == SourceMode::Local {
+                                "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动；离线模式下这份文件同时会放到程序目录，成为离线源"
+                            } else {
+                                "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动（也可以把 json 直接拖进窗口）"
+                            })
                             .clicked()
                         {
                             let dir = self.root.to_string_lossy().to_string();
                             if let Some(p) = crate::picker::pick_json(Some(&dir)) {
+                                // 离线模式：选中的文件同时登记成离线源（原「选择…」的职责）
+                                if self.prefs.source_mode == SourceMode::Local {
+                                    self.adopt_local_source(&p);
+                                    changed = true;
+                                }
                                 self.import_list_file(&p);
                             }
                         }
