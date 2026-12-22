@@ -245,6 +245,41 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     ctx.set_style_of(theme, style);
 }
 
+/// 分区标题（设置面板的大项名）：统一品牌绿 + 加粗，和按钮的浅绿呼应。
+pub fn section_title(ui: &mut egui::Ui, text: &str) {
+    let p = pal(ui);
+    let col = if p.dark { p.accent } else { p.accent_dark };
+    ui.label(egui::RichText::new(text).strong().size(fs(13.0)).color(col));
+}
+
+/// 两色线性混合（t=0 取 a，t=1 取 b）。用来从调色板派生悬停/按下态，不新增常量。
+pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8;
+    Color32::from_rgba_premultiplied(
+        f(a.r(), b.r()),
+        f(a.g(), b.g()),
+        f(a.b(), b.b()),
+        f(a.a(), b.a()),
+    )
+}
+
+/// 设置面板的分区线：上下各 12 px 留白 + 1 px 略深的线。
+///
+/// `ui.separator()` 用的是 `visuals.widgets.noninteractive.bg_stroke`（几乎就是卡片色），
+/// 一块块设置堆在一起时根本看不出分界；这里显式用 `line` 与 `text2` 混一档，看得见但不抢眼。
+pub fn section_sep(ui: &mut egui::Ui, p: Palette) {
+    ui.add_space(12.0);
+    let w = ui.available_width();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+    ui.painter().hline(
+        rect.x_range(),
+        rect.center().y,
+        egui::Stroke::new(1.0, mix(p.line, p.text2, 0.35)),
+    );
+    ui.add_space(12.0);
+}
+
 /// 一张标准卡片：白色、14 px 圆角、1 px 描边、内边距 14/12。
 pub fn card(p: Palette) -> egui::Frame {
     egui::Frame::new()

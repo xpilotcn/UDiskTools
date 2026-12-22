@@ -173,7 +173,7 @@ fn main() -> eframe::Result {
         println!("  --max-mb N        --apply-update 时单包下载体积上限（MB，默认 512）");
         println!("  --json            --check-update 时输出完整 JSON");
         println!(
-            "  --export          不开窗口：把清单导出成 appsource.json 同构文件（写 export\\）"
+            "  --export          不开窗口：把清单导出成 appsource.json 同构文件（写程序目录）"
         );
         println!(
             "  --fetch-doc ID    探测完整说明能否拉到（ID 也可写成 owner/repo）：打印挑中的 README 文件名与开头几行"
@@ -1378,13 +1378,8 @@ fn run_export(root: &std::path::Path) -> i32 {
         println!("清单是空的，没有可导出的内容：{}", root.display());
         return 1;
     }
-    let dir = root.join("export");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        println!("建目录失败：{e}");
-        return 1;
-    }
-    let name = format!("udisktools-{}.json", install::stamp());
-    let path = dir.join(&name);
+    // v1.54b：直接写程序目录的 appsource.json（与 exe 同目录），不再散到 export\
+    let path = root.join("appsource.json");
     let body = match serde_json::to_string_pretty(&cat) {
         Ok(b) => b,
         Err(e) => {
@@ -1397,7 +1392,7 @@ fn run_export(root: &std::path::Path) -> i32 {
         return 1;
     }
     println!(
-        "已导出 {} 个分类 / {} 个包 → {}",
+        "已导出软件源 {} 个分类 / {} 个包 → {}",
         cat.categories.len(),
         cat.packages.len(),
         path.display()

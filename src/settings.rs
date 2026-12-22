@@ -123,8 +123,8 @@ pub enum SourceMode {
 impl SourceMode {
     pub fn label(self) -> &'static str {
         match self {
-            SourceMode::Network => "网络源",
-            SourceMode::Local => "离线本地源",
+            SourceMode::Network => "网络",
+            SourceMode::Local => "离线",
         }
     }
 
@@ -134,7 +134,7 @@ impl SourceMode {
                 "从地址拉 appsource.json（默认用本项目的源，也就是本程序自己的软件清单）"
             }
             SourceMode::Local => {
-                "不联网，直接读本地那份 appsource.json（导出备份、别人给的清单都算）"
+                "不联网，直接读本地那份 appsource.json（导出件、别人给的清单都算），文件放在程序目录里"
             }
         }
     }

@@ -6853,19 +6853,16 @@ impl App {
         self.save_categories("分类顺序已更新");
     }
 
-    /// FR-09.1：把当前清单导出成与 `appsource.json` 同构的 JSON。
+    /// FR-09.1 / FR-09.6：把当前清单导出成与 `appsource.json` 同构的 JSON。
     ///
     /// 直接用 `Catalog` 的序列化结果：字段名、`schema_version` 都和源文件一致，
     /// 所以导出的文件既能当备份，也能丢给别人当软件源（丢过去要自己补 PAT/地址）。
+    ///
+    /// v1.54b：落点是**程序目录的 `appsource.json`**（与 exe 同目录）——需求方要求
+    /// "让软件源离线文件始终和 udisktools.exe 保存在同一目录"，所以不再散到 `export\`。
     fn export_catalog(&mut self) {
-        let dir = self.root.join("export");
-        if let Err(e) = std::fs::create_dir_all(&dir) {
-            self.status = format!("导出失败：建目录出错 {e}");
-            crate::log::warn(format!("导出目录创建失败：{e}"));
-            return;
-        }
-        let name = format!("udisktools-{}.json", crate::install::stamp());
-        let path = dir.join(&name);
+        let path = self.root.join("appsource.json");
+        let existed = path.is_file();
         let body = match serde_json::to_string_pretty(&self.catalog) {
             Ok(b) => b,
             Err(e) => {
@@ -6881,9 +6878,12 @@ impl App {
         }
         let npkg = self.catalog.packages.len();
         let ncat = self.catalog.categories.len();
-        self.status = format!("已导出清单：export\\{name}（{ncat} 个分类 / {npkg} 个包）");
+        self.status = format!(
+            "已导出软件源：appsource.json{}（{ncat} 个分类 / {npkg} 个包）",
+            if existed { "（已覆盖）" } else { "" }
+        );
         crate::log::info(format!(
-            "导出清单 → {}（{ncat} 分类 / {npkg} 包）",
+            "导出软件源 → {}（{ncat} 分类 / {npkg} 包）",
             path.display()
         ));
     }
@@ -10781,6 +10781,25 @@ impl App {
                                 ui.add_space(2.0);
                                 ui.scope(|ui| {
                                     ui.set_width(size.x - 28.0);
+                                    // v1.54b：本面板里所有按钮统一"浅绿底 + 深绿描边"，
+                                    // 与详情页的胶囊按钮同一套语言，一眼看得出哪里能点。
+                                    // 只改 weak_bg_fill / bg_stroke：fg_stroke 是滚动条把手的来源，
+                                    // 动它会让滚动条跟着发绿。
+                                    {
+                                        let mut v = ui.visuals().clone();
+                                        // 输入框必须和按钮区分开：egui 0.38 的 TextEdit 底色默认取
+                                        // `text_edit_bg_color`（未设时回落 extreme_bg_color），
+                                        // 这里钉成"内嵌浅灰"，浅绿就只代表"可以点的按钮"。
+                                        v.text_edit_bg_color = Some(p.inner);
+                                        // 只染"按钮底"：bg_stroke 一律不动 —— 它是输入框/数值框的边框来源，
+                                        // 一起染绿会让输入框和按钮长成一个样（实测确实糊成一片）。
+                                        v.widgets.inactive.weak_bg_fill = p.accent_weak;
+                                        v.widgets.hovered.weak_bg_fill =
+                                            theme::mix(p.accent_weak, p.accent, 0.25);
+                                        v.widgets.active.weak_bg_fill =
+                                            theme::mix(p.accent_weak, p.accent, 0.40);
+                                        ui.set_visuals(v);
+                                    }
                                     ui.add_space(4.0);
 
                 // ---- 软件源（v1.54）
@@ -10789,10 +10808,10 @@ impl App {
                     use crate::settings::SourceMode;
                     let pal_s = theme::pal(ui);
                     let weak_s = ui.visuals().weak_text_color();
-                    ui.label(egui::RichText::new("软件源").strong().size(theme::fs(13.0)));
+                    theme::section_title(ui, "软件源");
                     ui.add_space(2.0);
                     ui.horizontal_wrapped(|ui| {
-                        ui.label("取数方式");
+                        ui.label("获取软件源方式");
                         for m in [SourceMode::Network, SourceMode::Local] {
                             if ui
                                 .radio(self.prefs.source_mode == m, m.label())
@@ -10807,8 +10826,8 @@ impl App {
                                 if m == SourceMode::Local && self.prefs.source_file.trim().is_empty() {
                                     let guess = self.root.join("appsource.json");
                                     if guess.is_file() {
-                                        self.prefs.source_file =
-                                            guess.to_string_lossy().to_string();
+                                        // 存相对 root 的文件名：换盘/换机后路径自动跟着走
+                                        self.prefs.source_file = "appsource.json".to_string();
                                     }
                                 }
                             }
@@ -10830,6 +10849,9 @@ impl App {
                                 !busy,
                                 egui::TextEdit::singleline(&mut self.src_draft)
                                     .desired_width(f32::INFINITY)
+                                    // 输入框保持"浅灰底"：本面板按钮已被统一染成浅绿底，
+                                    // 两者同色就分不清哪儿是按钮、哪儿是输入框（实测确实糊成一片）
+                                    .background_color(p.inner)
                                     .hint_text(crate::source::DEFAULT_URL),
                             )
                             .on_hover_text(
@@ -10871,30 +10893,67 @@ impl App {
                             .on_hover_text(self.prefs.source_file.clone());
                             if ui
                                 .button("选择…")
-                                .on_hover_text("选一份 appsource.json（或本程序导出过的清单 json）")
+                                .on_hover_text(
+                                    "选一份 appsource.json（或本程序导出过的清单 json）。\n选完会复制到程序目录（和 UDiskTools.exe 放一起），离线源永远跟着 U 盘走",
+                                )
                                 .clicked()
                             {
+                                // v1.54b：默认就打开程序所在目录——离线源必须和 exe 待在一起
                                 let dir = self.root.to_string_lossy().to_string();
                                 if let Some(p) = crate::picker::pick_json(Some(&dir)) {
-                                    // 选完立刻按源的严格口径读一遍：不能当源就别存进去
-                                    let p = p.to_string_lossy().to_string();
-                                    match crate::source::read_local_source(&self.root, &p) {
-                                        Ok(cat) => {
-                                            self.prefs.source_file = p;
-                                            self.src_msg = Some((
-                                                true,
+                                    // ① 先落到程序目录：换机/换盘只拷整个目录时，源不会留在原地丢掉
+                                    let name = p
+                                        .file_name()
+                                        .map(|s| s.to_os_string())
+                                        .unwrap_or_else(|| "appsource.json".into());
+                                    let dst = self.root.join(name);
+                                    let same = dst
+                                        .canonicalize()
+                                        .ok()
+                                        .zip(p.canonicalize().ok())
+                                        .map(|(a, b)| a == b)
+                                        .unwrap_or(false);
+                                    let landed = if same {
+                                        Ok(dst.clone())
+                                    } else {
+                                        std::fs::copy(&p, &dst)
+                                            .map(|_| dst.clone())
+                                            .map_err(|e| {
                                                 format!(
-                                                    "本地源可用：{} 个分类 / {} 个包",
-                                                    cat.categories.len(),
-                                                    cat.packages.len()
-                                                ),
-                                            ));
-                                            changed = true;
+                                                    "复制到程序目录失败（{}）：{e}",
+                                                    dst.to_string_lossy()
+                                                )
+                                            })
+                                    };
+                                    match landed {
+                                        // ② 按源的严格口径读一遍：不能当源就别存进去
+                                        Ok(dst) => {
+                                            let ds = dst.to_string_lossy().to_string();
+                                            match crate::source::read_local_source(
+                                                &self.root,
+                                                &ds,
+                                            ) {
+                                                Ok(cat) => {
+                                                    self.prefs.source_file = ds;
+                                                    self.src_msg = Some((
+                                                        true,
+                                                        format!(
+                                                            "本地源可用：{} 个分类 / {} 个包（已放到程序目录）",
+                                                            cat.categories.len(),
+                                                            cat.packages.len()
+                                                        ),
+                                                    ));
+                                                    changed = true;
+                                                }
+                                                Err(e) => {
+                                                    self.src_msg = Some((
+                                                        false,
+                                                        format!("这个文件不能当源：{e}"),
+                                                    ));
+                                                }
+                                            }
                                         }
-                                        Err(e) => {
-                                            self.src_msg =
-                                                Some((false, format!("这个文件不能当源：{e}")));
-                                        }
+                                        Err(e) => self.src_msg = Some((false, e)),
                                     }
                                 }
                             }
@@ -10937,15 +10996,14 @@ impl App {
                         if ui
                             .button("导出当前清单为软件源…")
                             .on_hover_text(
-                                "写到程序目录 export\\ 下，格式与 appsource.json 完全一致：可直接分享给别人当源，也能当离线源/备份",
+                                "直接覆盖程序目录里的 appsource.json（和 UDiskTools.exe 同目录）：格式与远端源完全一致，可分享给别人、也能当离线源/备份",
                             )
                             .clicked()
                         {
                             self.export_catalog();
                             self.src_msg = Some((
                                 true,
-                                "已导出到 export\\ 目录（与 appsource.json 同构），可当软件源分享"
-                                    .to_string(),
+                                "已写入程序目录的 appsource.json（与软件源格式一致）".to_string(),
                             ));
                         }
                     });
@@ -10957,11 +11015,11 @@ impl App {
                         );
                     }
                 }
-                ui.separator();
+                theme::section_sep(ui, theme::pal(ui));
 
                 let weak = ui.visuals().weak_text_color();
                 // ---- 更新（Q2 / FR-08.10 / FR-13.3）
-                ui.label(egui::RichText::new("更新").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "更新");
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("更新方式");
@@ -11068,6 +11126,7 @@ impl App {
                         egui::TextEdit::multiline(&mut mtext)
                             .desired_rows(2)
                             .desired_width(f32::INFINITY)
+                            .background_color(theme::pal(ui).inner)
                             .hint_text("https://ghfast.top/{url}"),
                     )
                     .on_hover_text(
@@ -11097,6 +11156,7 @@ impl App {
                         egui::TextEdit::multiline(&mut stext)
                             .desired_rows(2)
                             .desired_width(f32::INFINITY)
+                            .background_color(theme::pal(ui).inner)
                             .hint_text("https://example.com/appsource.json"),
                     )
                     .on_hover_text(
@@ -11117,10 +11177,10 @@ impl App {
                         .color(weak),
                 );
 
-                ui.separator();
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 下载（v1.45）：并发上限 + 源清单检查（原来在顶栏）
-                ui.label(egui::RichText::new("下载").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "下载");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("同时下载数量");
                     // 轨道色临时改成 hover 灰（同「界面字号」）：主题把 inactive 底设成纯白，白卡片上看不见
@@ -11177,10 +11237,10 @@ impl App {
                     .color(weak),
                 );
 
-                ui.separator();
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 数据（FR-09.1）：清单导出
-                ui.label(egui::RichText::new("数据").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "数据");
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("导出清单 JSON")
@@ -11243,10 +11303,10 @@ impl App {
                     want_cmp = true;
                 }
 
-                ui.separator();
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 日志（FR-11.1 / 11.3）：压成一行，设置面板本来就长
-                ui.label(egui::RichText::new("日志").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "日志");
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("打开日志目录")
@@ -11270,10 +11330,11 @@ impl App {
                         .color(weak),
                     );
                 });
-                ui.add_space(4.0);
+
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 界面
-                ui.label(egui::RichText::new("界面").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "界面");
                 ui.add_space(2.0);
                 // 字号排在最前：它一改，窗口逻辑高度就变，放下面容易被挤出可视区
                 ui.horizontal_wrapped(|ui| {
@@ -11375,7 +11436,7 @@ impl App {
                     }
                 });
 
-                ui.separator();
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 展开模式（FR-05.24）
                 if ui
@@ -11415,10 +11476,10 @@ impl App {
                     changed = true;
                 }
 
-                ui.separator();
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 回收站（FR-14.6）
-                ui.label(egui::RichText::new("回收站").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "回收站");
                 ui.add_space(2.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label("保留");
@@ -11454,10 +11515,10 @@ impl App {
                     .small()
                     .color(weak),
                 );
-                ui.add_space(4.0);
+                theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 只读信息
-                ui.label(egui::RichText::new("当前环境").strong().size(theme::fs(13.0)));
+                theme::section_title(ui, "当前环境");
                 ui.add_space(2.0);
                 ui.label(
                     egui::RichText::new(format!("源：{}", self.source_url))
