@@ -198,6 +198,9 @@ fn main() -> eframe::Result {
             "  --net-probe URL   只探测第三方直链的多因子判据（版本号/304/首尾采样/大小），不下载、不写文件"
         );
         println!(
+            "  --probe-mirrors URL  对一个 GitHub 资产 URL 并行测速全部镜像候选（只读几十 KB），打印此刻排名"
+        );
+        println!(
             "  --import-list FILE  从本地 json 导入软件包清单（只补缺、不动已有条目；换新电脑的离线路径）"
         );
         println!(
@@ -298,6 +301,8 @@ fn main() -> eframe::Result {
     // v1.60：第三方固定地址整包导入（网络孤版）+ 落哪个分类
     let mut net_add: Option<String> = None;
     let mut net_probe: Option<String> = None;
+    // v1.63：对某个 GitHub 资产 URL 并行测速全部镜像候选，打印排名
+    let mut probe_mirrors: Option<String> = None;
     let mut net_cat = "cat_other".to_string();
     // v1.52 迁移：从本地 json 导入软件包清单（离线搬运整库）
     let mut import_list: Option<String> = None;
@@ -354,6 +359,11 @@ fn main() -> eframe::Result {
             // v1.61：只探测第三方直链的多因子判据（不下载、不写文件），自测判更新逻辑用
             "--net-probe" => {
                 net_probe = args.get(i + 1).cloned();
+                i += 2;
+            }
+            // v1.63：并行测速全部镜像候选，打印此刻的排名
+            "--probe-mirrors" => {
+                probe_mirrors = args.get(i + 1).cloned();
                 i += 2;
             }
             "--net-cat" => {
@@ -824,6 +834,11 @@ fn main() -> eframe::Result {
     // v1.61：只探测第三方直链判据（只读，不下载整包）
     if let Some(url) = net_probe {
         let code = run_net_probe(&url);
+        std::process::exit(code);
+    }
+    // v1.63：并行测速镜像候选（只读，每条最多 64 KB）
+    if let Some(url) = probe_mirrors {
+        let code = run_probe_mirrors(&url, &prefs);
         std::process::exit(code);
     }
     // v1.60：第三方固定地址整包导入（网络孤版）
@@ -1347,6 +1362,46 @@ fn run_gh_add(root: &std::path::Path, input: &str, cat: &str, prefs: &settings::
 ///
 /// 与界面上的"拉取并新建"共用 `netpkg::fetch` + `netpkg::add_imported`；
 /// 登记后会把这次的文件大小写进 `appsource.json` 当更新基线（以后只比大小）。
+/// v1.63：`--probe-mirrors URL` —— 对某个 GitHub 资产 URL 并行测速全部镜像候选，
+/// 按实测速度打印排名。只读，每条最多读 64 KB，不落盘。
+///
+/// 用途是排查"现在到底哪条镜像快"：设置里那一串顺序是 2026-12-23 的实测结论，
+/// 公益镜像随时会变，隔几天跑一次就知道该把谁挪到前面。
+fn run_probe_mirrors(url: &str, prefs: &settings::Settings) -> i32 {
+    if !url.starts_with("http") {
+        println!("要一个 http(s) 开头的资产地址；示例：");
+        println!(
+            "  --probe-mirrors https://github.com/Koimsurai/Arke/releases/download/v0.14.2/Arke.exe"
+        );
+        return 2;
+    }
+    let t0 = std::time::Instant::now();
+    let rows = fetch::probe_report(url, &prefs.mirrors);
+    println!("[mirror] 地址：{url}");
+    if rows.len() <= 1 {
+        println!("[mirror] 没有镜像候选（这个地址不走镜像，或设置里清空了）");
+        return 0;
+    }
+    println!(
+        "[mirror] 并行测速 {} 条（总耗时 {} ms，每条只读到够算速度就断）",
+        rows.len() - 1,
+        t0.elapsed().as_millis()
+    );
+    for (i, r) in rows.iter().enumerate() {
+        let speed = match r.bps {
+            Some(b) => format!("{:>8.0} KB/s {:>6} ms", b / 1024.0, r.ms),
+            None if r.state == "down" => "—— 不通（报错或预算内没回来）——".to_string(),
+            None => "—— 未测（排在兜底顺位）——".to_string(),
+        };
+        println!("[mirror] {:>2}. {speed}  {}", i + 1, r.url);
+    }
+    match rows.iter().find(|r| r.bps.is_some()) {
+        Some(r) => println!("[mirror] 结论：下次下载会先试 {}", r.url),
+        None => println!("[mirror] 结论：一条都不通，下次下载会直接回落原始地址"),
+    }
+    0
+}
+
 /// v1.61：`--net-probe URL` —— 只读探测一个第三方直链的多因子判据，不下载整包、不写文件。
 ///
 /// 连探两次，第二次带上第一次的结果做条件请求，把「304 / 版本号 / 首尾采样 / 大小」

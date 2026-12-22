@@ -308,6 +308,70 @@ pub fn get_prefix(
     Ok((status, hs, buf))
 }
 
+/// 一次测速探测的结果。
+///
+/// v1.63：给"下载前并行测速选镜像"用。只关心**攒够样本的平均速度**，
+/// 不关心拿到的是哪一段字节——反正样本直接丢弃，不落盘。
+#[derive(Clone, Copy)]
+pub struct Probe {
+    /// 从发起请求到攒够样本的毫秒数（含 DNS、连接、TLS 握手、首字节与传输）
+    pub ms: u32,
+    /// 样本字节数
+    pub bytes: u64,
+}
+
+impl Probe {
+    /// 折算成 B/s。毫秒精度足够排序，不必上 nanoseconds。
+    pub fn bps(&self) -> f64 {
+        self.bytes as f64 * 1000.0 / self.ms.max(1) as f64
+    }
+}
+
+/// 单次探测的样本上限：半个读块。
+///
+/// v1.63 定在 32 KB：够拉开"613 KB/s vs 11 KB/s"的量级差，又不至于在慢链路上
+/// 久等（34 KB/s 时约 0.9 s；64 KB 就要 1.9 s，光测速比下载还慢）。
+pub const PROBE_BYTES: usize = 32 * 1024;
+
+/// 轻量测速：取响应体开头最多 [`PROBE_BYTES`] 就主动断开，返回耗时与字节数。
+///
+/// 不设 `Range` 头——有些镜像对 `Range` 支持不稳（返回 200 全量或 416），
+/// 靠"读够就断"控制流量更可靠：任何服务器都只会多送一个读块。
+///
+/// 非 2xx 一律当"这路不通"返回 `Err`，调用方排序时把它垫到后面。
+pub fn probe(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> Result<Probe, String> {
+    let t0 = std::time::Instant::now();
+    let mut got: u64 = 0;
+    let mut sink = |_s: u32, c: &[u8]| -> Result<(), String> {
+        got += c.len() as u64;
+        if got >= PROBE_BYTES as u64 {
+            return Err(EARLY_STOP.to_string());
+        }
+        Ok(())
+    };
+    let r = exchange(
+        "GET",
+        url,
+        headers,
+        None,
+        Timing::dl(timeout_ms),
+        MAX_JSON,
+        &mut sink,
+    );
+    drop(sink);
+    let ms = t0.elapsed().as_millis().max(1) as u32;
+    match r {
+        // 小文件读到底也是成功（样本就是整份文件）
+        Ok((status, _)) if (200..=299).contains(&status) => Ok(Probe {
+            ms,
+            bytes: got.max(1),
+        }),
+        // `exchange` 把 `EARLY_STOP` 也归到 Ok，这里只剩真错误
+        Ok((status, _)) => Err(format!("HTTP {status}")),
+        Err(e) => Err(e),
+    }
+}
+
 /// 同步 POST（JSON body）。M3 不需要，留给后续 T3/T4（GitHub API 写入、上报）
 #[allow(dead_code)]
 pub fn post_json(

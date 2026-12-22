@@ -434,6 +434,184 @@ impl SpeedGuard {
     }
 }
 
+// ---- v1.63：下载前并行测速择优 ----------------------------------------------
+/// 同时探测的镜像条数上限。4 条足够——候选链里本来就"最快的那条遥遥领先"，
+/// 再往下探只是多花流量。
+const PROBE_MAX: usize = 4;
+/// 单条探测超时（含 DNS、连接、TLS 握手、首字节）。超了就当这路不通。
+const PROBE_MS: u32 = 2_500;
+/// 整轮测速的总预算：到点就收网，没回来的按"未定"垫后（仍留在候选链上兜底）。
+///
+/// 不设总预算的话，最慢那条会把等待拖满自己的超时——实测 8 条里 4 条不通，
+/// 光等它们就 4.3 s，比"顺序试"还亏。要的是"排雷 + 粗排"，不是精确赛马。
+const PROBE_BUDGET_MS: u64 = 1_600;
+/// 小于这个体积就不测：32 KB 样本对几百 KB 的包占比太高，测速本身成了主要开销。
+const PROBE_MIN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// 镜像主机测速缓存：`host → 60 秒内的速度（B/s，0 = 不通）`。
+///
+/// 批量更新时十几个包连着下，每个包都重测同一批镜像纯属浪费，更要紧的是
+/// 会把公益镜像的 CF Worker 惹到限速——实测连着测三轮，第一轮排第一的镜像
+/// 第三轮就全变"不通"了。按 host 缓存后，一批里只有第一个包真测。
+static SPEED_CACHE: std::sync::Mutex<Vec<(String, Instant, f64)>> =
+    std::sync::Mutex::new(Vec::new());
+const SPEED_TTL_SECS: u64 = 60;
+
+fn cache_get(host: &str) -> Option<f64> {
+    let mut g = SPEED_CACHE.lock().ok()?;
+    g.retain(|(_, at, _)| at.elapsed().as_secs() < SPEED_TTL_SECS);
+    g.iter().find(|(h, _, _)| h == host).map(|(_, _, b)| *b)
+}
+
+fn cache_put(host: &str, bps: f64) {
+    if let Ok(mut g) = SPEED_CACHE.lock() {
+        g.retain(|(h, _, _)| h != host);
+        g.push((host.to_string(), Instant::now(), bps));
+    }
+}
+
+/// 下载前并行测速：返回与 `cands` **前 N 条一一对应**的探测结果（`None` = 不通或在预算内没回来）。
+///
+/// 只探镜像：原始地址永远排在最后兜底，探它等于白等一次直连超时。
+/// 少于 2 条镜像没有比较意义，直接返回空表（调用方据此跳过重排）。
+fn probe_candidates(
+    cands: &[(String, bool)],
+    headers: &[(&str, &str)],
+    halt: Halt<'_>,
+) -> Vec<Option<net::Probe>> {
+    let n = cands
+        .iter()
+        .take_while(|(_, mirrored)| *mirrored)
+        .count()
+        .min(PROBE_MAX);
+    if n < 2 || halt.stop().is_some() {
+        return Vec::new();
+    }
+    let mut out: Vec<Option<net::Probe>> = vec![None; n];
+    // 先吃缓存：同一批下载里第二个包开始就不用再探了
+    let mut todo: Vec<usize> = Vec::new();
+    let hosts: Vec<String> = (0..n).map(|i| short_host(&cands[i].0, true)).collect();
+    for (i, host) in hosts.iter().enumerate() {
+        match cache_get(host) {
+            Some(b) if b > 0.0 => {
+                // 反推一个等效 Probe：bytes == bps、ms == 1000，速度值保持不变
+                out[i] = Some(net::Probe {
+                    ms: 1000,
+                    bytes: b.max(1.0) as u64,
+                })
+            }
+            Some(_) => {} // 缓存里记的是"不通"，保持 None
+            None => todo.push(i),
+        }
+    }
+    if todo.is_empty() {
+        return out;
+    }
+
+    // 线程要 'static，把 url / 头都拷成 owned 再发出去
+    let hs: std::sync::Arc<Vec<(String, String)>> = std::sync::Arc::new(
+        headers
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    );
+    let shared: std::sync::Arc<std::sync::Mutex<Vec<Option<net::Probe>>>> =
+        std::sync::Arc::new(std::sync::Mutex::new(out.clone()));
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let want = todo.len();
+
+    // 每路一个线程、各自一个 WinHTTP 会话：并行才叫"择优"，串行测速等于把
+    // 最慢那条的等待时间也付一遍。线程不 join——预算一到就收网，剩下的自然跑完退出。
+    for i in todo {
+        let hs = hs.clone();
+        let shared = shared.clone();
+        let done = done.clone();
+        let u = cands[i].0.clone();
+        let host = hosts[i].clone();
+        std::thread::spawn(move || {
+            let h: Vec<(&str, &str)> = hs.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            let r = net::probe(&u, &h, PROBE_MS).ok();
+            cache_put(&host, r.as_ref().map(|p| p.bps()).unwrap_or(0.0));
+            if let Ok(mut list) = shared.lock() {
+                list[i] = r;
+            }
+            done.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        });
+    }
+
+    let t0 = Instant::now();
+    while done.load(std::sync::atomic::Ordering::Relaxed) < want
+        && t0.elapsed().as_millis() < PROBE_BUDGET_MS as u128
+    {
+        if halt.stop().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    shared.lock().map(|g| g.clone()).unwrap_or(out)
+}
+
+/// 按实测速度重排候选链：快的在前，探不通的按原序垫后，原始地址仍收尾。
+fn rank_by_probe(cands: Vec<(String, bool)>, probes: &[Option<net::Probe>]) -> Vec<(String, bool)> {
+    let n = probes.len().min(cands.len());
+    if n == 0 {
+        return cands;
+    }
+    let mut it = cands.into_iter();
+    let head: Vec<(String, bool)> = it.by_ref().take(n).collect();
+    let tail: Vec<(String, bool)> = it.collect();
+    let mut fast: Vec<(f64, (String, bool))> = Vec::new();
+    let mut dead: Vec<(String, bool)> = Vec::new();
+    for (i, c) in head.into_iter().enumerate() {
+        match probes.get(i).and_then(|p| p.as_ref()) {
+            Some(p) => fast.push((p.bps(), c)),
+            None => dead.push(c),
+        }
+    }
+    // sort_by 是稳定排序：速度相同就保持原来的先后
+    fast.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut out: Vec<(String, bool)> = fast.into_iter().map(|(_, c)| c).collect();
+    out.extend(dead);
+    out.extend(tail);
+    out
+}
+
+/// v1.63 调试用：对一个 GitHub 资产 URL 生成候选链、并行测速，返回**重排后**的排名。
+///
+/// 给 `--probe-mirrors` 用：用户想知道"此刻哪条镜像最快"，比翻日志直观。
+pub struct ProbeRow {
+    pub url: String,
+    /// 实测速度（B/s）；只有 `state == "ok"` 时才有值
+    pub bps: Option<f64>,
+    pub ms: u32,
+    /// `ok` = 探通了且有速度；`down` = 报了错或在预算内没回来；`untested` = 压根没测（兜底顺位）
+    pub state: &'static str,
+}
+
+pub fn probe_report(url: &str, mirrors: &[String]) -> Vec<ProbeRow> {
+    let cands = download_candidates(url, mirrors);
+    let headers: [(&str, &str); 1] = [("Accept", "application/octet-stream")];
+    let probes = probe_candidates(&cands, &headers, Halt::none());
+    let ranked = rank_by_probe(cands.clone(), &probes);
+    ranked
+        .into_iter()
+        .map(|(u, _)| {
+            let at = cands.iter().position(|(x, _)| *x == u);
+            let (state, bps, ms) = match at.and_then(|i| probes.get(i)) {
+                Some(Some(p)) => ("ok", Some(p.bps()), p.ms),
+                Some(None) => ("down", None, 0),
+                None => ("untested", None, 0),
+            };
+            ProbeRow {
+                url: u,
+                bps,
+                ms,
+                state,
+            }
+        })
+        .collect()
+}
+
 // 与 net 层同理：这些参数共同描述"这一次下载"，平铺比打包更好读。
 #[allow(clippy::too_many_arguments)]
 pub fn download_progress(
@@ -470,7 +648,39 @@ pub fn download_progress(
     }
 
     // 候选顺序：镜像（仅公开 GitHub 资产）→ 原始地址兜底
-    let cands = download_candidates(&asset.url, mirrors);
+    let mut cands = download_candidates(&asset.url, mirrors);
+    // v1.63：下载前并行测速，按实测速度重排——比"按配置顺序硬试 + 8 秒看门狗"快得多。
+    // 门槛：至少 2 条镜像（没比较意义就不折腾），且包不太小（64 KB 样本占比要合理）。
+    if cands.iter().filter(|(_, m)| *m).count() >= 2
+        && (asset.size == 0 || asset.size >= PROBE_MIN_BYTES)
+    {
+        progress(have, "正在测速，挑最快的镜像…");
+        let probes = probe_candidates(&cands, &headers, halt);
+        if !probes.is_empty() {
+            let brief: Vec<String> = probes
+                .iter()
+                .enumerate()
+                .map(|(i, p)| match p {
+                    Some(p) => format!(
+                        "{} {:.0} KB/s",
+                        short_host(&cands[i].0, true),
+                        p.bps() / 1024.0
+                    ),
+                    None => format!("{} 不通", short_host(&cands[i].0, true)),
+                })
+                .collect();
+            crate::log::info(format!(
+                "下载前测速（{}）：{}",
+                asset.name,
+                brief.join(" · ")
+            ));
+            cands = rank_by_probe(cands, &probes);
+        }
+        // 测速期间用户可能已经点了暂停 / 取消
+        if let Some(s) = halt.stop() {
+            return stop_outcome(dest, s, progress);
+        }
+    }
     let total = cands.len();
 
     let mut start = have;
@@ -848,6 +1058,54 @@ mod tests {
         // 非 GitHub 域名也不需要镜像
         let other = "https://example.com/a.zip";
         assert_eq!(download_candidates(other, &mirrors).len(), 1);
+    }
+
+    /// v1.63：测速排序——快的在前、不通的按原序垫后、原始地址仍收尾。
+    #[test]
+    fn rank_by_probe_orders_by_measured_speed() {
+        let mk = |u: &str, m: bool| (u.to_string(), m);
+        let cands = vec![
+            mk("a", true),
+            mk("b", true),
+            mk("c", true),
+            mk("orig", false),
+        ];
+        // 第三条返回 None（探不通）
+        let probes = vec![
+            Some(net::Probe {
+                ms: 500,
+                bytes: 64 * 1024,
+            }),
+            Some(net::Probe {
+                ms: 100,
+                bytes: 64 * 1024,
+            }),
+            None,
+        ];
+        let out = rank_by_probe(cands, &probes);
+        assert_eq!(out[0].0, "b", "最快的那条要排第一");
+        assert_eq!(out[1].0, "a");
+        assert_eq!(out[2].0, "c", "探不通的按原序垫后，仍保留兜底机会");
+        assert_eq!(out[3].0, "orig", "原始地址永远收尾");
+        assert!(!out[3].1);
+    }
+
+    /// 没有探测结果（镜像不足 2 条 / 包太小 / 被喊停）时顺序原样不动。
+    #[test]
+    fn rank_by_probe_noop_without_probes() {
+        let cands = vec![("m".to_string(), true), ("orig".to_string(), false)];
+        assert_eq!(rank_by_probe(cands.clone(), &[]), cands);
+    }
+
+    /// v1.63：镜像测速缓存的读写与覆盖（TTL 过期要等 60 s，不在这里测）。
+    #[test]
+    fn speed_cache_remembers_and_overwrites() {
+        cache_put("镜像 cache-test.example", 12345.0);
+        assert_eq!(cache_get("镜像 cache-test.example"), Some(12345.0));
+        // 不通也要记住，免得下一批再去撞同一个死镜像
+        cache_put("镜像 cache-test.example", 0.0);
+        assert_eq!(cache_get("镜像 cache-test.example"), Some(0.0));
+        assert_eq!(cache_get("镜像 cache-test-never.example"), None);
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
