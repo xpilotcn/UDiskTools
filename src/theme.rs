@@ -219,25 +219,26 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     style.spacing.interact_size.y = 26.0 * s;
     style.spacing.slider_width = 120.0 * s;
 
-    // 滚动条：v1.53 换成"细常驻 + 悬停变粗"的悬浮条。
+    // 滚动条：v1.53 换成"细常驻 + 悬停变实"的悬浮条。
     // 之前是 solid 模式 + 6 px 实心 text2(#55555D)：在白卡上像一根黑杠，又细又抓不住
     // （用户反馈"深灰刺眼、太细、不好拖"）。floating 模式的好处是不透明度可分三档：
-    //   静止 55%（淡显、不抢眼）→ 鼠标进滚动区 70% → 压到把手上 100% 实心（明确可拖）。
-    // 宽度同档位从 7 px 展开到 12 px，可点范围随之变大；`floating_allocated_width`
-    // 让内容让出同宽，所以既不压字、也不会因为变宽而挤动布局。
+    //   静止 57%（淡显、不抢眼）→ 鼠标进滚动区 73% → 压到把手上 100% 实心（明确可拖）。
+    // v1.53a：用户要求"鼠标移上去不用变粗、灰色再减 5%"——所以 bar_width 与
+    // floating_width 取同值 9 px（悬停只变实不膨胀），两级不透明度各降 5 个点。
+    // `floating_allocated_width` 仍留 14 px 给内容让位，变宽也不会挤动布局。
     let mut scroll = egui::style::ScrollStyle::floating();
     scroll.floating_allocated_width = 14.0 * s;
     scroll.floating_width = 9.0 * s;
-    scroll.bar_width = 14.0 * s;
+    scroll.bar_width = 9.0 * s;
     scroll.handle_min_length = 44.0 * s;
     scroll.bar_inner_margin = 0.0;
     scroll.bar_outer_margin = 0.0;
     scroll.foreground_color = true;
-    scroll.dormant_handle_opacity = 0.62;
-    scroll.active_handle_opacity = 0.78;
+    scroll.dormant_handle_opacity = 0.57;
+    scroll.active_handle_opacity = 0.73;
     scroll.interact_handle_opacity = 1.0;
     scroll.dormant_background_opacity = 0.0;
-    scroll.active_background_opacity = 0.5;
+    scroll.active_background_opacity = 0.45;
     scroll.interact_background_opacity = 1.0;
     style.spacing.scroll = scroll;
 
