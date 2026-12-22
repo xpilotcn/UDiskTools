@@ -272,8 +272,6 @@ impl CmpPanel {
 
 /// 一次性启动参数（命令行 + 偏好）
 pub struct LaunchArgs {
-    /// 启动即进批量勾选态并全选（截图/自测）
-    pub multi: bool,
     /// 假装更新进行中：>0 时预置一个 N 包的假进度（截图/自测，不写盘）
     pub fake_apply: usize,
     /// 假装"检查完发现有 N 个包可更新"（截图/自测用，不联网、不写盘）
@@ -379,10 +377,6 @@ pub struct App {
     apply_rx: Option<std::sync::mpsc::Receiver<ApplyMsg>>,
     /// FR-08.8：本次更新的进度（暂停 / 取消 / 计数都走这里，跨线程共享）
     apply_prog: Option<std::sync::Arc<ApplyProg>>,
-    /// FR-08.8：批量勾选的包 id（只在 multi 模式下可见）
-    picked: std::collections::HashSet<String>,
-    /// 是否处于"批量勾选"模式
-    multi: bool,
     /// FR-14.10：更新进行中被排队的写操作（更新结束后按序补做）
     queue: std::collections::VecDeque<WriteJob>,
     /// L2 说明的后台拉取：(pkg_id, 结果通道)。UI 线程不再为一次 HTTP 卡住
@@ -862,8 +856,6 @@ impl App {
             apply: ApplyState::Idle,
             apply_rx: None,
             apply_prog: None,
-            picked: std::collections::HashSet::new(),
-            multi: false,
             queue: std::collections::VecDeque::new(),
             show_upd: args.show_update,
             lib: fake_lib,
@@ -915,15 +907,6 @@ impl App {
             stars_rx: None,
         };
         app.rebuild();
-        if args.multi {
-            app.multi = true;
-            app.picked = app
-                .visible
-                .iter()
-                .filter_map(|&i| app.catalog.packages.get(i).map(|p| p.id.clone()))
-                .collect();
-            app.status = format!("批量模式：已选 {} 个包", app.picked.len());
-        }
         // 截图/自测专用：预置一段假进度，用来目检进度条与按钮排版（不碰磁盘）
         if args.fake_apply > 0 {
             let pr = std::sync::Arc::new(ApplyProg::new(args.fake_apply));
@@ -1454,28 +1437,6 @@ impl App {
                 })
             })
             .map(|c| c.id.clone())
-            .collect()
-    }
-
-    /// 计划里所有"可更新"的包 id（批量全选用）
-    fn updatable_ids(&self) -> Vec<String> {
-        match &self.upd {
-            UpdState::Done { plan, .. } => plan
-                .changes
-                .iter()
-                .filter(|c| matches!(c.kind, updater::Kind::Update))
-                .map(|c| c.id.clone())
-                .collect(),
-            _ => Vec::new(),
-        }
-    }
-
-    /// FR-08.8：勾选且确实可更新（在计划里、来源可解析）的包
-    fn picked_targets(&self) -> Vec<String> {
-        let ready = self.updatable_ids();
-        ready
-            .into_iter()
-            .filter(|id| self.picked.contains(id))
             .collect()
     }
 
@@ -5727,12 +5688,10 @@ impl App {
         let mut reload = false;
         let mut prefs_changed = false;
         let mut lib_check = false;
-        let mut apply_picked = false;
-        let mut pick_all = false;
-        let mut pick_none = false;
 
-        // 第一行：品牌 + 右侧动作（v1.50 起不再有「首页 / 软件库」胶囊——
-        // 现在所处的屏由侧栏选中项表达，状态栏左侧也会写明当前分类名）
+        // 第一行：品牌 + 当前位置 + 右侧动作（v1.50 起不再有「首页 / 软件库」胶囊）
+        // v1.51：标题右边不再挂"· 9 个包"（v1.50 第 3 条），改成**当前位置 + 鲜艳圆圈包数**——
+        // 一行同时回答"我在哪个分类 / 这里有多少个软件"，翻页时也不用低头看状态栏。
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let p = theme::pal(ui);
@@ -5743,11 +5702,18 @@ impl App {
                     .size(theme::fs(15.5))
                     .color(p.text),
             );
+            ui.add_space(10.0);
+            let (place, place_n) = self.cur_place();
             ui.label(
-                egui::RichText::new(format!("· {} 个包", self.catalog.packages.len()))
-                    .size(theme::fs(11.5))
-                    .color(p.muted),
+                egui::RichText::new(place)
+                    .size(theme::fs(13.5))
+                    .strong()
+                    .color(p.accent_dark),
             );
+            if let Some(n) = place_n {
+                ui.add_space(4.0);
+                count_badge(ui, p, n, true);
+            }
             ui.add_space(16.0);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5833,65 +5799,58 @@ impl App {
             });
         });
 
-        // 第二行（软件墙才需要）：搜索 + 计数 | 右侧视图切换（扁平图标，v1.23）。
+        // 第二行（软件墙才需要）：快速查询 | 右侧视图切换（扁平图标，v1.23）。
         // v1.50：硬件信息页没有"包"可搜，这一行整条收起，页面更干净。
+        // v1.51：原来这里是个「批量」勾选开关——要先用开关切模式、再点卡片勾选，
+        // 多两步且与「软件库更新」面板的逐项/全部更新重复，整条删掉；
+        // 位置换成查询框，**每敲一个字符立即过滤**（不需要回车，也不需要点按钮）。
         if self.cat.as_deref() != Some(VIEW_HW) {
             ui.horizontal(|ui| {
+                let p = theme::pal(ui);
+                // 放大镜（纯几何，跟顶栏图标同一套画法，不依赖字体里的符号）
+                let (ir, _) = ui
+                    .allocate_exact_size(Vec2::splat(15.0 * theme::scale()), egui::Sense::hover());
+                paint_search_icon(
+                    ui.painter(),
+                    ir,
+                    if self.search.is_empty() {
+                        p.muted
+                    } else {
+                        p.accent_dark
+                    },
+                );
                 let typed = ui
                     .add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("名称 / 标签 / 拼音")
-                            .desired_width(170.0),
+                            .hint_text("查询：名称 / 标签 / 拼音 / 简介")
+                            .desired_width(252.0),
                     )
                     .changed();
                 if typed {
                     self.sel = None;
                     self.rebuild();
                 }
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} / {}",
-                        self.visible.len(),
-                        self.catalog.packages.len()
-                    ))
-                    .small()
-                    .color(ui.visuals().weak_text_color()),
-                );
-
-                // FR-08.8：批量勾选模式（点卡片 = 勾选，不打开详情）
-                ui.separator();
-                if ui
-                    .selectable_label(self.multi, "批量")
-                    .on_hover_text("勾选多个包一次更新；退出时清空勾选")
-                    .clicked()
-                {
-                    self.multi = !self.multi;
-                    if !self.multi {
-                        self.picked.clear();
-                    }
-                }
-                if self.multi {
+                if !self.search.trim().is_empty() {
                     ui.label(
-                        egui::RichText::new(format!("已选 {}", self.picked.len()))
-                            .small()
-                            .color(ui.visuals().weak_text_color()),
+                        egui::RichText::new(format!(
+                            "命中 {} / {}",
+                            self.visible.len(),
+                            self.catalog.packages.len()
+                        ))
+                        .size(theme::fs(11.0))
+                        .color(p.accent_dark),
                     );
-                    let n_ready = self.picked_targets().len();
-                    if ui
-                        .add_enabled(
-                            n_ready > 0 && !matches!(self.apply, ApplyState::Running { .. }),
-                            egui::Button::new(format!("更新所选（{n_ready}）")).small(),
-                        )
-                        .on_hover_text("只更新勾选且源里有新版的包；串行执行，可暂停/取消")
-                        .clicked()
+                    if link_chip(
+                        ui,
+                        p,
+                        egui::RichText::new("清空").size(theme::fs(11.0)),
+                        "清空查询词，回到当前分类的全部软件",
+                    )
+                    .clicked()
                     {
-                        apply_picked = true;
-                    }
-                    if ui.small_button("全选可更新").clicked() {
-                        pick_all = true;
-                    }
-                    if ui.small_button("清空").clicked() {
-                        pick_none = true;
+                        self.search.clear();
+                        self.sel = None;
+                        self.rebuild();
                     }
                 }
 
@@ -5947,25 +5906,6 @@ impl App {
         if reload {
             self.reload();
         }
-        if pick_all {
-            for id in self.updatable_ids() {
-                self.picked.insert(id);
-            }
-            self.status = format!("已全选可更新的 {} 个包", self.picked.len());
-        }
-        if pick_none {
-            self.picked.clear();
-            self.status = "已清空勾选".to_string();
-        }
-        if apply_picked {
-            let targets = self.picked_targets();
-            if targets.is_empty() {
-                self.status = "勾选的包里没有可更新的（先点「检查更新」拉一次计划）".to_string();
-            } else {
-                let ctx = ui.ctx().clone();
-                self.start_apply(&ctx, targets, 512 << 20, false);
-            }
-        }
     }
 
     /// 当前停在哪一屏（状态栏左侧那行文字）。包数对"硬件信息"没有意义，返 None。
@@ -6005,34 +5945,13 @@ impl App {
         self.refresh_disk();
         let p = theme::pal(ui);
         // v1.50：顶栏的「首页 / 软件库」胶囊撤掉后，当前位置改由状态栏左侧讲清楚——
-        // 「硬件信息 / 全部软件 / Windows 优化 …」，后面跟这一屏的包数。
-        let (place_name, place_n) = self.cur_place();
-        // v1.25：点了状态栏的导入进度条 → 打开下载详情窗口。
-        // 不能在 `&self.dl` 借用里改 `self.show_dl`，先记一个标志。
+        // v1.51：当前位置与包数挪到了顶栏第一行（"全部软件 ⑨"），状态栏这里
+        // 不再重复，只留一句状态——底部越轻，中间留给软件墙。
         let mut open_dl = false;
         // v1.45：状态栏不再有逐条的 ×，这里恒为 false（保留分支免得动一大片借用结构）
         let drop_dl = false;
         ui.horizontal(|ui| {
-            // ① 当前屏（代替原来的顶栏页签）
-            ui.label(
-                egui::RichText::new(place_name.clone())
-                    .size(theme::fs(11.5))
-                    .strong()
-                    .color(p.accent_dark),
-            );
-            if let Some(n) = place_n {
-                ui.label(
-                    egui::RichText::new(format!("{n} 个包"))
-                        .size(theme::fs(10.5))
-                        .color(p.muted),
-                );
-            }
-            ui.label(
-                egui::RichText::new("·")
-                    .size(theme::fs(10.5))
-                    .color(p.muted),
-            );
-            // ② 一句状态
+            // ① 一句状态
             let text = if self.status.is_empty() {
                 "就绪".to_string()
             } else {
@@ -6243,6 +6162,30 @@ impl App {
         let mut pick: Option<Option<String>> = None;
         let mut cat_act: Option<CatAct> = None;
 
+        // v1.51：硬件信息**不是分类**，也不该混在"软件分类"这张卡里（那样它看起来
+        // 就像第 12 个分类，还让人怀疑上面的"11 个分类"数错了）。单独一张窄卡放最上面，
+        // "本机信息"与"我的软件"一眼分得清。
+        theme::card(pal_).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add_space(1.0);
+            if side_item(
+                ui,
+                pal_,
+                VIEW_HW,
+                "硬件信息",
+                None,
+                cur.as_deref() == Some(VIEW_HW),
+                0,
+            )
+            .on_hover_text("本机处理器、主板、内存、显卡、显示器、磁盘、声卡、网卡")
+            .clicked()
+            {
+                pick = Some(Some(VIEW_HW.to_string()));
+            }
+            ui.add_space(1.0);
+        });
+        ui.add_space(6.0);
+
         // 侧栏是浮在画布上的一张白卡：圆角、细描边、内部可滚动
         theme::card(pal_).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -6277,23 +6220,6 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    // v1.50：硬件信息提到最上面做固定项（原「首页」那一页），
-                    // 点它右侧换成硬件信息页；它不属于分类，所以不带计数。
-                    if side_item(
-                        ui,
-                        pal_,
-                        VIEW_HW,
-                        "硬件信息",
-                        None,
-                        cur.as_deref() == Some(VIEW_HW),
-                        0,
-                    )
-                    .on_hover_text("本机处理器、主板、内存、显卡、显示器、磁盘、声卡、网卡")
-                    .clicked()
-                    {
-                        pick = Some(Some(VIEW_HW.to_string()));
-                    }
-                    ui.add_space(2.0);
                     if side_item(
                         ui,
                         pal_,
@@ -6861,8 +6787,6 @@ impl App {
             px,
             sel,
             &updated,
-            &self.picked,
-            self.multi,
             self.prefs.expand_programs,
             if !self.search.trim().is_empty() {
                 EmptyHint::Search
@@ -6884,16 +6808,6 @@ impl App {
                     && let Some(&idx) = self.visible.get(pos)
                 {
                     self.open_detail(idx);
-                }
-            }
-            Some(WallAction::Toggle(pos)) => {
-                if let Some(&idx) = self.visible.get(pos) {
-                    let id = self.catalog.packages[idx].id.clone();
-                    if !self.picked.remove(&id) {
-                        self.picked.insert(id);
-                    }
-                    self.status =
-                        format!("已选 {} 项（点右侧「更新所选」开始）", self.picked.len());
                 }
             }
             Some(WallAction::Launch(pos)) => {
@@ -12241,16 +12155,15 @@ fn side_item(
         let cnt_right = if badge > 0 {
             rect.right() - 30.0 * s
         } else {
-            rect.right() - 8.0 * s
+            rect.right() - 6.0 * s
         };
         if let Some(n) = count {
-            ui.painter().text(
-                egui::pos2(cnt_right, rect.center().y),
-                Align2::RIGHT_CENTER,
-                n.to_string(),
-                FontId::proportional(theme::fs(10.5)),
-                if selected { p.accent_dark } else { p.muted },
-            );
+            // v1.51：数字改成圆圈徽章（绿底白字），与顶栏同一套视觉；
+            // 0 个包时退成浅灰圈，免得零值分类也挂绿点。
+            let sz = badge_size(n, 17.0 * s);
+            let cr =
+                Rect::from_center_size(egui::pos2(cnt_right - sz.x * 0.5, rect.center().y), sz);
+            paint_badge(ui.painter(), cr, n, p, 9.6);
         }
         if badge > 0 {
             // 实心上三角 + 数字，绿底浅色语义与"有新版本"一致
@@ -12520,6 +12433,78 @@ fn hw_card(ui: &mut egui::Ui, title: &str, min_h: f32, body: impl FnOnce(&mut eg
 /// v1.50：`hw_pair` 的一栏——标题、内容高度、内容闭包
 type HwCard<'a> = (&'a str, f32, &'a dyn Fn(&mut egui::Ui));
 
+/// v1.51：圆圈数字徽章——"这个分类下有几个软件"用绿底白字的圆角胶囊回答，
+/// 比一行灰字数字醒目得多（需求方：数字用圆圈包围、用鲜艳颜色）。
+/// 一位数是正圆，两位及以上会长成胶囊，不把数字挤到边。
+fn badge_size(n: usize, base: f32) -> Vec2 {
+    let d = base;
+    let digits = n.to_string().len() as f32;
+    let w = if digits >= 2.0 {
+        (d * 0.60 * digits + d * 0.55).max(d)
+    } else {
+        d
+    };
+    Vec2::new(w, d)
+}
+
+/// v1.51：顶栏那枚徽章（尺寸大一档，配 13.5 号分类名）
+fn count_badge(ui: &mut egui::Ui, p: theme::Palette, n: usize, big: bool) -> egui::Response {
+    let s = theme::scale();
+    let base = if big { 21.0 } else { 17.0 } * s;
+    let (rect, resp) = ui.allocate_exact_size(badge_size(n, base), Sense::hover());
+    paint_badge(ui.painter(), rect, n, p, if big { 11.0 } else { 9.6 });
+    resp
+}
+
+/// v1.51：画一枚数字徽章。有内容就是绿底白字的圆（鲜艳），
+/// 0 个包时退成浅灰圈 + 灰字，免得一排"0"也挂满绿点抢注意力。
+fn paint_badge(painter: &egui::Painter, rect: Rect, n: usize, p: theme::Palette, font: f32) {
+    let r = CornerRadius::same((rect.height() * 0.5) as u8);
+    let (bg, fg) = if n > 0 {
+        (p.accent, egui::Color32::WHITE)
+    } else {
+        (p.canvas, p.muted)
+    };
+    painter.rect_filled(rect, r, bg);
+    if n == 0 {
+        painter.rect_stroke(
+            rect,
+            r,
+            Stroke::new(1.0 * theme::scale(), p.line),
+            egui::StrokeKind::Inside,
+        );
+    }
+    painter.text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        n.to_string(),
+        FontId::proportional(theme::fs(font)),
+        fg,
+    );
+}
+
+/// v1.51：查询框前面那枚放大镜（纯几何绘制，不依赖字体里的符号字形）
+fn paint_search_icon(painter: &egui::Painter, r: Rect, c: egui::Color32) {
+    let s = theme::scale();
+    let rad = r.width() * 0.30;
+    let ctr = egui::pos2(
+        r.center().x - r.width() * 0.06,
+        r.center().y - r.height() * 0.06,
+    );
+    painter.circle_stroke(ctr, rad, Stroke::new(1.5 * s, c));
+    let a = std::f32::consts::FRAC_PI_4;
+    painter.line_segment(
+        [
+            egui::pos2(ctr.x + rad * a.cos(), ctr.y + rad * a.sin()),
+            egui::pos2(
+                ctr.x + (rad + 3.2 * s) * a.cos(),
+                ctr.y + (rad + 3.2 * s) * a.sin(),
+            ),
+        ],
+        Stroke::new(1.5 * s, c),
+    );
+}
+
 /// v1.50：硬件信息页的一行两卡。两卡等宽、共用同一个内容高度，
 /// 否则左右两列各行行数不一样时会一路错位成锯齿。
 fn hw_pair(ui: &mut egui::Ui, l: HwCard, r: HwCard) {
@@ -12634,32 +12619,9 @@ fn dedupe_gpus(list: &[String]) -> Vec<String> {
     out
 }
 
-/// FR-08.8：批量勾选圈。画在卡片右上角，未选是空心白圈，选中是绿底白勾。
-fn paint_pick(ui: &egui::Ui, rect: egui::Rect, on: bool, s: f32) {
-    let p = theme::pal(ui);
-    let r = 9.0 * s;
-    let c = egui::pos2(rect.right() - r - 3.0 * s, rect.top() + r + 3.0 * s);
-    let fill = if on { p.accent } else { p.card };
-    ui.painter()
-        .circle(c, r, fill, egui::Stroke::new(1.0 * s, p.line));
-    if on {
-        let pts = vec![
-            egui::pos2(c.x - r * 0.44, c.y + 0.04 * r),
-            egui::pos2(c.x - r * 0.10, c.y + r * 0.36),
-            egui::pos2(c.x + r * 0.46, c.y - r * 0.36),
-        ];
-        ui.painter().add(egui::Shape::line(
-            pts,
-            egui::Stroke::new(2.0 * s, egui::Color32::WHITE),
-        ));
-    }
-}
-
 /// 视图交互结果（渲染阶段只读，动作回到 App 里执行）
 enum WallAction {
     Select(usize),
-    /// FR-08.8：批量勾选模式下点卡片 = 切换这一条的选中态
-    Toggle(usize),
     Launch(usize),
     /// FR-05.24 展开模式：直接启动某个包里的具体程序（包下标, 程序下标）
     LaunchProg(usize, usize),
@@ -13121,8 +13083,6 @@ fn draw_wall(
     px: u32,
     sel: Option<usize>,
     updated: &std::collections::HashSet<String>,
-    picked: &std::collections::HashSet<String>,
-    multi: bool,
     // FR-05.24 展开模式：多程序包按程序平铺
     expand: bool,
     empty: EmptyHint,
@@ -13175,14 +13135,7 @@ fn draw_wall(
                                     if resp.double_clicked() {
                                         action = Some(WallAction::LaunchProg(pos, pi));
                                     } else if resp.clicked() {
-                                        action = Some(if multi {
-                                            WallAction::Toggle(pos)
-                                        } else {
-                                            WallAction::Select(pos)
-                                        });
-                                    }
-                                    if multi {
-                                        paint_pick(ui, resp.rect, picked.contains(&pkg.id), s);
+                                        action = Some(WallAction::Select(pos));
                                     }
                                     paint_ref_badge(ui, resp.rect, pkg);
                                     card_menu(resp, pos, pkg, &mut action);
@@ -13206,14 +13159,7 @@ fn draw_wall(
                             if resp.double_clicked() {
                                 action = Some(WallAction::Launch(pos));
                             } else if resp.clicked() {
-                                action = Some(if multi {
-                                    WallAction::Toggle(pos)
-                                } else {
-                                    WallAction::Select(pos)
-                                });
-                            }
-                            if multi {
-                                paint_pick(ui, resp.rect, picked.contains(&pkg.id), s);
+                                action = Some(WallAction::Select(pos));
                             }
                             paint_ref_badge(ui, resp.rect, pkg);
                             card_menu(resp, pos, pkg, &mut action);
@@ -13247,14 +13193,7 @@ fn draw_wall(
                             if resp.double_clicked() {
                                 action = Some(WallAction::Launch(pos));
                             } else if resp.clicked() {
-                                action = Some(if multi {
-                                    WallAction::Toggle(pos)
-                                } else {
-                                    WallAction::Select(pos)
-                                });
-                            }
-                            if multi {
-                                paint_pick(ui, resp.rect, picked.contains(&pkg.id), s);
+                                action = Some(WallAction::Select(pos));
                             }
                             paint_ref_badge(ui, resp.rect, pkg);
                             card_menu(resp, pos, pkg, &mut action);
@@ -13378,14 +13317,7 @@ fn draw_wall(
                         if resp.double_clicked() {
                             action = Some(WallAction::Launch(pos));
                         } else if resp.clicked() {
-                            action = Some(if multi {
-                                WallAction::Toggle(pos)
-                            } else {
-                                WallAction::Select(pos)
-                            });
-                        }
-                        if multi {
-                            paint_pick(ui, resp.rect, picked.contains(&pkg.id), s);
+                            action = Some(WallAction::Select(pos));
                         }
                         paint_ref_badge(ui, resp.rect, pkg);
                         card_menu(resp, pos, pkg, &mut action);
@@ -13426,14 +13358,7 @@ fn draw_wall(
                         if resp.double_clicked() {
                             action = Some(WallAction::Launch(pos));
                         } else if resp.clicked() {
-                            action = Some(if multi {
-                                WallAction::Toggle(pos)
-                            } else {
-                                WallAction::Select(pos)
-                            });
-                        }
-                        if multi {
-                            paint_pick(ui, resp.rect, picked.contains(&pkg.id), s);
+                            action = Some(WallAction::Select(pos));
                         }
                         paint_ref_badge(ui, resp.rect, pkg);
                         card_menu(resp, pos, pkg, &mut action);

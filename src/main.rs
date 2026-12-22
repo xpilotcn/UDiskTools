@@ -203,7 +203,6 @@ fn main() -> eframe::Result {
         println!(
             "  --set-scroll N     打开设置面板后初始滚动 N 像素（截图用，比如把「界面」区滚进视野）"
         );
-        println!("  --multi             启动即进批量勾选态并全选（截图/自测用）");
         println!("  --show-view V       fav | recent：启动即切到收藏 / 最近使用（截图/自测用）");
         println!("  --fake-apply N      假装更新进行中（N 个包，截图/自测用，不写盘）");
         println!("  --fake-upd N        假装检查出 N 个包可更新（截图/自测用，不联网）");
@@ -245,7 +244,6 @@ fn main() -> eframe::Result {
     let mut delete_id: Option<String> = None;
     let mut remove_only = false;
     let mut show_editor: Option<String> = None;
-    let mut multi = false;
     let mut fake_apply = 0usize;
     let mut fake_upd = 0usize;
     let mut show_lib = false;
@@ -459,11 +457,7 @@ fn main() -> eframe::Result {
                 fake_upd = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1);
                 i += 2;
             }
-            // 仅用于截图/自测：启动即进批量勾选态并全选
-            "--multi" => {
-                multi = true;
-                i += 1;
-            }
+
             "--show-detail" => {
                 // 值必填：包 id
                 if let Some(v) = args.get(i + 1) {
@@ -763,7 +757,6 @@ fn main() -> eframe::Result {
                 show_update,
                 show_settings,
                 show_editor,
-                multi,
                 fake_apply,
                 fake_upd,
                 show_lib,
