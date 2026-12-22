@@ -2,14 +2,14 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.48%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.56%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **插上 U 盘、双击一个 exe，就能用上自己攒了多年的那一整套 Windows 工具。**
 
 UDiskTools 是一个 U 盘便携软件集合管理器：软件本体、清单、分类、笔记、更新记录，全部躺在这块 U 盘的目录里，不写注册表、不写 AppData。换一台电脑插上就能用，拔下来什么痕迹都不留。
 
-- 单个 exe，**7.48 MB**，无运行库依赖（不装 .NET、不装 VC++）
+- 单个 exe，**7.56 MB**，无运行库依赖（不装 .NET、不装 VC++）
 - Rust + eframe/egui 写成，**零第三方 HTTP 依赖**：网络层自己绑 WinHTTP，凭据用 DPAPI 加密
 - 离线可用：拉不到源就用本地缓存，功能与纯离线一致
 - 可常驻：通知区图标，收起窗口后仍能后台检查更新
@@ -35,6 +35,23 @@ U 盘里塞几十个绿色软件的人大概都遇到过这些事：
 ---
 
 ## 界面
+
+### 硬件信息：侧栏第一项
+
+顶栏原来那两个「首页 / 软件库」页签已经取消——它们本质是同一个界面的两种布局，来回点只是白占一行高度。现在侧栏常显，**当前在哪个分类写在状态栏左边**（`全部软件 9 个包 · 本地清单 · 11 个分类`），启动仍然直接落在「全部软件」。
+
+原来独立成"首页"的硬件信息，搬成了侧栏顶部的一个固定项，并按 AIDA 风格清单重做：处理器、主板、内存、显卡、显示器、存储、声卡、网卡，**两列四行、每行两张卡等宽等高**。
+
+![硬件信息页：八类硬件 + 内存占用 + 六个分区 + apps 目录体积](docs/screenshots/25-hardware.png)
+
+- 数据全部来自注册表、Win32 API 与 SMBIOS 原始表，**不联网、不装驱动、不读传感器**
+- 内存给到每根容量×根数×类型×频率（`2 × 8 GB DDR5 4800MHz` 这种事只有 SMBIOS 知道），槽位同名时折成「DIMM 0 × 2」
+- 显示器读 EDID 拿型号与英寸；物理盘读磁盘几何拿型号与标称容量；分区保留盘符、空闲/总量与占用条
+- 同一块显卡被两条驱动各报一次时自动去重，不会让人以为插了两块卡
+- 取不到的项会说明**为什么取不到**（EDID 缺失、SMBIOS 不可用、虚拟/远程会话），不留空白
+- 最下面那张「软件库」卡顺带统计 `apps/` 的总体积：**668.4 MB（205 个文件）**，后台线程算，不卡界面
+
+![取消页签后：状态栏左侧显示当前分类与包数](docs/screenshots/26-wall-status.png)
 
 ### 软件库：图标墙
 

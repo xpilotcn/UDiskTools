@@ -1,5 +1,11 @@
 //! 硬件与系统信息采集。
 //! 采集范围限定为注册表 + Win32 API（FR-02.10），不引入第三方采集库、不访问传感器。
+//!
+//! v1.50 起补齐「硬件信息」页需要的八类信息：处理器、主板、内存、显卡、显示器、磁盘、
+//! 声卡、网卡。其中主板型号与内存条规格拿不到现成的注册表值，改读 SMBIOS 原始表
+//! （`GetSystemFirmwareTable('RSMB')`，仍是系统 API、零依赖）；显示器规格读 EDID
+//! （注册表里的二进制值）；物理磁盘型号读 `Services\disk\Enum` + `Enum\<实例>\FriendlyName`，
+//! 容量走 `IOCTL_DISK_GET_LENGTH_INFO`。
 
 use std::ffi::c_void;
 
@@ -31,6 +37,44 @@ pub struct OsInfo {
     pub arch: String,
 }
 
+/// v1.50：主板与 BIOS（SMBIOS Type 2 / Type 0）
+#[derive(Default, Clone)]
+pub struct BoardInfo {
+    pub vendor: String,
+    pub model: String,
+    pub bios: String,
+}
+
+/// v1.50：一根内存条（SMBIOS Type 17）
+#[derive(Default, Clone)]
+pub struct MemModule {
+    pub slot: String,
+    pub size_mb: u64,
+    /// DDR4 / DDR5 / LPDDR5 …
+    pub kind: String,
+    /// 标称频率（MT/s），拿不到为 0
+    pub speed_mhz: u32,
+}
+
+/// v1.50：一台显示器（EDID）
+#[derive(Default, Clone)]
+pub struct MonitorInfo {
+    /// 即插即用 ID，如 `HSD0000`
+    pub pnp: String,
+    /// EDID 里的型号名，常为空
+    pub model: String,
+    /// 对角尺寸（英寸），拿不到为 0
+    pub inches: f32,
+}
+
+/// v1.50：一块物理磁盘（不是分区）
+#[derive(Default, Clone)]
+pub struct PhysDisk {
+    pub name: String,
+    /// 厂商标称容量，按 10^9 计（2000GB 那种口径）
+    pub gb: f64,
+}
+
 #[derive(Default, Clone)]
 pub struct Snapshot {
     pub cpu: CpuInfo,
@@ -38,15 +82,43 @@ pub struct Snapshot {
     pub gpus: Vec<String>,
     pub disks: Vec<DiskInfo>,
     pub os: OsInfo,
+    pub board: BoardInfo,
+    pub modules: Vec<MemModule>,
+    pub monitors: Vec<MonitorInfo>,
+    pub phys: Vec<PhysDisk>,
+    pub sound: Vec<String>,
+    pub net: Vec<String>,
 }
 
 pub fn collect() -> Snapshot {
+    // SMBIOS 一次读完，主板 / 内存 / BIOS 三样都从这张表里出
+    let table = smbios_table();
+    let (board, modules) = parse_smbios(&table);
     Snapshot {
         cpu: collect_cpu(),
         mem: collect_mem(),
         gpus: collect_gpus(),
         disks: collect_disks(),
         os: collect_os(),
+        board,
+        modules,
+        monitors: collect_monitors(),
+        phys: collect_phys(),
+        sound: class_devices(
+            "4d36e96c-e325-11ce-bfc1-08002be10318",
+            &["Microsoft", "Bluetooth", "Streaming"],
+        ),
+        net: class_devices(
+            "4d36e972-e325-11ce-bfc1-08002be10318",
+            &[
+                "WAN Miniport",
+                "Microsoft",
+                "Virtual",
+                "Hyper-V",
+                "Loopback",
+                "Bluetooth",
+            ],
+        ),
     }
 }
 
@@ -122,6 +194,27 @@ unsafe extern "system" {
         total: *mut u64,
         total_free: *mut u64,
     ) -> i32;
+    fn GetSystemFirmwareTable(provider: u32, table_id: u32, buffer: *mut c_void, size: u32) -> u32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sec: *const c_void,
+        disposition: u32,
+        flags: u32,
+        template: *mut c_void,
+    ) -> *mut c_void;
+    fn DeviceIoControl(
+        handle: *mut c_void,
+        code: u32,
+        in_buf: *mut c_void,
+        in_size: u32,
+        out_buf: *mut c_void,
+        out_size: u32,
+        returned: *mut u32,
+        overlapped: *mut c_void,
+    ) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 #[link(name = "advapi32")]
@@ -135,11 +228,31 @@ unsafe extern "system" {
         data: *mut c_void,
         data_len: *mut u32,
     ) -> i32;
+    fn RegOpenKeyExW(
+        hkey: *mut c_void,
+        sub_key: *const u16,
+        options: u32,
+        access: u32,
+        out: *mut *mut c_void,
+    ) -> i32;
+    fn RegEnumKeyExW(
+        hkey: *mut c_void,
+        index: u32,
+        name: *mut u16,
+        name_len: *mut u32,
+        reserved: *mut u32,
+        class: *mut u16,
+        class_len: *mut u32,
+        last_write: *mut c_void,
+    ) -> i32;
+    fn RegCloseKey(hkey: *mut c_void) -> i32;
 }
 
 const HKEY_LOCAL_MACHINE: usize = 0x8000_0002;
 const RRF_RT_REG_SZ: u32 = 0x0000_0002;
+const RRF_RT_REG_BINARY: u32 = 0x0000_0008;
 const RRF_RT_REG_DWORD: u32 = 0x0000_0010;
+const KEY_READ: u32 = 0x0002_0019;
 
 /// 读 HKLM 下的 DWORD 值
 fn reg_dword(sub_key: &str, value: &str) -> Option<u32> {
@@ -188,6 +301,77 @@ fn reg_str(sub_key: &str, value: &str) -> Option<String> {
     let len = (cb as usize / 2).saturating_sub(1).min(buf.len());
     let s = String::from_utf16_lossy(&buf[..len]).trim().to_string();
     if s.is_empty() { None } else { Some(s) }
+}
+
+/// 读 HKLM 下的二进制值（EDID 用）
+fn reg_bin(sub_key: &str, value: &str) -> Option<Vec<u8>> {
+    let sk = wide(sub_key);
+    let v = wide(value);
+    let mut buf = vec![0u8; 2048];
+    let mut cb = buf.len() as u32;
+    let rc = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE as *mut c_void,
+            sk.as_ptr(),
+            v.as_ptr(),
+            RRF_RT_REG_BINARY,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr() as *mut c_void,
+            &mut cb,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    buf.truncate(cb as usize);
+    Some(buf)
+}
+
+/// 枚举 HKLM 下某个键的直接子键名
+fn reg_subkeys(path: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let w = wide(path);
+    let mut hkey: *mut c_void = std::ptr::null_mut();
+    let rc = unsafe {
+        RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE as *mut c_void,
+            w.as_ptr(),
+            0,
+            KEY_READ,
+            &mut hkey,
+        )
+    };
+    if rc != 0 {
+        return out;
+    }
+    let mut idx = 0u32;
+    loop {
+        let mut name = [0u16; 256];
+        let mut cb = name.len() as u32;
+        let rc = unsafe {
+            RegEnumKeyExW(
+                hkey,
+                idx,
+                name.as_mut_ptr(),
+                &mut cb,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+            )
+        };
+        if rc != 0 {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&name[..cb as usize]));
+        idx += 1;
+        // 防御：注册表里这条路径也不该有上千个子键
+        if idx > 512 {
+            break;
+        }
+    }
+    unsafe { RegCloseKey(hkey) };
+    out
 }
 
 // ---------------------------------------------------------------- 各部件采集
@@ -311,5 +495,455 @@ fn collect_os() -> OsInfo {
         build,
         host: std::env::var("COMPUTERNAME").unwrap_or_else(|_| "-".to_string()),
         arch: std::env::consts::ARCH.to_string(),
+    }
+}
+
+// ---------------------------------------------------------------- SMBIOS
+
+/// 读 SMBIOS 原始表（`RawSMBIOSData` 头 8 字节已剥掉）。
+/// 失败返回空表——调用方据此回落到注册表，界面不显示假数据。
+fn smbios_table() -> Vec<u8> {
+    const RSMB: u32 = 0x5253_4D42; // 'RSMB' = Raw SMBIOS
+    unsafe {
+        let size = GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0);
+        if size <= 8 {
+            return Vec::new();
+        }
+        let mut buf = vec![0u8; size as usize];
+        let got = GetSystemFirmwareTable(RSMB, 0, buf.as_mut_ptr() as *mut c_void, size);
+        if got <= 8 {
+            return Vec::new();
+        }
+        buf.truncate(got as usize);
+        buf.drain(..8);
+        buf
+    }
+}
+
+/// 从 SMBIOS 表里取主板（Type 2）、BIOS 厂商（Type 0）与内存条（Type 17）。
+///
+/// 表结构：每条 = 4 字节头（type / length / handle 低 / handle 高）+ 定长体，
+/// 体后面跟若干个以 0 结尾的字符串，整条以额外的一个 0 结束（即 `00 00`）。
+fn parse_smbios(table: &[u8]) -> (BoardInfo, Vec<MemModule>) {
+    let mut board = BoardInfo::default();
+    let mut mods: Vec<MemModule> = Vec::new();
+    let mut i = 0usize;
+    while i + 4 <= table.len() {
+        let ty = table[i];
+        let len = table[i + 1] as usize;
+        if len < 4 || i + len > table.len() {
+            break;
+        }
+        let body = &table[i..i + len];
+
+        // 字符串区：以 00 00 结束。注意"双 0"要判在**读完一个串之后**——
+        // 若判在每轮开头，单串结构（"XXX\0\0"）的第二轮会落到下一个 0 上，
+        // 这时它后面已经是下一条结构的 type 字节，判不出来就会把后续二进制当字符串读。
+        let mut j = i + len;
+        let mut strs: Vec<String> = Vec::new();
+        loop {
+            if j + 1 >= table.len() {
+                j = table.len();
+                break;
+            }
+            if table[j] == 0 {
+                // 没有任何字符串的结构：两个 0 连着
+                j += 2;
+                break;
+            }
+            let start = j;
+            while j < table.len() && table[j] != 0 {
+                j += 1;
+            }
+            strs.push(String::from_utf8_lossy(&table[start..j]).trim().to_string());
+            if j + 1 < table.len() && table[j] == 0 && table[j + 1] == 0 {
+                j += 2;
+                break;
+            }
+            j += 1;
+        }
+        let get = |n: u8| -> String {
+            if n == 0 {
+                String::new()
+            } else {
+                strs.get(n as usize - 1).cloned().unwrap_or_default()
+            }
+        };
+
+        match ty {
+            // Type 0：BIOS
+            0 => board.bios = get(*body.get(4).unwrap_or(&0)),
+            // Type 2：主板
+            2 => {
+                board.vendor = get(*body.get(4).unwrap_or(&0));
+                board.model = get(*body.get(5).unwrap_or(&0));
+            }
+            // Type 17：内存设备
+            17 if len >= 0x15 => {
+                let raw = u16::from_le_bytes([body[0x0C], body[0x0D]]);
+                // bit15 置位表示单位是 KB（SMBIOS 2.7 及以前的小容量条）
+                let in_kb = raw & 0x8000 != 0;
+                let val = (raw & 0x7FFF) as u64;
+                let mb = if in_kb { val / 1024 } else { val };
+                // 0x7FFF / 0xFFFF 是"未知"、0 是"空插槽"，都不该出现在清单里
+                if mb > 0 && mb < 1_048_576 {
+                    let kind = mem_type(*body.get(0x12).unwrap_or(&0));
+                    let speed = if len >= 0x17 {
+                        u16::from_le_bytes([body[0x15], body[0x16]]) as u32
+                    } else {
+                        0
+                    };
+                    mods.push(MemModule {
+                        slot: get(*body.get(0x10).unwrap_or(&0)),
+                        size_mb: mb,
+                        kind,
+                        speed_mhz: speed,
+                    });
+                }
+            }
+            _ => {}
+        }
+        i = j;
+    }
+    (board, mods)
+}
+
+/// SMBIOS Type 17 的 Memory Type 字段 → 人话
+fn mem_type(t: u8) -> String {
+    let s = match t {
+        0x03 => "DDR",
+        0x07 => "DDR2",
+        0x0F => "DDR2 FB-DIMM",
+        0x13 => "DDR3",
+        0x18 => "DDR3",
+        0x1A => "DDR4",
+        0x1B => "LPDDR",
+        0x1C => "LPDDR2",
+        0x1D => "LPDDR3",
+        0x1E => "LPDDR4",
+        0x22 => "DDR5",
+        0x23 => "LPDDR5",
+        _ => "",
+    };
+    s.to_string()
+}
+
+// ---------------------------------------------------------------- 显示器（EDID）
+
+fn collect_monitors() -> Vec<MonitorInfo> {
+    let mut out: Vec<MonitorInfo> = Vec::new();
+    let base = r"SYSTEM\CurrentControlSet\Enum\DISPLAY";
+    for pnp in reg_subkeys(base) {
+        for inst in reg_subkeys(&format!(r"{base}\{pnp}")) {
+            let sub = format!(r"{base}\{pnp}\{inst}\Device Parameters");
+            let Some(edid) = reg_bin(&sub, "EDID") else {
+                continue;
+            };
+            if edid.len() < 128 || edid[..8] != [0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00] {
+                continue;
+            }
+            if let Some(m) = parse_edid(&pnp, &edid)
+                // 0 英寸的多是转接板/虚拟屏（EDID 不带物理尺寸），排掉；
+                // 同一块屏的 HDMI / Type-C 两个输入会出现两条，按 pnp + 尺寸去重。
+                && m.inches > 1.0
+                && !out
+                    .iter()
+                    .any(|x| x.pnp == m.pnp && (x.inches - m.inches).abs() < 0.5)
+            {
+                out.push(m);
+            }
+        }
+    }
+    out
+}
+
+/// EDID 1.3/1.4 前 128 字节里取型号名与物理尺寸。
+fn parse_edid(pnp: &str, e: &[u8]) -> Option<MonitorInfo> {
+    let w_cm = *e.get(0x15)? as f32;
+    let h_cm = *e.get(0x16)? as f32;
+    let inches = if w_cm > 0.0 && h_cm > 0.0 {
+        (w_cm * w_cm + h_cm * h_cm).sqrt() / 2.54
+    } else {
+        0.0
+    };
+    let mut model = String::new();
+    for i in 0..4 {
+        let off = 0x36 + i * 18;
+        if off + 18 > e.len() {
+            break;
+        }
+        // descriptor 标记 + 0xFC = 显示器名
+        if e[off] == 0 && e[off + 1] == 0 && e[off + 3] == 0xFC {
+            let raw: Vec<u8> = e[off + 5..off + 18]
+                .iter()
+                .copied()
+                .filter(|b| (0x20..0x7F).contains(b))
+                .collect();
+            model = String::from_utf8_lossy(&raw)
+                .trim_matches(|c: char| c == '\n' || c == ' ' || c == '\u{0}')
+                .to_string();
+        }
+    }
+    Some(MonitorInfo {
+        pnp: pnp.to_string(),
+        model,
+        inches,
+    })
+}
+
+// ---------------------------------------------------------------- 物理磁盘
+
+/// `Services\disk\Enum` 的 0/1/2… 依次对应 `\\.\PhysicalDrive0/1/2…`
+fn collect_phys() -> Vec<PhysDisk> {
+    let mut out = Vec::new();
+    let base = r"SYSTEM\CurrentControlSet\Services\disk\Enum";
+    for i in 0..16u32 {
+        let Some(inst) = reg_str(base, &i.to_string()) else {
+            continue;
+        };
+        let name = reg_str(
+            &format!(r"SYSTEM\CurrentControlSet\Enum\{inst}"),
+            "FriendlyName",
+        )
+        .unwrap_or_else(|| friendly_from_instance(&inst));
+        let gb = disk_length_gb(i);
+        if gb > 0.0 {
+            out.push(PhysDisk { name, gb });
+        }
+    }
+    out
+}
+
+/// 从 `USBSTOR\DISK&VEN_PNY&PROD_LOVELY_ATTACHE&REV_PMAP\...` 这种人读不出来的
+/// 实例路径里退回厂商标号（FriendlyName 缺失时的兜底）。
+fn friendly_from_instance(inst: &str) -> String {
+    let up = inst.to_ascii_uppercase();
+    let ven = up.find("VEN_").map(|i| {
+        let rest = &inst[i + 4..];
+        rest.split('&').next().unwrap_or("").to_string()
+    });
+    let prod = up.find("PROD_").map(|i| {
+        let rest = &inst[i + 5..];
+        rest.split('&').next().unwrap_or("").to_string()
+    });
+    let join = |a: Option<String>, b: Option<String>| -> String {
+        match (a, b) {
+            (Some(a), Some(b)) => format!("{a} {b}"),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => String::new(),
+        }
+    };
+    let s = join(ven, prod).replace('_', " ").trim().to_string();
+    if s.is_empty() {
+        inst.split('\\').next().unwrap_or("磁盘").to_string()
+    } else {
+        s
+    }
+}
+
+/// 物理盘容量（10^9 计，与厂商标称一致）。打不开（无权限）返回 0。
+///
+/// 两个坑（都实测过）：
+/// 1. **访问权限必须传 0**——传 `GENERIC_READ` 普通用户进程直接被拒（物理盘要
+///    SeManageVolumePrivilege）。
+/// 2. **不能用 `IOCTL_DISK_GET_LENGTH_INFO`**：它要 FILE_READ_ACCESS，0 权限下
+///    返回 ERROR_ACCESS_DENIED(5)。`IOCTL_DISK_GET_DRIVE_GEOMETRY_EX` 是
+///    FILE_ANY_ACCESS，0 权限就能过，结构是 `DISK_GEOMETRY`(24 字节) + `DiskSize`(i64)。
+fn disk_length_gb(n: u32) -> f64 {
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const OPEN_EXISTING: u32 = 3;
+    const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
+    let path = wide(&format!(r"\\.\PhysicalDrive{n}"));
+    unsafe {
+        let h = CreateFileW(
+            path.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        );
+        if h.is_null() || h as isize == -1 {
+            return 0.0;
+        }
+        let mut buf = [0u8; 256];
+        let mut ret: u32 = 0;
+        let ok = DeviceIoControl(
+            h,
+            IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+            std::ptr::null_mut(),
+            0,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        );
+        CloseHandle(h);
+        if ok == 0 || ret < 32 {
+            return 0.0;
+        }
+        let mut len_bytes = [0u8; 8];
+        len_bytes.copy_from_slice(&buf[24..32]);
+        let len = i64::from_le_bytes(len_bytes);
+        if len <= 0 { 0.0 } else { len as f64 / 1e9 }
+    }
+}
+
+// ---------------------------------------------------------------- 声卡 / 网卡
+
+/// 设备类下所有实例的 `DriverDesc`（去重、按 `skip` 过滤掉虚拟设备）。
+fn class_devices(guid: &str, skip: &[&str]) -> Vec<String> {
+    let base = format!(r"SYSTEM\CurrentControlSet\Control\Class\{{{guid}}}");
+    let mut out: Vec<String> = Vec::new();
+    for k in reg_subkeys(&base) {
+        // 只认 0000/0001 这类纯数字实例键
+        if !k.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let Some(desc) = reg_str(&format!(r"{base}\{k}"), "DriverDesc") else {
+            continue;
+        };
+        if skip.iter().any(|s| desc.contains(s)) {
+            continue;
+        }
+        if !out.iter().any(|d| d == &desc) {
+            out.push(desc);
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 造一张最小 SMBIOS 表：BIOS(0) + 主板(2) + 两根内存(17)
+    fn sample() -> Vec<u8> {
+        let mut t = Vec::new();
+        // ---- Type 0：BIOS，字段 4 = 厂商字符串 1
+        let mut s0 = vec![0u8, 24, 0, 0];
+        s0.resize(24, 0);
+        s0[4] = 1;
+        t.extend(s0);
+        t.extend(b"American Megatrends\x00\x00");
+
+        // ---- Type 2：主板，4=厂商 1，5=型号 2
+        let mut s2 = vec![2u8, 8, 0, 0];
+        s2.resize(8, 0);
+        s2[4] = 1;
+        s2[5] = 2;
+        t.extend(s2);
+        t.extend(b"TianBei\x00MACO\x00\x00");
+
+        // ---- Type 17：内存，size=8GB，type=0x22(DDR5)，speed=4800，slot=字符串 1
+        let mut mk = |size_mb: u16, slot: &str| {
+            let mut m = vec![17u8, 0x28, 0, 0];
+            m.resize(0x28, 0);
+            m[0x0C..0x0E].copy_from_slice(&size_mb.to_le_bytes());
+            m[0x12] = 0x22;
+            m[0x10] = 1;
+            m[0x15..0x17].copy_from_slice(&4800u16.to_le_bytes());
+            t.extend(m);
+            t.extend(slot.as_bytes());
+            t.extend(b"\x00\x00");
+        };
+        mk(8192, "DIMM 0");
+        mk(8192, "DIMM 1");
+        t
+    }
+
+    #[test]
+    fn parse_smbios_reads_board_and_modules() {
+        let (board, mods) = parse_smbios(&sample());
+        assert_eq!(board.vendor, "TianBei");
+        assert_eq!(board.model, "MACO");
+        assert_eq!(board.bios, "American Megatrends");
+        assert_eq!(mods.len(), 2);
+        assert_eq!(mods[0].size_mb, 8192);
+        assert_eq!(mods[0].kind, "DDR5");
+        assert_eq!(mods[0].speed_mhz, 4800);
+        assert_eq!(mods[0].slot, "DIMM 0");
+        assert_eq!(mods[1].slot, "DIMM 1");
+    }
+
+    #[test]
+    fn parse_smbios_skips_empty_slots() {
+        // size = 0 表示空插槽，不该出现在清单里
+        let mut t = Vec::new();
+        let mut m = vec![17u8, 0x28, 0, 0];
+        m.resize(0x28, 0);
+        m[0x10] = 1;
+        t.extend(m);
+        t.extend(b"DIMM 2\x00\x00");
+        let (_, mods) = parse_smbios(&t);
+        assert!(mods.is_empty());
+    }
+
+    #[test]
+    fn parse_edid_reads_name_and_size() {
+        let mut e = vec![0u8; 128];
+        e[..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+        e[0x15] = 34; // 34cm × 27cm ≈ 17 英寸（16:10）
+        e[0x16] = 27;
+        e[0x36] = 0;
+        e[0x37] = 0;
+        e[0x38] = 0;
+        e[0x39] = 0xFC;
+        e[0x3B..0x48].copy_from_slice(b"HSD0000\n     ");
+        let m = parse_edid("HSD0000", &e).unwrap();
+        assert_eq!(m.pnp, "HSD0000");
+        assert_eq!(m.model, "HSD0000");
+        // 对角 = sqrt(34² + 27²) = 43.4cm ≈ 17.1 英寸
+        assert!((m.inches - 17.1).abs() < 0.3, "inches = {}", m.inches);
+    }
+
+    #[test]
+    fn friendly_from_instance_falls_back_to_ven_prod() {
+        let s = friendly_from_instance(
+            r"USBSTOR\DISK&VEN_PNY&PROD_LOVELY_ATTACHE&REV_PMAP\070B0B0B0B0B0B0B0&0",
+        );
+        assert_eq!(s, "PNY LOVELY ATTACHE");
+        // 什么都没有时退回总线名，不能是空串
+        assert_eq!(friendly_from_instance(r"NVME\X\1"), "NVME");
+    }
+
+    /// 本机真实采集自查（`cargo test --release -- --ignored --nocapture` 手动跑）。
+    /// 不放进常规测试：结果随机器变，断言不出稳定值。
+    #[test]
+    #[ignore]
+    fn dump_real_snapshot() {
+        let s = collect();
+        println!("CPU     : {} / {} 线程", s.cpu.name, s.cpu.logical);
+        println!("主板    : {} {}", s.board.vendor, s.board.model);
+        println!("BIOS    : {}", s.board.bios);
+        println!(
+            "内存    : {:.1} GB（{} 根）",
+            s.mem.total_mb as f64 / 1024.0,
+            s.modules.len()
+        );
+        for m in &s.modules {
+            println!(
+                "          {} {} MB {} {}MHz",
+                m.slot, m.size_mb, m.kind, m.speed_mhz
+            );
+        }
+        println!("显卡    : {:?}", s.gpus);
+        for m in &s.monitors {
+            println!("显示器  : {} {} {:.1} 英寸", m.pnp, m.model, m.inches);
+        }
+        for d in &s.phys {
+            println!("物理盘  : {} {:.0} GB", d.name, d.gb);
+        }
+        for d in &s.disks {
+            println!(
+                "分区    : {}: {:.1}/{:.1} GB",
+                d.letter, d.free_gb, d.total_gb
+            );
+        }
+        println!("声卡    : {:?}", s.sound);
+        println!("网卡    : {:?}", s.net);
     }
 }

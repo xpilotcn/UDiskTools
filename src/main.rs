@@ -157,7 +157,7 @@ fn main() -> eframe::Result {
         println!(
             "  --view NAME       large | small | detail | compact（本次运行覆盖偏好，不写盘）"
         );
-        println!("  --page NAME       home | wall（本次运行指定起始页，不写盘）");
+        println!("  --page NAME       home = 启动就在硬件信息页；wall = 全部软件（默认，不写盘）");
         println!("  --icon-size N     大图标视图档位 64 | 48 | 32");
         println!("  --dpi F           强制缩放系数（如 1.25 / 1.5 / 2.0），用于高 DPI 布局校验");
         println!("  --source URL      覆盖远程源地址（默认 GitHub 私有库 appsource.json）");
@@ -218,7 +218,7 @@ fn main() -> eframe::Result {
     let mut root_override = None::<PathBuf>;
     let mut shot = None::<PathBuf>;
     let mut view = None;
-    let mut page = None;
+    let mut hw_start = false;
     let mut icon_size = None;
     let mut dpi = None::<f32>;
     let mut source_url = None::<String>;
@@ -355,8 +355,11 @@ fn main() -> eframe::Result {
                 view = args.get(i + 1).and_then(|v| settings::View::from_arg(v));
                 i += 2;
             }
+            // v1.50：没有「首页 / 软件库」两页了；`--page home` 仍保留，
+            // 含义变成"启动就停在侧栏的硬件信息页"（截图脚本还在用）。
             "--page" => {
-                page = args.get(i + 1).and_then(|v| app::Page::from_arg(v));
+                let v = args.get(i + 1).map(|s| s.to_ascii_lowercase());
+                hw_start = matches!(v.as_deref(), Some("home") | Some("首页"));
                 i += 2;
             }
             "--icon-size" => {
@@ -755,7 +758,7 @@ fn main() -> eframe::Result {
                 imports,
                 view,
                 icon_size,
-                page,
+                hw_start,
                 source_url: url,
                 show_update,
                 show_settings,

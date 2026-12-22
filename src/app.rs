@@ -266,20 +266,9 @@ impl CmpPanel {
     }
 }
 
-#[derive(PartialEq, Clone, Copy)]
-pub enum Page {
-    Home,
-    Wall,
-}
-impl Page {
-    pub fn from_arg(s: &str) -> Option<Page> {
-        match s.to_ascii_lowercase().as_str() {
-            "home" | "首页" => Some(Page::Home),
-            "wall" | "软件库" => Some(Page::Wall),
-            _ => None,
-        }
-    }
-}
+// v1.50：没有「首页 / 软件库」两页了。启动恒落在「全部软件」（`cat = None`），
+// 硬件信息是侧栏最上面的固定项（`cat = ~hw`），所在位置只由 `cat` 表达，
+// 不再另存一个 page 状态——两套状态同步是以前"点了没反应"的根源。
 
 /// 一次性启动参数（命令行 + 偏好）
 pub struct LaunchArgs {
@@ -304,7 +293,8 @@ pub struct LaunchArgs {
     pub imports: Vec<PathBuf>,
     pub view: Option<View>,
     pub icon_size: Option<u32>,
-    pub page: Option<Page>,
+    /// v1.50：启动即停在侧栏的「硬件信息」页（原 `--page home`）
+    pub hw_start: bool,
     /// 远程源地址（默认 GitHub 私有库 contents API）
     pub source_url: String,
     /// 启动即打开更新面板（文档截图用）
@@ -342,7 +332,10 @@ pub struct App {
     catalog: Catalog,
     origin: Origin,
     hw: sysinfo::Snapshot,
-    page: Page,
+    /// v1.50：`apps/` 目录的总字节与文件数（后台线程算，见 `start_apps_stat`）
+    apps_stat: Option<(u64, u64)>,
+    apps_rx: Option<std::sync::mpsc::Receiver<(u64, u64)>>,
+    apps_at: Option<Instant>,
     cat: Option<String>,
     search: String,
     visible: Vec<usize>,
@@ -838,7 +831,15 @@ impl App {
             catalog,
             origin,
             hw: sysinfo::collect(),
-            cat: None,
+            apps_stat: None,
+            apps_rx: None,
+            apps_at: None,
+            // v1.50：启动恒落在「全部软件」；`--page home` 才直接进硬件信息页
+            cat: if args.hw_start {
+                Some(VIEW_HW.to_string())
+            } else {
+                None
+            },
             search: String::new(),
             visible: Vec::new(),
             sel: None,
@@ -848,11 +849,6 @@ impl App {
             prefs,
             persist_prefs: args.persist_prefs,
             geom: (0.0, 0.0, 0.0, 0.0),
-            page: args.page.unwrap_or(if args.shot.is_some() {
-                Page::Wall
-            } else {
-                Page::Home
-            }),
             shot: args.shot,
             shot_fired: false,
             t0: args.t0,
@@ -943,7 +939,6 @@ impl App {
             };
             app.status = "自动静默更新：正在下载并替换…".to_string();
             app.show_upd = true;
-            app.page = Page::Wall;
         }
         // FR-01.4：写保护介质 → 只读模式（可浏览可启动，禁止一切写入口）
         app.readonly = !probe_writable(&app.root);
@@ -993,7 +988,7 @@ impl App {
         if let Some(id) = app.show_detail.clone()
             && let Some(idx) = app.catalog.packages.iter().position(|p| p.id == id)
         {
-            app.page = Page::Wall;
+            app.cat = None;
             app.sel = None;
             app.open_detail(idx);
             // v1.36：`--show-doc` 直接把完整说明展开，方便截图核验"本地说明 / 上游最新"
@@ -1033,11 +1028,8 @@ impl App {
                 "未发现 data/catalog.json，当前是 appsource.json 源预览（尚未落地到本地）"
                     .to_string()
             }
-            (Origin::Local, _) => format!(
-                "本地清单：{} 个包 / {} 个分类",
-                app.catalog.packages.len(),
-                app.catalog.categories.len()
-            ),
+            // v1.50：左侧状态栏已经报了"分类名 + N 个包"，这里不再重复包数
+            (Origin::Local, _) => format!("本地清单 · {} 个分类", app.catalog.categories.len()),
             (Origin::Empty, _) => "首次运行：清单为空，可把 exe 或文件夹拖进窗口登记".to_string(),
         };
         // 截图/自测：造一个"有 N 个包可更新"的比对结果，用来验侧栏角标
@@ -5583,22 +5575,22 @@ impl eframe::App for App {
         self.tick_schedule_check(ui.ctx());
         self.cat_editor_window(ui.ctx());
         self.editor_window(ui.ctx());
-        if self.page == Page::Wall {
-            // 侧栏宽度随字号放大；id 带字号档位，换档后按新档默认宽度重算（旧宽度记忆作废）
-            let s = theme::scale();
-            egui::Panel::left(("side_bar", (s * 100.0) as u32))
-                .resizable(true)
-                .default_size(214.0 * s)
-                .size_range(180.0 * s..=300.0 * s)
-                .frame(
-                    egui::Frame::new()
-                        .fill(pl.canvas)
-                        .inner_margin(egui::Margin::symmetric(10, 2)),
-                )
-                .show(ui, |ui| self.side_bar(ui));
-        }
-        // FR-05.21 右侧详情抽屉（放在中央区之前，egui 的 panel 顺序要求）
-        if self.page == Page::Wall && self.detail.is_some() {
+        // 侧栏：v1.50 起恒显——没有「首页 / 软件库」两页了，导航全部在侧栏里
+        // 侧栏宽度随字号放大；id 带字号档位，换档后按新档默认宽度重算（旧宽度记忆作废）
+        let s = theme::scale();
+        egui::Panel::left(("side_bar", (s * 100.0) as u32))
+            .resizable(true)
+            .default_size(214.0 * s)
+            .size_range(180.0 * s..=300.0 * s)
+            .frame(
+                egui::Frame::new()
+                    .fill(pl.canvas)
+                    .inner_margin(egui::Margin::symmetric(10, 2)),
+            )
+            .show(ui, |ui| self.side_bar(ui));
+        // FR-05.21 右侧详情抽屉（放在中央区之前，egui 的 panel 顺序要求）。
+        // 硬件信息页没有"包"可选，这一屏把抽屉收起。
+        if self.cat.as_deref() != Some(VIEW_HW) && self.detail.is_some() {
             let s = theme::scale();
             let range = 240.0 * s..=560.0 * s;
             let w = self.detail_width.clamp(240.0 * s, 560.0 * s);
@@ -5639,9 +5631,12 @@ impl eframe::App for App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.set_height(ui.available_height());
-                        match self.page {
-                            Page::Home => self.home(ui),
-                            Page::Wall => self.wall(ui),
+                        // v1.50：没有 page 了——「硬件信息」是侧栏最上面的固定项，
+                        // 落到 `cat == ~hw` 就画硬件页，其余都画软件墙。
+                        if self.cat.as_deref() == Some(VIEW_HW) {
+                            self.home(ui);
+                        } else {
+                            self.wall(ui);
                         }
                     });
             });
@@ -5730,14 +5725,14 @@ impl App {
     fn top_bar(&mut self, ui: &mut egui::Ui) {
         ui.add_space(4.0);
         let mut reload = false;
-        let mut want_page = None;
         let mut prefs_changed = false;
         let mut lib_check = false;
         let mut apply_picked = false;
         let mut pick_all = false;
         let mut pick_none = false;
 
-        // 第一行：品牌 + 页签胶囊 + 右侧动作（窄窗口下不与第二行抢位）
+        // 第一行：品牌 + 右侧动作（v1.50 起不再有「首页 / 软件库」胶囊——
+        // 现在所处的屏由侧栏选中项表达，状态栏左侧也会写明当前分类名）
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let p = theme::pal(ui);
@@ -5754,11 +5749,6 @@ impl App {
                     .color(p.muted),
             );
             ui.add_space(16.0);
-            for (pg, label) in [(Page::Home, "首页"), (Page::Wall, "软件库")] {
-                if pill_tab(ui, p, label, self.page == pg).clicked() && self.page != pg {
-                    want_page = Some(pg);
-                }
-            }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 // v1.45：顶栏改成「软件库更新」——逐包查上游官方最新版，
@@ -5843,8 +5833,9 @@ impl App {
             });
         });
 
-        // 第二行（仅软件库）：搜索 + 计数 | 右侧视图切换（扁平图标，v1.23）
-        if self.page == Page::Wall {
+        // 第二行（软件墙才需要）：搜索 + 计数 | 右侧视图切换（扁平图标，v1.23）。
+        // v1.50：硬件信息页没有"包"可搜，这一行整条收起，页面更干净。
+        if self.cat.as_deref() != Some(VIEW_HW) {
             ui.horizontal(|ui| {
                 let typed = ui
                     .add(
@@ -5946,9 +5937,6 @@ impl App {
         }
         ui.add_space(6.0);
 
-        if let Some(p) = want_page {
-            self.page = p;
-        }
         if prefs_changed {
             self.touch_prefs();
         }
@@ -5980,16 +5968,71 @@ impl App {
         }
     }
 
+    /// 当前停在哪一屏（状态栏左侧那行文字）。包数对"硬件信息"没有意义，返 None。
+    fn cur_place(&self) -> (String, Option<usize>) {
+        match self.cat.as_deref() {
+            None => ("全部软件".to_string(), Some(self.catalog.packages.len())),
+            Some(VIEW_HW) => ("硬件信息".to_string(), None),
+            Some(VIEW_FAV) => (
+                "收藏".to_string(),
+                Some(self.catalog.packages.iter().filter(|p| p.favorite).count()),
+            ),
+            Some(VIEW_RECENT) => (
+                "最近使用".to_string(),
+                Some(
+                    self.catalog
+                        .packages
+                        .iter()
+                        .filter(|p| !launched_of(p).is_empty())
+                        .count(),
+                ),
+            ),
+            Some(c) => {
+                let name = self
+                    .catalog
+                    .categories
+                    .iter()
+                    .find(|x| x.id == c)
+                    .map(|x| x.name.clone())
+                    .unwrap_or_else(|| c.to_string());
+                (name, Some(self.catalog.count_in(c)))
+            }
+        }
+    }
+
     /// 底部状态条：左侧一句状态，右侧常驻"剩余空间条 / 分类数 / 数据目录"（参考图把状态放得很轻）
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.refresh_disk();
         let p = theme::pal(ui);
+        // v1.50：顶栏的「首页 / 软件库」胶囊撤掉后，当前位置改由状态栏左侧讲清楚——
+        // 「硬件信息 / 全部软件 / Windows 优化 …」，后面跟这一屏的包数。
+        let (place_name, place_n) = self.cur_place();
         // v1.25：点了状态栏的导入进度条 → 打开下载详情窗口。
         // 不能在 `&self.dl` 借用里改 `self.show_dl`，先记一个标志。
         let mut open_dl = false;
         // v1.45：状态栏不再有逐条的 ×，这里恒为 false（保留分支免得动一大片借用结构）
         let drop_dl = false;
         ui.horizontal(|ui| {
+            // ① 当前屏（代替原来的顶栏页签）
+            ui.label(
+                egui::RichText::new(place_name.clone())
+                    .size(theme::fs(11.5))
+                    .strong()
+                    .color(p.accent_dark),
+            );
+            if let Some(n) = place_n {
+                ui.label(
+                    egui::RichText::new(format!("{n} 个包"))
+                        .size(theme::fs(10.5))
+                        .color(p.muted),
+                );
+            }
+            ui.label(
+                egui::RichText::new("·")
+                    .size(theme::fs(10.5))
+                    .color(p.muted),
+            );
+            // ② 一句状态
             let text = if self.status.is_empty() {
                 "就绪".to_string()
             } else {
@@ -6234,12 +6277,29 @@ impl App {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    // v1.50：硬件信息提到最上面做固定项（原「首页」那一页），
+                    // 点它右侧换成硬件信息页；它不属于分类，所以不带计数。
+                    if side_item(
+                        ui,
+                        pal_,
+                        VIEW_HW,
+                        "硬件信息",
+                        None,
+                        cur.as_deref() == Some(VIEW_HW),
+                        0,
+                    )
+                    .on_hover_text("本机处理器、主板、内存、显卡、显示器、磁盘、声卡、网卡")
+                    .clicked()
+                    {
+                        pick = Some(Some(VIEW_HW.to_string()));
+                    }
+                    ui.add_space(2.0);
                     if side_item(
                         ui,
                         pal_,
                         "all",
                         "全部软件",
-                        total,
+                        Some(total),
                         cur.is_none(),
                         upd_ids.len(),
                     )
@@ -6259,8 +6319,16 @@ impl App {
                             upd_count(&|p| !launched_of(p).is_empty()),
                         ),
                     ] {
-                        if side_item(ui, pal_, vid, label, n, cur.as_deref() == Some(vid), badge)
-                            .clicked()
+                        if side_item(
+                            ui,
+                            pal_,
+                            vid,
+                            label,
+                            Some(n),
+                            cur.as_deref() == Some(vid),
+                            badge,
+                        )
+                        .clicked()
                         {
                             pick = Some(Some(vid.to_string()));
                         }
@@ -6271,7 +6339,7 @@ impl App {
                         let selected = cur.as_deref() == Some(c.id.as_str());
                         let cid = c.id.clone();
                         let badge = upd_count(&|p| p.category_id == cid);
-                        let resp = side_item(ui, pal_, &c.id, &c.name, *n, selected, badge);
+                        let resp = side_item(ui, pal_, &c.id, &c.name, Some(*n), selected, badge);
                         if resp.clicked() {
                             pick = Some(Some(c.id.clone()));
                         }
@@ -6421,37 +6489,133 @@ impl App {
 
     // ------------------------------------------------------------ 首页
 
+    /// 硬件信息页（v1.50：侧栏最上面的固定项，取代原来的「首页」）。
+    ///
+    /// 排布照需求方给的截图顺序走：左列 处理器 / 内存 / 显示器 / 声卡，
+    /// 右列 主板 / 显卡 / 存储 / 网卡，最后一张整行宽的是软件库自身的信息
+    /// （包数、分类数、已装体积、数据目录）。左右交替读下来正好是
+    /// 处理器 → 主板 → 内存 → 显卡 → 显示器 → 磁盘 → 声卡 → 网卡。
+    /// 硬件信息页（v1.50：侧栏最上面的固定项，取代原来的「首页」）。
+    ///
+    /// 排布顺序照需求方的截图走：处理器、主板、内存、显卡、显示器、存储、声卡、网卡，
+    /// 每行两张卡、同行等高；最后一张整行宽的是软件库自身信息
+    /// （包数、分类数、apps 目录体积、数据目录）。
     fn home(&mut self, ui: &mut egui::Ui) {
         let hw = self.hw.clone();
         let pal_ = theme::pal(ui);
+        // 已装体积在后台线程算（apps 目录几百 MB、上千个文件，不能卡界面线程）
+        self.poll_apps_stat();
+        if self.apps_rx.is_none() && self.apps_at.is_none_or(|t| t.elapsed().as_secs() > 10) {
+            self.start_apps_stat();
+        }
+        let apps = self.apps_stat;
+
+        // 内存规格要 SMBIOS 才知道：类型 / 频率 / 每根容量
+        let mem_spec = {
+            let total: u64 = hw.modules.iter().map(|m| m.size_mb).sum();
+            let kind = hw
+                .modules
+                .iter()
+                .map(|m| m.kind.as_str())
+                .find(|s| !s.is_empty())
+                .unwrap_or("");
+            let speed = hw.modules.iter().map(|m| m.speed_mhz).max().unwrap_or(0);
+            if total > 0 {
+                let n = hw.modules.len() as u64;
+                let mut s = if n > 1 && total.is_multiple_of(n) {
+                    format!("{n} × {} GB", total / n / 1024)
+                } else {
+                    format!("{} GB", total / 1024)
+                };
+                if !kind.is_empty() {
+                    s.push(' ');
+                    s.push_str(kind);
+                }
+                if speed > 0 {
+                    s.push_str(&format!(" {speed}MHz"));
+                }
+                s
+            } else {
+                String::new()
+            }
+        };
+        // 槽位：主板常把两根都报成 "DIMM 0"，同名就折成 "DIMM 0 × 2"
+        let slots = {
+            let mut names: Vec<String> = Vec::new();
+            for m in &hw.modules {
+                if m.slot.is_empty() || names.contains(&m.slot) {
+                    continue;
+                }
+                names.push(m.slot.clone());
+            }
+            if names.len() == 1 && hw.modules.len() > 1 {
+                format!("{} × {}", names[0], hw.modules.len())
+            } else {
+                names.join(" / ")
+            }
+        };
+        let gpus = dedupe_gpus(&hw.gpus);
+        let board = match (hw.board.vendor.as_str(), hw.board.model.as_str()) {
+            ("", "") => "未取到（SMBIOS 不可用）".to_string(),
+            (v, "") => v.to_string(),
+            ("", m) => m.to_string(),
+            (v, m) => format!("{v} {m}"),
+        };
+        // 三档内容高度：短卡（3 行）/ 中卡（4 行）/ 存储卡（物理盘 + 两列分区）
+        const H_S: f32 = 86.0;
+        const H_M: f32 = 96.0;
+        const H_L: f32 = 205.0;
+
         egui::ScrollArea::vertical()
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.add_space(2.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("硬件信息")
+                            .size(theme::fs(17.0))
+                            .strong()
+                            .color(pal_.text),
+                    );
+                    ui.label(
+                        egui::RichText::new("· 取自注册表 / Win32 API / SMBIOS，不联网")
+                            .size(theme::fs(10.8))
+                            .color(pal_.muted),
+                    );
+                });
                 ui.add_space(4.0);
-                ui.label(
-                    egui::RichText::new("本机概览")
-                        .size(theme::fs(18.0))
-                        .strong()
-                        .color(pal_.text),
-                );
-                ui.label(
-                    egui::RichText::new(
-                        "打开程序默认显示本机软硬件信息；数据仅取自注册表与系统 API，不联网",
-                    )
-                    .size(theme::fs(11.0))
-                    .color(pal_.muted),
-                );
-                ui.add_space(8.0);
 
-                ui.columns(2, |cols| {
-                    hw_card(&mut cols[0], "处理器", 108.0, |ui| {
-                        kv(ui, "型号", &hw.cpu.name);
-                        kv(ui, "逻辑核心", &format!("{} 线程", hw.cpu.logical));
-                        kv(ui, "架构", &hw.os.arch);
-                    });
-                    hw_card(&mut cols[1], "内存", 108.0, |ui| {
-                        kv(
+                // ---- 行1：处理器 | 主板
+                hw_pair(
+                    ui,
+                    ("处理器", H_M, &|ui: &mut egui::Ui| {
+                        kv_row(ui, "型号", &hw.cpu.name);
+                        kv_row(ui, "核心", &format!("{} 线程", hw.cpu.logical));
+                        kv_row(ui, "架构", &hw.os.arch);
+                    }),
+                    ("主板", H_M, &|ui: &mut egui::Ui| {
+                        kv_row(ui, "型号", &board);
+                        if !hw.board.bios.is_empty() {
+                            kv_row(ui, "BIOS", &hw.board.bios);
+                        }
+                        kv_row(ui, "系统", &hw.os.name);
+                        if !hw.os.host.is_empty() || !hw.os.build.is_empty() {
+                            kv_row(
+                                ui,
+                                "主机",
+                                &format!("{} · 内部版本 {}", hw.os.host, hw.os.build),
+                            );
+                        }
+                    }),
+                );
+                ui.add_space(6.0);
+
+                // ---- 行2：内存 | 显卡
+                hw_pair(
+                    ui,
+                    ("内存", H_M, &|ui: &mut egui::Ui| {
+                        kv_row(
                             ui,
                             "容量",
                             &format!(
@@ -6460,96 +6624,209 @@ impl App {
                                 hw.mem.avail_mb as f64 / 1024.0
                             ),
                         );
-                        kv(ui, "占用", &format!("{}%", hw.mem.load_pct));
+                        if !mem_spec.is_empty() {
+                            kv_row(ui, "规格", &mem_spec);
+                        }
+                        if !slots.is_empty() {
+                            kv_row(ui, "槽位", &slots);
+                        }
+                        ui.add_space(4.0);
                         let frac = if hw.mem.total_mb > 0 {
                             (hw.mem.total_mb - hw.mem.avail_mb) as f32 / hw.mem.total_mb as f32
                         } else {
                             0.0
                         };
+                        // 百分比写在条里，省掉条与文字之间那段空档
                         ui.add(
                             egui::ProgressBar::new(frac)
                                 .fill(pal_.accent)
-                                .corner_radius(CornerRadius::same(6))
-                                .desired_height(8.0),
+                                .corner_radius(CornerRadius::same(5))
+                                .desired_width(200.0 * theme::scale())
+                                .desired_height(14.0)
+                                .text(
+                                    egui::RichText::new(format!("占用 {}%", hw.mem.load_pct))
+                                        .size(theme::fs(10.0))
+                                        .color(egui::Color32::WHITE),
+                                ),
+                        );
+                    }),
+                    ("显卡", H_M, &|ui: &mut egui::Ui| {
+                        if gpus.is_empty() {
+                            kv_row(ui, "显卡", "未取到（虚拟 / 远程会话常见）");
+                        } else {
+                            for (i, g) in gpus.iter().enumerate() {
+                                kv_row(ui, &format!("显卡{}", i + 1), g);
+                            }
+                        }
+                    }),
+                );
+                ui.add_space(6.0);
+
+                // ---- 行3：显示器 | 存储
+                hw_pair(
+                    ui,
+                    ("显示器", H_L, &|ui: &mut egui::Ui| {
+                        if hw.monitors.is_empty() {
+                            kv_row(ui, "显示器", "未取到 EDID（远程 / 虚拟会话常见）");
+                        } else {
+                            for m in &hw.monitors {
+                                let name = if m.model.is_empty() || m.model == m.pnp {
+                                    m.pnp.clone()
+                                } else {
+                                    format!("{} {}", m.pnp, m.model)
+                                };
+                                let size = if m.inches > 0.0 {
+                                    format!("（{:.1} 英寸）", m.inches)
+                                } else {
+                                    String::new()
+                                };
+                                kv_row(ui, "屏幕", &format!("{name}{size}"));
+                            }
+                        }
+                    }),
+                    ("存储", H_L, &|ui: &mut egui::Ui| {
+                        if hw.phys.is_empty() {
+                            kv_row(ui, "物理盘", "未取到");
+                        } else {
+                            for d in &hw.phys {
+                                kv_row(ui, "物理盘", &format!("{}  {:.0} GB", d.name, d.gb));
+                            }
+                        }
+                        if !hw.disks.is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new("分区容量（空闲/总量）")
+                                    .size(theme::fs(10.4))
+                                    .color(pal_.muted),
+                            );
+                            ui.add_space(1.0);
+                            // 两列摆开，6 个分区由 6 行压到 3 行
+                            ui.columns(2, |cc| {
+                                for (i, d) in hw.disks.iter().enumerate() {
+                                    disk_row(&mut cc[i % 2], d.letter, d.free_gb, d.total_gb);
+                                }
+                            });
+                        }
+                    }),
+                );
+                ui.add_space(6.0);
+
+                // ---- 行4：声卡 | 网卡
+                hw_pair(
+                    ui,
+                    ("声卡", H_S, &|ui: &mut egui::Ui| {
+                        if hw.sound.is_empty() {
+                            kv_row(ui, "声卡", "未取到音频设备");
+                        } else {
+                            for s in &hw.sound {
+                                kv_row(ui, "设备", s);
+                            }
+                        }
+                    }),
+                    ("网卡", H_S, &|ui: &mut egui::Ui| {
+                        if hw.net.is_empty() {
+                            kv_row(ui, "网卡", "未取到网络适配器");
+                        } else {
+                            for n in &hw.net {
+                                kv_row(ui, "设备", n);
+                            }
+                        }
+                    }),
+                );
+                ui.add_space(6.0);
+
+                // ---- 整行宽：软件库自身的信息（含 apps 目录体积统计）
+                hw_card(ui, "软件库", 0.0, |ui| {
+                    ui.horizontal_top(|ui| {
+                        let half = (ui.available_width() - 16.0) / 2.0;
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(half, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(half);
+                                kv_row(
+                                    ui,
+                                    "软件包",
+                                    &format!(
+                                        "{} 个 · {} 个分类",
+                                        self.catalog.packages.len(),
+                                        self.catalog.categories.len()
+                                    ),
+                                );
+                                let vol = match apps {
+                                    Some((bytes, files)) => {
+                                        format!("{}（{} 个文件）", fmt_size(bytes), files)
+                                    }
+                                    None => "统计中…".to_string(),
+                                };
+                                kv_row(ui, "已装体积", &vol);
+                            },
+                        );
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(half, 0.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                ui.set_width(half);
+                                kv_row(ui, "数据目录", &self.root.display().to_string());
+                                kv_row(
+                                    ui,
+                                    "清单状态",
+                                    match self.origin {
+                                        Origin::Local => "本地清单 data/catalog.json",
+                                        Origin::SourcePreview => "源预览（尚未落地到本地）",
+                                        Origin::Bench(_) => "基线压测",
+                                        Origin::Empty => "空清单",
+                                    },
+                                );
+                            },
                         );
                     });
                 });
-                ui.add_space(8.0);
 
-                ui.columns(2, |cols| {
-                    hw_card(&mut cols[0], "显卡", 118.0, |ui| {
-                        if hw.gpus.is_empty() {
-                            kv(ui, "显卡", "未取到（可能为虚拟/远程会话）");
-                        } else {
-                            for (i, g) in hw.gpus.iter().enumerate() {
-                                kv(ui, &format!("显卡 {}", i + 1), g);
-                            }
-                        }
-                    });
-                    hw_card(&mut cols[1], "操作系统", 118.0, |ui| {
-                        kv(ui, "系统", &hw.os.name);
-                        kv(ui, "内部版本", &hw.os.build);
-                        kv(ui, "计算机名", &hw.os.host);
-                    });
-                });
-                ui.add_space(8.0);
-
-                hw_card(ui, "磁盘", 0.0, |ui| {
-                    if hw.disks.is_empty() {
-                        kv(ui, "磁盘", "未取到卷信息");
-                    }
-                    for d in &hw.disks {
-                        ui.horizontal(|ui| {
-                            ui.add_sized(
-                                [26.0, 16.0],
-                                egui::Label::new(
-                                    egui::RichText::new(format!("{}:", d.letter))
-                                        .strong()
-                                        .monospace(),
-                                ),
-                            );
-                            ui.add_sized(
-                                [172.0, 16.0],
-                                egui::Label::new(format!(
-                                    "{:.1} GB 可用 / {:.1} GB",
-                                    d.free_gb, d.total_gb
-                                )),
-                            );
-                            let frac = if d.total_gb > 0.0 {
-                                (1.0 - d.free_gb / d.total_gb) as f32
-                            } else {
-                                0.0
-                            };
-                            ui.add(
-                                egui::ProgressBar::new(frac)
-                                    .fill(pal_.accent)
-                                    .corner_radius(CornerRadius::same(5))
-                                    .desired_width(240.0)
-                                    .desired_height(8.0),
-                            );
-                        });
-                    }
-                });
-                ui.add_space(8.0);
-
-                hw_card(ui, "软件库", 0.0, |ui| {
-                    kv(ui, "软件包", &format!("{} 个", self.catalog.packages.len()));
-                    kv(ui, "分类", &format!("{} 个", self.catalog.categories.len()));
-                    kv(ui, "数据目录", &self.root.display().to_string());
-                    kv(
-                        ui,
-                        "清单状态",
-                        match self.origin {
-                            Origin::Local => "本地清单 data/catalog.json",
-                            Origin::SourcePreview => "源预览 appsource.json（尚未落地到本地）",
-                            Origin::Bench(_) => "基线压测",
-                            Origin::Empty => "空清单",
-                        },
-                    );
-                });
-
-                ui.add_space(20.0);
+                ui.add_space(16.0);
             });
+    }
+
+    /// 后台统计 `apps/` 的总字节与文件数（不阻塞界面）
+    fn start_apps_stat(&mut self) {
+        let dir = self.root.join("apps");
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.apps_rx = Some(rx);
+        std::thread::spawn(move || {
+            fn walk(dir: &std::path::Path, bytes: &mut u64, files: &mut u64) {
+                let Ok(rd) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for e in rd.flatten() {
+                    let Ok(md) = e.metadata() else { continue };
+                    if md.is_dir() {
+                        walk(&e.path(), bytes, files);
+                    } else {
+                        *bytes += md.len();
+                        *files += 1;
+                    }
+                }
+            }
+            let (mut b, mut f) = (0u64, 0u64);
+            walk(&dir, &mut b, &mut f);
+            let _ = tx.send((b, f));
+        });
+    }
+
+    /// 收后台体积统计的结果
+    fn poll_apps_stat(&mut self) {
+        let Some(rx) = &self.apps_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(v) => {
+                self.apps_stat = Some(v);
+                self.apps_at = Some(Instant::now());
+                self.apps_rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.apps_rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
     }
 
     // ------------------------------------------------------------ 软件库
@@ -11211,35 +11488,6 @@ fn brand_badge(ui: &mut egui::Ui, p: theme::Palette) {
     );
 }
 
-/// 顶栏页签：选中 = 浅绿底 + 绿字胶囊；未选 = 灰字，悬停才出底
-fn pill_tab(ui: &mut egui::Ui, p: theme::Palette, label: &str, selected: bool) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::proportional(theme::fs(13.0)),
-        p.text,
-    );
-    let size = egui::vec2(galley.size().x + 24.0, galley.size().y.max(15.0) + 12.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if ui.is_rect_visible(rect) {
-        if selected {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(14), p.accent_weak);
-        } else if resp.hovered() {
-            ui.painter()
-                .rect_filled(rect, CornerRadius::same(14), p.hover);
-        }
-        let color = if selected { p.accent_dark } else { p.text2 };
-        ui.painter().text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(theme::fs(13.0)),
-            color,
-        );
-    }
-    resp
-}
-
 #[derive(Clone, Copy)]
 enum Glyph {
     Refresh,
@@ -11953,13 +12201,14 @@ fn group_label(ui: &mut egui::Ui, p: theme::Palette, text: &str) {
     ui.add_space(2.0);
 }
 
-/// 侧栏一项：图标 + 名称 + 右侧计数；选中是浅绿胶囊 + 绿字
+/// 侧栏一项：图标 + 名称 + 右侧计数；选中是浅绿胶囊 + 绿字。
+/// `count = None` 表示这一项不带数字（如「硬件信息」）。
 fn side_item(
     ui: &mut egui::Ui,
     p: theme::Palette,
     kind: &str,
     label: &str,
-    count: usize,
+    count: Option<usize>,
     selected: bool,
     // 可更新的包数（0 = 不显示角标）
     badge: usize,
@@ -11994,13 +12243,15 @@ fn side_item(
         } else {
             rect.right() - 8.0 * s
         };
-        ui.painter().text(
-            egui::pos2(cnt_right, rect.center().y),
-            Align2::RIGHT_CENTER,
-            count.to_string(),
-            FontId::proportional(theme::fs(10.5)),
-            if selected { p.accent_dark } else { p.muted },
-        );
+        if let Some(n) = count {
+            ui.painter().text(
+                egui::pos2(cnt_right, rect.center().y),
+                Align2::RIGHT_CENTER,
+                n.to_string(),
+                FontId::proportional(theme::fs(10.5)),
+                if selected { p.accent_dark } else { p.muted },
+            );
+        }
         if badge > 0 {
             // 实心上三角 + 数字，绿底浅色语义与"有新版本"一致
             let tri = 4.0 * s;
@@ -12048,6 +12299,26 @@ fn cat_glyph(painter: &egui::Painter, r: Rect, kind: &str, c: Color32) {
             painter.circle_stroke(r.center(), r.width() * 0.46, st);
             painter.line_segment([r.center(), p(0.5, 0.24)], st);
             painter.line_segment([r.center(), p(0.72, 0.58)], st);
+        }
+        "~hw" => {
+            // 芯片：方框 + 四边引脚 + 中间小方块
+            painter.rect_stroke(
+                Rect::from_min_max(p(0.18, 0.18), p(0.82, 0.82)),
+                rr,
+                st,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_filled(
+                Rect::from_min_max(p(0.38, 0.38), p(0.62, 0.62)),
+                CornerRadius::same(1),
+                c,
+            );
+            for k in [0.32f32, 0.5, 0.68] {
+                painter.line_segment([p(k, 0.0), p(k, 0.18)], st);
+                painter.line_segment([p(k, 0.82), p(k, 1.0)], st);
+                painter.line_segment([p(0.0, k), p(0.18, k)], st);
+                painter.line_segment([p(0.82, k), p(1.0, k)], st);
+            }
         }
         "all" => {
             // 四宫格
@@ -12246,24 +12517,121 @@ fn hw_card(ui: &mut egui::Ui, title: &str, min_h: f32, body: impl FnOnce(&mut eg
     });
 }
 
-/// 键值一行
-fn kv(ui: &mut egui::Ui, key: &str, val: &str) {
+/// v1.50：`hw_pair` 的一栏——标题、内容高度、内容闭包
+type HwCard<'a> = (&'a str, f32, &'a dyn Fn(&mut egui::Ui));
+
+/// v1.50：硬件信息页的一行两卡。两卡等宽、共用同一个内容高度，
+/// 否则左右两列各行行数不一样时会一路错位成锯齿。
+fn hw_pair(ui: &mut egui::Ui, l: HwCard, r: HwCard) {
+    let gap = 8.0;
+    let w = ((ui.available_width() - gap) / 2.0).max(160.0);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+        for (title, h, body) in [l, r] {
+            ui.allocate_ui_with_layout(
+                Vec2::new(w, 0.0),
+                egui::Layout::top_down(egui::Align::Min),
+                |ui| {
+                    ui.set_width(w);
+                    hw_card(ui, title, h, |ui| body(ui));
+                },
+            );
+        }
+    });
+}
+
+/// v1.50：一条分区容量（盘符 + 空闲/总量 + 占用条）。分区多，两个挤一行。
+fn disk_row(ui: &mut egui::Ui, letter: char, free_gb: f64, total_gb: f64) {
     let p = theme::pal(ui);
-    ui.horizontal_wrapped(|ui| {
-        ui.spacing_mut().item_spacing = Vec2::new(1.0, 1.0);
-        // 行高压到 18：默认 26 会让"型号/核心/架构"三行散得像三段
-        ui.spacing_mut().interact_size.y = 18.0;
-        ui.label(
-            egui::RichText::new(key)
-                .size(theme::fs(11.5))
-                .color(p.muted),
+    let s = theme::scale();
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+        ui.add_sized(
+            [16.0 * s, 16.0],
+            egui::Label::new(
+                egui::RichText::new(format!("{letter}:"))
+                    .size(theme::fs(11.0))
+                    .strong()
+                    .monospace()
+                    .color(p.text2),
+            ),
         );
-        ui.label(
-            egui::RichText::new(format!("：{val}"))
-                .size(theme::fs(12.5))
-                .color(p.text),
+        ui.add_sized(
+            [98.0 * s, 16.0],
+            egui::Label::new(
+                egui::RichText::new(format!("{free_gb:.0}/{total_gb:.0} GB"))
+                    .size(theme::fs(10.6))
+                    .color(p.muted),
+            ),
+        );
+        let bw = (ui.available_width() - 2.0).clamp(16.0, 96.0);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(bw, 6.0), egui::Sense::hover());
+        let painter = ui.painter();
+        painter.rect_filled(rect, 3.0, p.line);
+        let frac = if total_gb > 0.0 {
+            (1.0 - free_gb / total_gb) as f32
+        } else {
+            0.0
+        };
+        if frac > 0.0 {
+            let mut fg = rect;
+            fg.set_width((rect.width() * frac).max(3.0));
+            painter.rect_filled(fg, 3.0, p.accent);
+        }
+    });
+}
+
+/// v1.50：硬件信息页专用的键值行。左边标签定宽（56×scale），右边值自己换行，
+/// 不会被长串（主板型号、物理盘名）顶到下一行错位——`kv()` 用的是
+/// `horizontal_wrapped`，长值一换行就与标签分家，两列布局里特别难看。
+fn kv_row(ui: &mut egui::Ui, key: &str, val: &str) {
+    let p = theme::pal(ui);
+    ui.horizontal_top(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+        ui.add_sized(
+            [56.0 * theme::scale(), 17.0],
+            egui::Label::new(
+                egui::RichText::new(key)
+                    .size(theme::fs(11.2))
+                    .color(p.muted),
+            ),
+        );
+        ui.add(
+            egui::Label::new(egui::RichText::new(val).size(theme::fs(12.2)).color(p.text)).wrap(),
         );
     });
+}
+
+/// v1.50：显卡名去重。同一块 GPU 常被两条驱动各报一次
+/// （实测 `AMD Radeon(TM) Graphics` 与 `AMD Radeon 780M Graphics`），
+/// 词集是另一条子集的就丢掉——`AMD`/`Radeon`/`Graphics` 都在长名字里，
+/// 短名字没有独有信息，留着只会让人以为插了两块卡。
+fn dedupe_gpus(list: &[String]) -> Vec<String> {
+    fn words(s: &str) -> Vec<String> {
+        s.replace("(TM)", " ")
+            .replace("(R)", " ")
+            .split_whitespace()
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    }
+    let mut out: Vec<String> = Vec::new();
+    // 先按"词多的优先"排，这样 780M 这种带型号的留下、笼统的通用名被丢
+    let mut cand: Vec<&String> = list.iter().collect();
+    cand.sort_by_key(|s| std::cmp::Reverse(words(s).len()));
+    for s in cand {
+        let ws = words(s);
+        if ws.is_empty() {
+            continue;
+        }
+        let dup = out.iter().any(|o| {
+            let ow = words(o);
+            ws.iter().all(|w| ow.contains(w)) || ow.iter().all(|w| ws.contains(w))
+        });
+        if !dup {
+            out.push(s.clone());
+        }
+    }
+    out
 }
 
 /// FR-08.8：批量勾选圈。画在卡片右上角，未选是空心白圈，选中是绿底白勾。
@@ -12336,6 +12704,9 @@ enum EmptyHint {
 /// 分类 id 由 `model::slug` 生成，不可能以 `~` 开头，故用前缀区分"这不是分类"。
 const VIEW_FAV: &str = "~fav";
 const VIEW_RECENT: &str = "~recent";
+/// v1.50：硬件信息页（原「首页」）。挂在侧栏最上面的固定项，同样用 `~` 前缀，
+/// 这样 `cat` 仍然是"当前看的是哪一屏"的唯一事实来源，不用再多一个 page 状态。
+const VIEW_HW: &str = "~hw";
 
 /// 条目级更新策略（缺省跟随全局）
 fn policy_of(p: &Package) -> &str {
