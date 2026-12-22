@@ -6307,13 +6307,12 @@ impl App {
                         p.accent_dark
                     },
                 );
-                let typed = ui
-                    .add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("查询：名称 / 标签 / 拼音 / 简介")
-                            .desired_width(252.0),
-                    )
-                    .changed();
+                let typed = te_field(ui, &mut self.search, None, |b| {
+                    egui::TextEdit::singleline(b)
+                        .hint_text("查询：名称 / 标签 / 拼音 / 简介")
+                        .desired_width(252.0)
+                })
+                .changed();
                 if typed {
                     self.sel = None;
                     self.rebuild();
@@ -7968,10 +7967,9 @@ impl App {
                                 .size(theme::fs(12.0))
                                 .color(p.muted),
                         );
-                        let r = ui.add_sized(
-                            [ui.available_width(), row_h],
-                            egui::TextEdit::singleline(&mut ce.name).hint_text("例如：系统工具"),
-                        );
+                        let r = te_full(ui, &mut ce.name, row_h, 0.0, |b| {
+                            egui::TextEdit::singleline(b).hint_text("例如：系统工具")
+                        });
                         if !ce.err.is_empty() && !ok && r.has_focus() {
                             ce.err.clear();
                         }
@@ -7983,11 +7981,10 @@ impl App {
                                     .size(theme::fs(12.0))
                                     .color(p.muted),
                             );
-                            ui.add_sized(
-                                [ui.available_width(), row_h],
-                                egui::TextEdit::singleline(&mut ce.dir)
-                                    .hint_text("留空则按名称自动生成，如 12-wangluo"),
-                            );
+                            te_full(ui, &mut ce.dir, row_h, 0.0, |b| {
+                                egui::TextEdit::singleline(b)
+                                    .hint_text("留空则按名称自动生成，如 12-wangluo")
+                            });
                             ui.add_space(2.0);
                             ui.label(
                                 egui::RichText::new(
@@ -8256,11 +8253,10 @@ impl App {
                                     ui.add_space(3.0);
                                     ui.horizontal(|ui| {
                                         let btn_w = 76.0 * s;
-                                        let r = ui.add_sized(
-                                            [ui.available_width() - btn_w - 12.0, row_h],
-                                            egui::TextEdit::singleline(&mut ed.gh_url)
-                                                .hint_text("https://github.com/owner/repo"),
-                                        );
+                                        let r = te_full(ui, &mut ed.gh_url, row_h, btn_w + 12.0, |b| {
+                                            egui::TextEdit::singleline(b)
+                                                .hint_text("https://github.com/owner/repo")
+                                        });
                                         let enter = r.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
                                         let go = ui
@@ -8300,10 +8296,9 @@ impl App {
                                         .size(theme::fs(12.0))
                                         .color(p.muted),
                                 );
-                                ui.add_sized(
-                                    [ui.available_width(), row_h],
-                                    egui::TextEdit::singleline(buf).hint_text(hint),
-                                );
+                                te_full(ui, buf, row_h, 0.0, |b| {
+                                    egui::TextEdit::singleline(b).hint_text(hint)
+                                });
                                 ui.add_space(4.0);
                             };
 
@@ -8338,10 +8333,13 @@ impl App {
                                                 .size(theme::fs(12.0))
                                                 .color(p.muted),
                                         );
-                                        ui.add_sized(
-                                            [140.0 * s, row_h],
-                                            egui::TextEdit::singleline(&mut ed.ver)
-                                                .hint_text("如 1.4.2"),
+                                        te_field(
+                                            ui,
+                                            &mut ed.ver,
+                                            Some(egui::vec2(140.0 * s, row_h)),
+                                            |b| {
+                                                egui::TextEdit::singleline(b).hint_text("如 1.4.2")
+                                            },
                                         );
                                     });
                                     ui.add_space(8.0);
@@ -8351,11 +8349,9 @@ impl App {
                                                 .size(theme::fs(12.0))
                                                 .color(p.muted),
                                         );
-                                        ui.add_sized(
-                                            [ui.available_width(), row_h],
-                                            egui::TextEdit::singleline(&mut ed.tags)
-                                                .hint_text("绿化, 便携"),
-                                        );
+                                        te_full(ui, &mut ed.tags, row_h, 0.0, |b| {
+                                            egui::TextEdit::singleline(b).hint_text("绿化, 便携")
+                                        });
                                     });
                                 });
                                 ui.add_space(6.0);
@@ -8364,12 +8360,11 @@ impl App {
                                         .size(theme::fs(12.0))
                                         .color(p.muted),
                                 );
-                                ui.add_sized(
-                                    [ui.available_width(), 84.0 * s],
-                                    egui::TextEdit::multiline(&mut ed.desc)
+                                te_full(ui, &mut ed.desc, 84.0 * s, 0.0, |b| {
+                                    egui::TextEdit::multiline(b)
                                         .hint_text("一两句话说清它做什么（详情面板的 L1）")
-                                        .desired_rows(3),
-                                );
+                                        .desired_rows(3)
+                                });
                                 ui.add_space(8.0);
 
                                 // ---------------- 引用模式（FR-04.6）
@@ -8387,11 +8382,10 @@ impl App {
                                             .size(theme::fs(12.0))
                                             .color(p.muted),
                                     );
-                                    let r = ui.add_sized(
-                                        [ui.available_width(), row_h],
-                                        egui::TextEdit::singleline(&mut ed.ref_path)
-                                            .hint_text("例如 D:\\Tools\\SomeApp"),
-                                    );
+                                    let r = te_full(ui, &mut ed.ref_path, row_h, 0.0, |b| {
+                                        egui::TextEdit::singleline(b)
+                                            .hint_text("例如 D:\\Tools\\SomeApp")
+                                    });
                                     // 手填目录时顺手把程序 exe 折算成相对路径，免得两处对不上
                                     if r.lost_focus()
                                         && !ed.ref_path.trim().is_empty()
@@ -8543,20 +8537,17 @@ impl App {
                                         ui.set_width(ui.available_width());
                                         ui.horizontal(|ui| {
                                             ui.label(small("名称"));
-                                            ui.add_sized(
-                                                [ui.available_width(), 24.0 * s],
-                                                egui::TextEdit::singleline(&mut d.name)
-                                                    .hint_text("显示名"),
-                                            );
+                                            te_full(ui, &mut d.name, 24.0 * s, 0.0, |b| {
+                                                egui::TextEdit::singleline(b).hint_text("显示名")
+                                            });
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label(small("exe "));
                                             let bw = 64.0 * s;
-                                            ui.add_sized(
-                                                [ui.available_width() - bw - 6.0, 24.0 * s],
-                                                egui::TextEdit::singleline(&mut d.exe)
-                                                    .hint_text("相对包目录，如 Arke.exe"),
-                                            );
+                                            te_full(ui, &mut d.exe, 24.0 * s, bw + 6.0, |b| {
+                                                egui::TextEdit::singleline(b)
+                                                    .hint_text("相对包目录，如 Arke.exe")
+                                            });
                                             if ui
                                                 .add_sized(
                                                     [bw, 24.0 * s],
@@ -8570,19 +8561,17 @@ impl App {
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label(small("参数"));
-                                            ui.add_sized(
-                                                [ui.available_width(), 24.0 * s],
-                                                egui::TextEdit::singleline(&mut d.args)
-                                                    .hint_text("可空；含空格用双引号"),
-                                            );
+                                            te_full(ui, &mut d.args, 24.0 * s, 0.0, |b| {
+                                                egui::TextEdit::singleline(b)
+                                                    .hint_text("可空；含空格用双引号")
+                                            });
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label(small("目录"));
-                                            ui.add_sized(
-                                                [ui.available_width(), 24.0 * s],
-                                                egui::TextEdit::singleline(&mut d.workdir)
-                                                    .hint_text("可空；相对包目录或绝对路径"),
-                                            );
+                                            te_full(ui, &mut d.workdir, 24.0 * s, 0.0, |b| {
+                                                egui::TextEdit::singleline(b)
+                                                    .hint_text("可空；相对包目录或绝对路径")
+                                            });
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label(small("来源"));
@@ -8609,19 +8598,17 @@ impl App {
                                                     }
                                                 });
                                             if d.src_type == "github" {
-                                                ui.add_sized(
-                                                    [ui.available_width(), 24.0 * s],
-                                                    egui::TextEdit::singleline(&mut d.src_repo)
-                                                        .hint_text("owner/name"),
-                                                );
+                                                te_full(ui, &mut d.src_repo, 24.0 * s, 0.0, |b| {
+                                                    egui::TextEdit::singleline(b)
+                                                        .hint_text("owner/name")
+                                                });
                                             } else if d.src_type == "manual"
                                                 || d.src_type == "none"
                                             {
-                                                ui.add_sized(
-                                                    [ui.available_width(), 24.0 * s],
-                                                    egui::TextEdit::singleline(&mut d.src_note)
-                                                        .hint_text("来源说明（必填）"),
-                                                );
+                                                te_full(ui, &mut d.src_note, 24.0 * s, 0.0, |b| {
+                                                    egui::TextEdit::singleline(b)
+                                                        .hint_text("来源说明（必填）")
+                                                });
                                             }
                                         });
                                         ui.horizontal(|ui| {
@@ -8677,11 +8664,10 @@ impl App {
                                     );
                                     ui.horizontal(|ui| {
                                         let bw = 86.0 * s;
-                                        ui.add_sized(
-                                            [ui.available_width() - bw - 8.0, row_h],
-                                            egui::TextEdit::singleline(&mut ed.exe)
-                                                .hint_text("留空则建空包，稍后拖入 exe"),
-                                        );
+                                        te_full(ui, &mut ed.exe, row_h, bw + 8.0, |b| {
+                                            egui::TextEdit::singleline(b)
+                                                .hint_text("留空则建空包，稍后拖入 exe")
+                                        });
                                         ui.add_space(4.0);
                                         if ui
                                             .add_sized([bw, row_h], egui::Button::new("浏览…"))
@@ -10813,10 +10799,14 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label("获取软件源方式");
                         for m in [SourceMode::Network, SourceMode::Local] {
-                            if ui
-                                .radio(self.prefs.source_mode == m, m.label())
-                                .on_hover_text(m.hint())
-                                .clicked()
+                            if toggle_chip(
+                                ui,
+                                self.prefs.source_mode == m,
+                                m.label(),
+                                true,
+                                m.hint(),
+                            )
+                            .clicked()
                             {
                                 self.prefs.source_mode = m;
                                 self.src_msg = None;
@@ -10845,15 +10835,17 @@ impl App {
                         let busy = self.verify_rx.is_some();
                         // 独占一整行：源地址通常很长，挤在按钮旁边只会看到 "https://api.github.com/…"
                         if ui
-                            .add_enabled(
-                                !busy,
-                                egui::TextEdit::singleline(&mut self.src_draft)
-                                    .desired_width(f32::INFINITY)
-                                    // 输入框保持"浅灰底"：本面板按钮已被统一染成浅绿底，
-                                    // 两者同色就分不清哪儿是按钮、哪儿是输入框（实测确实糊成一片）
-                                    .background_color(p.inner)
-                                    .hint_text(crate::source::DEFAULT_URL),
-                            )
+                            .add_enabled_ui(!busy, |ui| {
+                                text_field(
+                                    ui,
+                                    &mut self.src_draft,
+                                    true,
+                                    f32::INFINITY,
+                                    1,
+                                    crate::source::DEFAULT_URL,
+                                )
+                            })
+                            .inner
                             .on_hover_text(
                                 "留空 = 用本项目的软件源清单（本程序自己的 appsource.json）；\n填自己的地址后必须点下面「验证并保存」，不合格不会保存",
                             )
@@ -11027,10 +11019,14 @@ impl App {
                         crate::settings::UpdateMode::Auto,
                         crate::settings::UpdateMode::Manual,
                     ] {
-                        if ui
-                            .radio(self.prefs.update_mode == m, m.label())
-                            .on_hover_text(m.hint())
-                            .clicked()
+                        if toggle_chip(
+                            ui,
+                            self.prefs.update_mode == m,
+                            m.label(),
+                            true,
+                            m.hint(),
+                        )
+                        .clicked()
                         {
                             self.prefs.update_mode = m;
                             changed = true;
@@ -11044,11 +11040,16 @@ impl App {
                 );
                 ui.add_space(6.0);
 
-                if ui
-                    .checkbox(&mut self.prefs.check_on_start, "启动时检查更新")
-                    .on_hover_text("关闭后只能在设置里点「检查软件源清单」手动触发")
-                    .changed()
+                if toggle_chip(
+                    ui,
+                    self.prefs.check_on_start,
+                    "启动时检查更新",
+                    false,
+                    "关闭后只能在设置里点「检查软件源清单」手动触发",
+                )
+                .clicked()
                 {
+                    self.prefs.check_on_start = !self.prefs.check_on_start;
                     changed = true;
                 }
 
@@ -11095,15 +11096,18 @@ impl App {
 
                 // v1.47：保留旧版本（全局默认）。单个包可在新建/编辑软件包里单独决定
                 ui.add_space(6.0);
-                if ui
-                    .checkbox(&mut self.prefs.keep_old, "更新时保留旧版本（全局默认）")
-                    .on_hover_text(
-                        "勾上：替换前把旧文件复制到 包目录\\.versions\\<时间戳>\\，只留最近 1 份。\n\
-                         不勾：更新成功后删掉本次备份，磁盘只留新版本。\n\
-                         单个软件包可在「编辑软件包」里单独设置，优先于这里。",
-                    )
-                    .changed()
+                if toggle_chip(
+                    ui,
+                    self.prefs.keep_old,
+                    "更新时保留旧版本（全局默认）",
+                    false,
+                    "勾上：替换前把旧文件复制到 包目录\\.versions\\<时间戳>\\，只留最近 1 份。\n\
+                     不勾：更新成功后删掉本次备份，磁盘只留新版本。\n\
+                     单个软件包可在「编辑软件包」里单独设置，优先于这里。",
+                )
+                .clicked()
                 {
+                    self.prefs.keep_old = !self.prefs.keep_old;
                     changed = true;
                 }
                 ui.add(
@@ -11121,18 +11125,18 @@ impl App {
                 ui.add_space(6.0);
                 ui.label("下载镜像（每行一个，{url} 为原始地址）");
                 let mut mtext = self.prefs.mirrors.join("\n");
-                if ui
-                    .add(
-                        egui::TextEdit::multiline(&mut mtext)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .background_color(theme::pal(ui).inner)
-                            .hint_text("https://ghfast.top/{url}"),
-                    )
-                    .on_hover_text(
-                        "只对公开 GitHub 资产生效，按顺序尝试、全失败再回落直连；留空 = 纯直连。带凭据的私有资产不走镜像",
-                    )
-                    .changed()
+                if text_field(
+                    ui,
+                    &mut mtext,
+                    false,
+                    f32::INFINITY,
+                    2,
+                    "https://ghfast.top/{url}",
+                )
+                .on_hover_text(
+                    "只对公开 GitHub 资产生效，按顺序尝试、全失败再回落直连；留空 = 纯直连。带凭据的私有资产不走镜像",
+                )
+                .changed()
                 {
                     self.prefs.mirrors = mtext
                         .lines()
@@ -11151,18 +11155,18 @@ impl App {
                 ui.add_space(6.0);
                 ui.label("附加源（每行一个 URL，主源优先）");
                 let mut stext = self.prefs.extra_sources.join("\n");
-                if ui
-                    .add(
-                        egui::TextEdit::multiline(&mut stext)
-                            .desired_rows(2)
-                            .desired_width(f32::INFINITY)
-                            .background_color(theme::pal(ui).inner)
-                            .hint_text("https://example.com/appsource.json"),
-                    )
-                    .on_hover_text(
-                        "朋友分享的 appsource.json 或 raw 地址，按顺序在主源之后拉取；同 id 一律主源胜出，附加源只补主源没有的包。某条拉取失败只跳过它，不影响其它源",
-                    )
-                    .changed()
+                if text_field(
+                    ui,
+                    &mut stext,
+                    false,
+                    f32::INFINITY,
+                    2,
+                    "https://example.com/appsource.json",
+                )
+                .on_hover_text(
+                    "朋友分享的 appsource.json 或 raw 地址，按顺序在主源之后拉取；同 id 一律主源胜出，附加源只补主源没有的包。某条拉取失败只跳过它，不影响其它源",
+                )
+                .changed()
                 {
                     self.prefs.extra_sources = stext
                         .lines()
@@ -11239,16 +11243,11 @@ impl App {
 
                 theme::section_sep(ui, theme::pal(ui));
 
-                // ---- 数据（FR-09.1）：清单导出
+                // ---- 数据（FR-09.1）
+                // v1.54c：原来的「导出清单 JSON」删掉了——它和软件源区的
+                // 「导出当前清单为软件源…」写的是同一个 root\appsource.json，功能完全重复
                 theme::section_title(ui, "数据");
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("导出清单 JSON")
-                        .on_hover_text("把当前清单写成与 appsource.json 同构的文件，放在程序目录的 export\\ 下")
-                        .clicked()
-                    {
-                        self.export_catalog();
-                    }
                     // v1.52 迁移：两个方向都能走——从云端拉（默认源）或从本地文件导入。
                     if ui
                         .button("拉取清单")
@@ -11403,7 +11402,8 @@ impl App {
                 );
                 ui.add_space(4.0);
                 let mut dark = ui.visuals().dark_mode;
-                if ui.checkbox(&mut dark, "深色主题").changed() {
+                if toggle_chip(ui, dark, "深色主题", false, "").clicked() {
+                    dark = !dark;
                     ctx.set_theme(if dark {
                         egui::ThemePreference::Dark
                     } else {
@@ -11415,7 +11415,8 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("默认视图");
                     for v in View::ALL {
-                        if ui.selectable_label(self.prefs.view == v, v.label()).clicked() {
+                        // v1.54c：和上面单选项统一成绿胶囊，别再一半胶囊一半灰标签
+                        if toggle_chip(ui, self.prefs.view == v, v.label(), true, "").clicked() {
                             self.prefs.view = v;
                             changed = true;
                         }
@@ -11426,10 +11427,7 @@ impl App {
                     ui.label("大图标尺寸")
                         .on_hover_text("只影响「大图标」视图；主界面不再显示这组按钮");
                     for (px, name) in [(64u32, "大 64"), (48, "中 48"), (32, "小 32")] {
-                        if ui
-                            .selectable_label(self.prefs.icon_size == px, name)
-                            .clicked()
-                        {
+                        if toggle_chip(ui, self.prefs.icon_size == px, name, true, "").clicked() {
                             self.prefs.icon_size = px;
                             changed = true;
                         }
@@ -11439,40 +11437,54 @@ impl App {
                 theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 展开模式（FR-05.24）
-                if ui
-                    .checkbox(&mut self.prefs.expand_programs, "展开模式")
-                    .on_hover_text(
-                        "开启后「大图标」视图把包里的每个程序平铺成独立图标，双击直接启动那个程序",
-                    )
-                    .changed()
+                if toggle_chip(
+                    ui,
+                    self.prefs.expand_programs,
+                    "展开模式",
+                    false,
+                    "开启后「大图标」视图把包里的每个程序平铺成独立图标，双击直接启动那个程序",
+                )
+                .clicked()
                 {
+                    self.prefs.expand_programs = !self.prefs.expand_programs;
                     changed = true;
                 }
-                if ui
-                    .checkbox(&mut self.prefs.minimize_on_start, "启动后最小化")
-                    .on_hover_text(
-                        "勾上后本程序启动即收进任务栏，方便它自己再去启动别的工具（不常驻托盘，点任务栏图标恢复）",
-                    )
-                    .changed()
+                if toggle_chip(
+                    ui,
+                    self.prefs.minimize_on_start,
+                    "启动后最小化",
+                    false,
+                    "勾上后本程序启动即收进任务栏，方便它自己再去启动别的工具（不常驻托盘，点任务栏图标恢复）",
+                )
+                .clicked()
                 {
+                    self.prefs.minimize_on_start = !self.prefs.minimize_on_start;
                     changed = true;
                 }
                 // v1.34 托盘常驻
-                if ui
-                    .checkbox(&mut self.prefs.tray_icon, "显示托盘图标")
-                    .on_hover_text("通知区显示一个图标：左键点它把窗口叫回来，右键出「显示 / 隐藏 / 退出」菜单")
-                    .changed()
+                if toggle_chip(
+                    ui,
+                    self.prefs.tray_icon,
+                    "显示托盘图标",
+                    false,
+                    "通知区显示一个图标：左键点它把窗口叫回来，右键出「显示 / 隐藏 / 退出」菜单",
+                )
+                .clicked()
                 {
+                    self.prefs.tray_icon = !self.prefs.tray_icon;
                     changed = true;
                     apply_tray = true;
                 }
-                if ui
-                    .checkbox(&mut self.prefs.tray_on_close, "关闭时收进托盘")
-                    .on_hover_text(
-                        "勾上后点窗口的 × 不退出，只隐藏；真正退出要在托盘图标右键菜单里选「退出」（或先取消本项）",
-                    )
-                    .changed()
+                if toggle_chip(
+                    ui,
+                    self.prefs.tray_on_close,
+                    "关闭时收进托盘",
+                    false,
+                    "勾上后点窗口的 × 不退出，只隐藏；真正退出要在托盘图标右键菜单里选「退出」（或先取消本项）",
+                )
+                .clicked()
                 {
+                    self.prefs.tray_on_close = !self.prefs.tray_on_close;
                     changed = true;
                 }
 
@@ -11669,11 +11681,11 @@ impl App {
                         ui.add_space(4.0);
 
                         ui.horizontal(|ui| {
-                            let r = ui.add(
-                                egui::TextEdit::singleline(&mut panel.path)
+                            let r = te_field(ui, &mut panel.path, None, |b| {
+                                egui::TextEdit::singleline(b)
                                     .hint_text(r"D:\ 或 E:\ 另一块盘的根目录")
-                                    .desired_width((size.x - 200.0).max(160.0)),
-                            );
+                                    .desired_width((size.x - 200.0).max(160.0))
+                            });
                             if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 run = true;
                             }
@@ -12161,12 +12173,12 @@ impl App {
                 ui.separator();
                 ui.horizontal(|ui| {
                     ui.label(egui::RichText::new("GitHub PAT").small().color(weak));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.token_input)
+                    te_field(ui, &mut self.token_input, None, |b| {
+                        egui::TextEdit::singleline(b)
                             .password(true)
                             .hint_text("ghp_…（仅本机 DPAPI 加密保存，不回显）")
-                            .desired_width(300.0),
-                    );
+                            .desired_width(300.0)
+                    });
                     if ui
                         .add_enabled(
                             !self.token_input.trim().is_empty(),
@@ -12780,6 +12792,261 @@ fn chip(ui: &mut egui::Ui, text: &str, fg: Color32, bg: Color32) {
         galley,
         fg,
     );
+}
+
+/// 单选 / 复选统一自绘成胶囊 chip（设置面板专用）。
+///
+/// 为什么不用原生 `ui.radio_value` / `ui.checkbox`：egui 的勾选框底取自
+/// `widget_visuals.bg_fill`，而这个值**与是否勾选无关**，选中态只有勾线换个颜色，
+/// 浅色主题下几乎看不出来（用户反馈"颜色太淡，视觉效果差"）。要做出
+/// 「选中 = 浅绿底 + 绿边 + 深绿字」只能自绘。`radio = true` 画圆点，否则画方框 + 白勾。
+fn toggle_chip(ui: &mut egui::Ui, on: bool, label: &str, radio: bool, tip: &str) -> egui::Response {
+    let p = theme::pal(ui);
+    let s = theme::scale();
+    let fs = theme::fs(12.5);
+    let mark = 13.0 * s;
+    let gap = 6.0 * s;
+    let pad = 10.0 * s;
+    let fg0 = if on { p.accent_dark } else { p.text2 };
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_string(), FontId::proportional(fs), fg0);
+    let (rect, resp) = ui.allocate_exact_size(
+        egui::vec2(galley.size().x + mark + gap + pad * 2.0, 26.0 * s),
+        Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let brd_off = mix(p.line, p.text2, 0.62);
+        let (mut bg, mut stroke, mut fg) = if on {
+            (p.accent_weak, Stroke::new(1.5 * s, p.accent), p.accent_dark)
+        } else {
+            (p.card, Stroke::new(1.0 * s, brd_off), p.text2)
+        };
+        if resp.is_pointer_button_down_on() {
+            bg = if on {
+                mix(p.accent_weak, p.accent, 0.30)
+            } else {
+                p.hover
+            };
+            fg = p.text;
+        } else if resp.hovered() {
+            bg = if on {
+                mix(p.accent_weak, p.accent, 0.15)
+            } else {
+                p.hover
+            };
+            stroke = Stroke::new(
+                1.0 * s,
+                if on {
+                    p.accent_dark
+                } else {
+                    mix(p.line, p.text2, 0.70)
+                },
+            );
+            fg = p.text;
+        }
+        let rr = CornerRadius::same(13);
+        ui.painter().rect_filled(rect, rr, bg);
+        ui.painter()
+            .rect_stroke(rect, rr, stroke, egui::StrokeKind::Inside);
+        let c = egui::pos2(rect.left() + pad + mark * 0.5, rect.center().y);
+        if radio {
+            ui.painter().circle_stroke(
+                c,
+                mark * 0.5 - 0.5,
+                Stroke::new(1.4 * s, if on { p.accent } else { brd_off }),
+            );
+            if on {
+                ui.painter()
+                    .circle_filled(c, mark * 0.5 - 3.4 * s, p.accent);
+            }
+        } else {
+            let boxed = egui::Rect::from_center_size(c, egui::vec2(mark, mark));
+            let br = CornerRadius::same(4);
+            ui.painter()
+                .rect_filled(boxed, br, if on { p.accent } else { p.card });
+            ui.painter().rect_stroke(
+                boxed,
+                br,
+                Stroke::new(1.4 * s, if on { p.accent } else { brd_off }),
+                egui::StrokeKind::Inside,
+            );
+            if on {
+                let h = mark * 0.5;
+                ui.painter().add(egui::Shape::line(
+                    vec![
+                        egui::pos2(boxed.left() + h * 0.42, boxed.center().y),
+                        egui::pos2(boxed.center().x - h * 0.08, boxed.bottom() - h * 0.55),
+                        egui::pos2(boxed.right() - h * 0.35, boxed.top() + h * 0.52),
+                    ],
+                    Stroke::new(2.0 * s, Color32::WHITE),
+                ));
+            }
+        }
+        let txt = ui
+            .painter()
+            .layout_no_wrap(label.to_string(), FontId::proportional(fs), fg);
+        ui.painter().galley(
+            egui::pos2(
+                rect.left() + pad + mark + gap,
+                rect.center().y - txt.size().y * 0.5,
+            ),
+            txt,
+            fg,
+        );
+    }
+    if tip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tip)
+    }
+}
+
+/// 选区 → `text` 的字节区间；空选区返回 `None`。`insert_at` 是"插入点"（无选区时的光标处）。
+///
+/// 不用 `CharIndex` 换算：`CCursorRange::slice_str` 返回的本来就是 `text` 的一个子切片，
+/// 直接拿两个指针相减就是字节偏移，中文 / emoji 也不会错。
+fn sel_bytes(text: &str, r: &egui::text::CCursorRange) -> (Option<(usize, usize)>, usize) {
+    let s = r.slice_str(text);
+    let start = s.as_ptr() as usize - text.as_ptr() as usize;
+    let end = start + s.len();
+    let span = if start < end {
+        Some((start, end))
+    } else {
+        None
+    };
+    (span, start)
+}
+
+/// 带鼠标右键菜单的文本输入框（单行 / 多行都用这个）。
+///
+/// egui 0.38 的 `TextEdit` 已经没有自带右键菜单了（早年的 `context_menu` 字段被移除），
+/// 不自己挂菜单就只剩 Ctrl+C / Ctrl+V 可用。菜单项：剪切 / 复制 / 粘贴 / 全选 / 清空，
+/// 可用性与系统标准菜单一致（无选区时剪切、复制灰掉；剪贴板读不到时粘贴灰掉）。
+fn text_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    single_line: bool,
+    width: f32,
+    rows: usize,
+    hint: &str,
+) -> egui::Response {
+    let p = theme::pal(ui);
+    te_field(ui, text, None, |b| {
+        let te = if single_line {
+            egui::TextEdit::singleline(b)
+        } else {
+            egui::TextEdit::multiline(b).desired_rows(rows)
+        };
+        te.desired_width(width)
+            .background_color(p.inner)
+            .hint_text(hint)
+    })
+}
+
+/// `add_sized([available_width() - minus, height])` 那条最常见路径的便捷包装
+/// （自己先算宽度，避免调用点 `ui` 被二次借用）。
+fn te_full(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    height: f32,
+    minus: f32,
+    build: impl for<'a> FnOnce(&'a mut String) -> egui::TextEdit<'a>,
+) -> egui::Response {
+    let w = (ui.available_width() - minus).max(60.0);
+    te_field(ui, text, Some(egui::vec2(w, height)), build)
+}
+
+/// 任意 `TextEdit` + 右键菜单 + 可选固定尺寸（`add_sized` 那条路）。
+///
+/// `build` 负责构造控件本身（单行/多行、password、hint…都能走），菜单只在
+/// `te_field` 里实现一份，避免十几个调用点各写一遍。
+fn te_field(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    size: Option<egui::Vec2>,
+    build: impl for<'a> FnOnce(&'a mut String) -> egui::TextEdit<'a>,
+) -> egui::Response {
+    let resp = match size {
+        Some(sz) => ui.add_sized(sz, build(text)),
+        None => ui.add(build(text)),
+    };
+    let id = resp.id;
+
+    // 剪贴板每帧在菜单里读一次（菜单只活一帧，代价可忽略）
+    let clip = crate::clip::read_text();
+
+    resp.context_menu(|ui| {
+        ui.set_min_width(96.0);
+        // 选区存在 TextEdit 的 own memory 里（每帧 store），这里 load 出来即当前态
+        let st = egui::widgets::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        let (span, insert_at) = match st.cursor.char_range() {
+            Some(r) => sel_bytes(text, &r),
+            None => (None, text.len()),
+        };
+        // 每次改动后把光标放到"插入内容末尾"，再存回 state 让本帧之后的输入接着走。
+        // `TextEditState::store` 是消耗 self 的，所以先 clone 再存，保留本地 st 供后续分支用。
+        let put_cursor = |st: &egui::widgets::text_edit::TextEditState,
+                          text: &str,
+                          at: usize,
+                          ctx: &egui::Context| {
+            let mut ns = st.clone();
+            ns.cursor.set_char_range(Some(egui::text::CCursorRange::one(
+                egui::text::CCursor::new(text[..at].chars().count()),
+            )));
+            ns.store(ctx, id);
+        };
+
+        if ui
+            .add_enabled(span.is_some(), egui::Button::new("剪切"))
+            .clicked()
+            && let Some((a, b)) = span
+        {
+            ui.ctx().copy_text(text[a..b].to_string());
+            text.replace_range(a..b, "");
+            put_cursor(&st, text, a, ui.ctx());
+            ui.close();
+        }
+        if ui
+            .add_enabled(span.is_some(), egui::Button::new("复制"))
+            .clicked()
+            && let Some((a, b)) = span
+        {
+            ui.ctx().copy_text(text[a..b].to_string());
+            ui.close();
+        }
+        let can_paste = clip.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+        if ui
+            .add_enabled(can_paste, egui::Button::new("粘贴"))
+            .clicked()
+            && let Some(paste) = clip.as_deref().filter(|s| !s.is_empty())
+        {
+            let (a, b) = span.unwrap_or((insert_at, insert_at));
+            text.replace_range(a..b, paste);
+            put_cursor(&st, text, a + paste.len(), ui.ctx());
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("全选").clicked() {
+            let mut ns = st.clone();
+            ns.cursor
+                .set_char_range(Some(egui::text::CCursorRange::select_all_str(
+                    text.as_str(),
+                )));
+            ns.store(ui.ctx(), id);
+            ui.ctx().memory_mut(|m| m.request_focus(id));
+            ui.close();
+        }
+        if ui
+            .add_enabled(!text.is_empty(), egui::Button::new("清空"))
+            .clicked()
+        {
+            text.clear();
+            put_cursor(&st, text, 0, ui.ctx());
+            ui.close();
+        }
+    });
+    resp
 }
 
 /// 顶栏"下载"按钮：有任务时浅绿底 + 底部细进度 + 右上角数字角标，点开下载中心。
@@ -15067,6 +15334,22 @@ fn queue_plan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sel_bytes_maps_cjk_selection() {
+        // 右键菜单的剪切/复制/粘贴全靠这个换算：egui 光标是"第几个字符"，
+        // String 要的是字节偏移，中文下两者不等（v1.54c）
+        let text = "中文abc";
+        let r =
+            egui::text::CCursorRange::two(egui::text::CCursor::new(1), egui::text::CCursor::new(3));
+        assert_eq!(sel_bytes(text, &r), (Some((3, 7)), 3)); // 选中 "文a"（3+3+1 字节）
+        // 空选区 = 插入点（不是 None 选区时也要给出光标处的字节位置）
+        let caret = egui::text::CCursorRange::one(egui::text::CCursor::new(2));
+        assert_eq!(sel_bytes(text, &caret), (None, 6)); // "中文" 占 6 字节
+        // 全选
+        let all = egui::text::CCursorRange::select_all_str(text);
+        assert_eq!(sel_bytes(text, &all), (Some((0, text.len())), 0));
+    }
 
     #[test]
     fn split_args_quotes() {

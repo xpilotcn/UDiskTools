@@ -159,12 +159,14 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     v.popup_shadow = v.window_shadow;
 
     // 选中：绿色描边 + 很淡的绿底（列表/胶囊的选中态在绘制处另有处理）
+    // v1.54c：描边从 1 px 提到 1.5 px —— 这一项同时是 TextEdit 聚焦时的边框
+    // （`TextEditStyle` 聚焦取 `selection.stroke`），加粗后聚焦框明显得多
     v.selection.bg_fill = if dark {
         p.accent_weak
     } else {
         Color32::from_rgb(0xEC, 0xFA, 0xF1)
     };
-    v.selection.stroke = egui::Stroke::new(1.0, p.accent);
+    v.selection.stroke = egui::Stroke::new(1.5 * scale(), p.accent);
     v.hyperlink_color = p.accent;
 
     // 控件：白底 + 细描边 + 8 px 圆角；悬停换底色，按下用浅绿
@@ -176,7 +178,10 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
     w.inactive.bg_fill = p.card;
     w.inactive.weak_bg_fill = p.card;
-    w.inactive.bg_stroke = egui::Stroke::new(1.0, p.line);
+    // v1.54c：输入框/下拉框的边框就是这一项（`TextEditStyle` 非聚焦取 `bg_stroke`），
+    // 原来 1 px 的 `line`(#EAEAE4) 在白卡上几乎看不见，用户反馈"太淡"。加深到
+    // to 1.5 px + line↔text2 半混，仍比正文线弱，不会糊成一片。
+    w.inactive.bg_stroke = egui::Stroke::new(1.5 * scale(), mix(p.line, p.text2, 0.5));
     // 滚动条滑块取的就是这一项（见 `ScrollStyle::foreground_color`）。
     // 用 text2 而不是 text：常驻滚动条若用正文黑，会在白卡上像一根黑杠，太抢眼；
     // 未激活控件的文字本来就该比激活态浅一档。
@@ -185,7 +190,7 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
 
     w.hovered.bg_fill = p.hover;
     w.hovered.weak_bg_fill = p.hover;
-    w.hovered.bg_stroke = egui::Stroke::new(1.0, p.line);
+    w.hovered.bg_stroke = egui::Stroke::new(1.5 * scale(), mix(p.line, p.text2, 0.65));
     w.hovered.fg_stroke = egui::Stroke::new(1.0, p.text);
     w.hovered.corner_radius = CornerRadius::same(8);
 
@@ -264,18 +269,20 @@ pub fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// 设置面板的分区线：上下各 12 px 留白 + 1 px 略深的线。
+/// 设置面板的分区线：上下各 12 px 留白 + 1.5 px 淡绿线（v1.54c 由灰改淡绿）。
 ///
 /// `ui.separator()` 用的是 `visuals.widgets.noninteractive.bg_stroke`（几乎就是卡片色），
-/// 一块块设置堆在一起时根本看不出分界；这里显式用 `line` 与 `text2` 混一档，看得见但不抢眼。
+/// 一块块设置堆在一起时根本看不出分界。用"品牌绿向 line 压淡"的颜色：比浅绿按钮淡，
+/// 又比原来的灰线有识别度，不会喧宾夺主。
 pub fn section_sep(ui: &mut egui::Ui, p: Palette) {
     ui.add_space(12.0);
     let w = ui.available_width();
-    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.0), egui::Sense::hover());
+    let s = scale();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 1.5 * s), egui::Sense::hover());
     ui.painter().hline(
         rect.x_range(),
         rect.center().y,
-        egui::Stroke::new(1.0, mix(p.line, p.text2, 0.35)),
+        egui::Stroke::new(1.5 * s, mix(p.accent_weak, p.accent, 0.55)),
     );
     ui.add_space(12.0);
 }
