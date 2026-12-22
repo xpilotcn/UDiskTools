@@ -1,0 +1,1069 @@
+//! 上游资产获取（M3 T4）：GitHub Releases API → 资产匹配 → 下载 → 解压/定位目标 exe。
+//!
+//! 只做"拿到文件"，不碰 apps/ 目录；替换事务在 `install.rs`。
+//! 源里给了 `repo` + `asset_include/exclude` 时走 API 查最新 release（FR-13.7 的回落路径）；
+//! 默认源只有 repo，所以这条路径是主路径，一次 API 请求即可拿到版本与资产清单。
+
+use crate::net::{self, Halt, Stop};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// v1.42：暂停时各层之间约定的哨兵文案。
+///
+/// 下载失败与"被用户暂停"在 UI 上要分开处理：前者清分片、销记录，后者**必须原样保留**
+/// 才能续上。各层都用同一句字面量传，避免多造一层错误类型。
+pub const PAUSED: &str = "下载已暂停";
+
+/// v1.42：下载的结果——正常下完，或在中途被暂停（分片留着，`Range` 接着写）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Downloaded {
+    Done(u64),
+    Paused(u64),
+}
+
+/// GitHub API 基址。测试可用 `UDT_GITHUB_API` 指向本地 mock，避免打真实限流。
+pub fn api_base() -> String {
+    std::env::var("UDT_GITHUB_API")
+        .ok()
+        .map(|s| s.trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "https://api.github.com".to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct Asset {
+    pub name: String,
+    /// 浏览器直链（github.com/…/releases/download/…），302 到 objects.githubusercontent.com
+    pub url: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Release {
+    pub tag: String,
+    /// tag 去掉前缀 v 之后的版本号
+    pub version: String,
+    pub page: String,
+    /// release 正文（Markdown 原文），一键导入用来提炼简介
+    pub body: String,
+    pub assets: Vec<Asset>,
+}
+
+/// v1.43：仓库的公开热度（详情页那枚 ★）。目前只用 star，留着结构方便以后加 fork。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RepoStat {
+    pub stars: u64,
+}
+
+/// 查仓库本身的元信息（`GET /repos/{owner}/{name}`），取 `stargazers_count`。
+///
+/// 与 [`latest`] 走同一个 API 与同一套鉴权：匿名 60 次/小时，所以调用方必须缓存，
+/// 别在每次重绘时都来一发。404 说明仓库改名 / 转私有 / 已删。
+pub fn repo_stat(repo: &str, token: Option<&str>, timeout_ms: u32) -> Result<RepoStat, String> {
+    let repo = repo.trim();
+    if repo.split('/').count() != 2 {
+        return Err(format!("仓库名格式应为 owner/name，实际是「{repo}」"));
+    }
+    let url = format!("{}/repos/{repo}", api_base());
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+    ];
+    let auth;
+    if let Some(t) = token {
+        auth = format!("Bearer {t}");
+        headers.push(("Authorization", &auth));
+    }
+    let resp = net::get(&url, &headers, timeout_ms)?;
+    match resp.status {
+        200 => parse_repo_stat(&resp.body, repo),
+        404 => Err(format!("{repo} 查不到（改名 / 转私有 / 已删除）")),
+        403 => Err(format!("{repo} 查询被拒（HTTP 403，多为 API 限流）")),
+        s => Err(format!("{repo} 查询失败：HTTP {s}")),
+    }
+}
+
+fn parse_repo_stat(body: &[u8], repo: &str) -> Result<RepoStat, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("{repo} 仓库信息解析失败：{e}"))?;
+    let stars = v
+        .get("stargazers_count")
+        .and_then(|x| x.as_u64())
+        .ok_or_else(|| format!("{repo} 的仓库信息里没有 stargazers_count"))?;
+    Ok(RepoStat { stars })
+}
+
+/// 查最新正式 release（不含 prerelease / draft）
+pub fn latest(repo: &str, token: Option<&str>, timeout_ms: u32) -> Result<Release, String> {
+    let repo = repo.trim();
+    if repo.split('/').count() != 2 {
+        return Err(format!("仓库名格式应为 owner/name，实际是「{repo}」"));
+    }
+    let url = format!("{}/repos/{repo}/releases/latest", api_base());
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+    ];
+    let auth;
+    if let Some(t) = token {
+        auth = format!("Bearer {t}");
+        headers.push(("Authorization", &auth));
+    }
+    let resp = net::get(&url, &headers, timeout_ms)?;
+    match resp.status {
+        200 => parse_release(&resp.body, repo),
+        404 => Err(format!("{repo} 没有发布 release（或仓库不存在/无权限）")),
+        403 => Err(format!(
+            "{repo} 查询被拒（HTTP 403，多为 GitHub API 限流：匿名 60 次/小时，配置 PAT 可提到 5000）"
+        )),
+        s => Err(format!("{repo} 查询失败：HTTP {s}")),
+    }
+}
+
+fn parse_release(body: &[u8], repo: &str) -> Result<Release, String> {
+    let v: serde_json::Value =
+        serde_json::from_slice(body).map_err(|e| format!("release JSON 解析失败：{e}"))?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .ok_or_else(|| format!("{repo} 的 release 缺少 tag_name"))?
+        .to_string();
+    let page = v
+        .get("html_url")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    // release 正文（Markdown）：一键导入用它提炼一句简介
+    let body = v
+        .get("body")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let version = normalize_version(&tag);
+    let mut assets = Vec::new();
+    if let Some(arr) = v.get("assets").and_then(|x| x.as_array()) {
+        for a in arr {
+            let name = a.get("name").and_then(|x| x.as_str()).unwrap_or("");
+            let url = a
+                .get("browser_download_url")
+                .and_then(|x| x.as_str())
+                .unwrap_or("");
+            if name.is_empty() || url.is_empty() {
+                continue;
+            }
+            assets.push(Asset {
+                name: name.to_string(),
+                url: url.to_string(),
+                size: a.get("size").and_then(|x| x.as_u64()).unwrap_or(0),
+            });
+        }
+    }
+    if assets.is_empty() {
+        return Err(format!("{repo} 的 release {tag} 没有任何可下载资产"));
+    }
+    Ok(Release {
+        tag,
+        version,
+        page,
+        body,
+        assets,
+    })
+}
+
+/// 从 tag 里抠出可比较的版本号。
+///
+/// 上游命名五花八门：`v0.12.3`、`jq-1.8.2`、`release-2024.01.15`、`nightly`。
+/// 规则：从第一个数字开始截取，只要剩下的都是数字和点就直接用；
+/// 带后缀（`1.8.2-rc1`）就原样保留整段，交给 `cmp_version` 按段比较。
+/// 没有数字的 tag（如 `nightly`）原样返回，表示"非语义化版本"。
+fn normalize_version(tag: &str) -> String {
+    let t = tag.trim();
+    let Some(pos) = t.find(|c: char| c.is_ascii_digit()) else {
+        return t.to_string();
+    };
+    let cand = &t[pos..];
+    let pure = cand.chars().all(|c| c.is_ascii_digit() || c == '.') && cand.contains('.');
+    if pure {
+        return cand.trim_end_matches('.').to_string();
+    }
+    cand.to_string()
+}
+
+/// 简化通配：`*` 任意串、`?` 单字符，大小写不敏感
+pub fn wild_match(pat: &str, s: &str) -> bool {
+    let p = pat.to_ascii_lowercase();
+    let t = s.to_ascii_lowercase();
+    let pb = p.as_bytes();
+    let tb = t.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star, mut mark) = (None::<usize>, 0usize);
+    while ti < tb.len() {
+        if pi < pb.len() && (pb[pi] == b'?' || pb[pi] == tb[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pb.len() && pb[pi] == b'*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(sp) = star {
+            pi = sp + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < pb.len() && pb[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pb.len()
+}
+
+/// 名字切 token（小写，非字母数字当分隔符），并丢掉纯版本片段。
+///
+/// `Tools3000-v1.7.13-win-x64-portable.zip` → `[tools3000, win, x64, portable, zip]`
+/// —— 与 `-v1.7.14-` 那一版得到同一组 token，于是"只改版本号"的上游也能对上。
+fn name_tokens(s: &str) -> Vec<String> {
+    s.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .filter(|t| !is_version_token(t))
+        .map(|t| t.to_string())
+        .collect()
+}
+
+/// `0`、`31`、`v1`、`2024` 这类纯版本片段；`x64`、`amd64`、`tools3000` 不算
+fn is_version_token(t: &str) -> bool {
+    let core = t.strip_prefix('v').unwrap_or(t);
+    !core.is_empty() && core.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 按 include / exclude 挑资产；多个命中时取体积最大的（通常是完整包）。
+///
+/// v1.46：先按通配精确匹配；一个都不中时再按"去掉版本号后的 token 重合度"兜底——
+/// 上游发新版时把文件名里的版本号一起改了（`setup-0.3.31` → `setup-0.3.32`），
+/// 以前会直接报"没有匹配的资产"，明明东西就在列表里。
+pub fn pick<'a>(rel: &'a Release, include: &str, excludes: &[String]) -> Option<&'a Asset> {
+    let inc = if include.trim().is_empty() {
+        "*"
+    } else {
+        include
+    };
+    let alive = |a: &&Asset| !excludes.iter().any(|e| wild_match(e, &a.name));
+    let mut hits: Vec<&Asset> = rel
+        .assets
+        .iter()
+        .filter(|a| wild_match(inc, &a.name))
+        .filter(alive)
+        .collect();
+    hits.sort_by_key(|a| std::cmp::Reverse(a.size));
+    if let Some(a) = hits.first().copied() {
+        return Some(a);
+    }
+
+    // ---- 兜底：忽略版本号，看 token 重合度
+    let inc_tokens = name_tokens(inc);
+    if inc_tokens.is_empty() || inc.contains('*') || inc.contains('?') {
+        return None;
+    }
+    let head = &inc_tokens[0];
+    let mut best: Option<(f32, usize, &Asset)> = None;
+    for a in rel.assets.iter().filter(alive) {
+        let at = name_tokens(&a.name);
+        // 产品名（首个 token）必须命中，否则容易误配到别的项目产物
+        if !at.iter().any(|t| t == head) {
+            continue;
+        }
+        let hit = inc_tokens.iter().filter(|t| at.contains(t)).count();
+        let score = hit as f32 / inc_tokens.len() as f32;
+        if score < 0.7 {
+            continue;
+        }
+        // 多出来的 token 越少说明签名越接近（避免挑到带 debug/符号表的变体）
+        let extra = at.len().saturating_sub(hit);
+        let better = match best {
+            None => true,
+            Some((bs, be, ba)) => {
+                score > bs || (score == bs && (extra < be || (extra == be && a.size > ba.size)))
+            }
+        };
+        if better {
+            best = Some((score, extra, a));
+        }
+    }
+    best.map(|(_, _, a)| a)
+}
+
+/// 下载候选列表（FR-08.4）：`(url, 是否为镜像)`，**最后一项永远是原始地址**。
+///
+/// 只有公开 GitHub 资产才前插镜像：`api.github.com` 的资产要带 Token，
+/// 交给第三方代理等于把凭据送人，所以一律直连。
+fn download_candidates(url: &str, mirrors: &[String]) -> Vec<(String, bool)> {
+    let api_asset = url.contains("api.github.com");
+    let gh_asset = url.contains("github.com") || url.contains("githubusercontent.com");
+    let mut out: Vec<(String, bool)> = Vec::new();
+    if gh_asset && !api_asset {
+        // 用户清单在前（他自己加的镜像最可能快），内置镜像在后兜底。
+        // 上限 8 个：全挂时最坏耗时 = 8 × 12 s，再多就该直接报错让人看日志了。
+        for m in mirrors
+            .iter()
+            .map(|m| m.as_str())
+            .chain(BUILTIN_MIRRORS.iter().copied())
+            .take(8)
+        {
+            let m = m.trim();
+            if m.is_empty() {
+                continue;
+            }
+            let u = if m.contains("{url}") {
+                m.replace("{url}", url)
+            } else {
+                // 没有占位符就当纯前缀用（`https://host/` + 原 URL）
+                format!("{}/{}", m.trim_end_matches('/'), url)
+            };
+            if out.iter().any(|(x, _)| *x == u) {
+                continue;
+            }
+            out.push((u, true));
+        }
+    }
+    out.push((url.to_string(), false));
+    out
+}
+
+/// 内置镜像（除设置里可编辑的那份之外，永远参与候选）。
+///
+/// 设置里只有两条默认值，且老用户的 `data/settings.json` 早已把当时的默认值写死——
+/// 光改默认值救不了存量配置。这里做成"代码内置恒定集合"，与用户清单合并去重，
+/// 于是换台电脑、别人拷走这份 exe 也能直接吃满镜像；用户想只用某几条，
+/// 把设置里的列表清空即可（内置这组仍会兜底，见 `download_candidates`）。
+pub const BUILTIN_MIRRORS: &[&str] = &[
+    "https://ghfast.top/{url}",
+    "https://gh-proxy.com/{url}",
+    "https://ghproxy.net/{url}",
+    "https://ghproxy.cc/{url}",
+    "https://gh.llkk.cc/{url}",
+    "https://hub.gitmirror.com/{url}",
+    "https://github.moeyy.xyz/{url}",
+    "https://ghs.5201314.xyz/{url}",
+];
+
+/// 下载资产到 `dest`（流式落盘）。`max_bytes` 防呆（默认 512 MB）。
+///
+/// FR-08.4 镜像加速：公开 GitHub 资产先按 `mirrors` 模板依次尝试（国内直连 GitHub
+/// 常超时），任何一个成功即返回；全部失败再回落原始地址。带凭据的 `api.github.com`
+/// 资产与其它域名不做镜像——前者会把 token 送给第三方代理，后者本来也不需要加速。
+///
+/// v1.45：安装流程改用 [`download_progress`]（要字节进度与停机开关），这里保留成
+/// "不需要进度"的便捷封装，供后续调用点/调试使用。
+#[allow(dead_code)]
+pub fn download(
+    asset: &Asset,
+    dest: &Path,
+    token: Option<&str>,
+    max_bytes: u64,
+    timeout_ms: u32,
+    mirrors: &[String],
+) -> Result<u64, String> {
+    match download_progress(
+        asset,
+        dest,
+        token,
+        max_bytes,
+        timeout_ms,
+        mirrors,
+        Halt::none(),
+        &mut |_, _| {},
+    )? {
+        Downloaded::Done(n) => Ok(n),
+        // 没传停机开关就不该被暂停；真碰上了按失败处理（分片留着，下次续传）
+        Downloaded::Paused(_) => Err(PAUSED.to_string()),
+    }
+}
+
+/// 同 [`download`]，额外回报**已下载字节数**与**当前候选的说明**（"镜像 ghfast.top" / "原始地址"）。
+///
+/// `progress(bytes, hint)` 在下载线程上被高频调用，调用方只该写原子量。
+///
+/// v1.39 断点续传：`dest` 上已有分片就带 `Range` 接着写（返回值是文件总长），
+/// 于是"上次被关掉的任务"只要重跑同一个下载就能续上。分片只在**全部候选都失败**时
+/// 才删——中途换个镜像继续写不算失败。
+///
+/// v1.42：`halt` 里带着暂停 / 取消开关，被喊停时返回 `Downloaded::Paused`（分片保留）。
+/// v1.45：速度看门狗——采样窗口（秒）、"算慢"的阈值（B/s）、一条任务最多自动换源几次。
+///
+/// 10 秒是需求方定的节奏：镜像挂了或限速，十几兆的东西等 10 秒就能看出苗头，
+/// 又不至于刚起步（TCP 慢启动）就误判。
+const SPEED_WINDOW: f64 = 10.0;
+const SLOW_BPS: f64 = 120.0 * 1024.0;
+const MAX_SWITCH: usize = 3;
+
+/// 一路候选上的测速窗口：每隔 `SPEED_WINDOW` 秒算一次这段的平均速度。
+struct SpeedGuard {
+    at: Instant,
+    bytes: u64,
+    /// 后面还有候选可换吗（最后一路就别折腾了）
+    has_next: bool,
+}
+
+impl SpeedGuard {
+    /// 到窗口就给个判决：true = 该换源了
+    fn verdict(&mut self, now: u64) -> bool {
+        let dt = self.at.elapsed().as_secs_f64();
+        // 没有下一个候选就不折腾：最后一路再慢也只能接着下
+        if !self.has_next || dt < SPEED_WINDOW {
+            return false;
+        }
+        let inst = now.saturating_sub(self.bytes) as f64 / dt;
+        if inst >= SLOW_BPS || now <= self.bytes {
+            // 够快，或者压根没动（卡死的交给读取超时）：重新开窗
+            self.at = Instant::now();
+            self.bytes = now;
+            false
+        } else {
+            true
+        }
+    }
+}
+
+// 与 net 层同理：这些参数共同描述"这一次下载"，平铺比打包更好读。
+#[allow(clippy::too_many_arguments)]
+pub fn download_progress(
+    asset: &Asset,
+    dest: &Path,
+    token: Option<&str>,
+    max_bytes: u64,
+    timeout_ms: u32,
+    mirrors: &[String],
+    halt: Halt<'_>,
+    progress: &mut dyn FnMut(u64, &str),
+) -> Result<Downloaded, String> {
+    let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/octet-stream")];
+    let auth;
+    // 只有走 api.github.com 的资产才带凭据；browser_download_url 是公开直链，带 token 会被拒
+    if let Some(t) = token
+        && asset.url.contains("api.github.com")
+    {
+        auth = format!("Bearer {t}");
+        headers.push(("Authorization", &auth));
+    }
+
+    // 磁盘上已有多少（断点续传的起点）。体积已知且已经够长 → 直接当"下完了"，
+    // 这样"文件写完、解压前被杀"的情况重跑时不会再下一次。
+    let mut have = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    if asset.size > 0 && have >= asset.size {
+        if have == asset.size {
+            progress(have, "已下载完整，跳过");
+            return Ok(Downloaded::Done(have));
+        }
+        // 比目标还长：分片不可信（被别的文件顶替过），从 0 重来
+        let _ = std::fs::remove_file(dest);
+        have = 0;
+    }
+
+    // 候选顺序：镜像（仅公开 GitHub 资产）→ 原始地址兜底
+    let cands = download_candidates(&asset.url, mirrors);
+    let total = cands.len();
+
+    let mut start = have;
+    let mut errs: Vec<String> = Vec::new();
+    // v1.45：速度看门狗。同一路连续 `SPEED_WINDOW` 秒都跑不到 `SLOW_BPS`，
+    // 就让下载层停手（`Stop::Switch`）、保留分片，换下一个候选带 Range 接着下。
+    // 只在"还有别的候选"时切，且一条任务最多切 `MAX_SWITCH` 次，免得来回横跳。
+    let switch = std::sync::atomic::AtomicBool::new(false);
+    let mut switches = 0usize;
+    for (i, (url, mirrored)) in cands.into_iter().enumerate() {
+        switch.store(false, std::sync::atomic::Ordering::Relaxed);
+        // 换候选之前也看一眼：用户可能在上一段里已经点了暂停
+        if let Some(s) = halt.stop() {
+            return stop_outcome(dest, s, progress);
+        }
+        let tag = if mirrored { "镜像 " } else { "" };
+        let hint = short_host(&url, mirrored);
+        // 有分片时把"续传"写进提示，用户能看出来不是从 0 开始
+        let hint = if start > 0 {
+            format!("续传 {:.1} MB · {hint}", start as f64 / 1048576.0)
+        } else {
+            hint
+        };
+        // 镜像超时压到 12 s：卡住的镜像要尽快让位给下一个候选
+        let tmo = if mirrored {
+            timeout_ms.min(12_000)
+        } else {
+            timeout_ms
+        };
+        let has_next = i + 1 < total && switches < MAX_SWITCH;
+        let mut guard = SpeedGuard {
+            at: Instant::now(),
+            bytes: start,
+            has_next,
+        };
+        let mut cb = |n: u64| {
+            if guard.has_next && guard.verdict(n) {
+                switch.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            progress(n, hint.as_str());
+        };
+        let r = net::get_to_file_progress_from(
+            &url,
+            &headers,
+            dest,
+            max_bytes,
+            tmo,
+            halt.with_switch(&switch),
+            start,
+            &mut cb,
+        );
+        let switched = switch.load(std::sync::atomic::Ordering::Relaxed);
+        match r {
+            // v1.45：太慢被看门狗喊停——分片留着，下一个候选接着写
+            _ if switched => {
+                start = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                switches += 1;
+                errs.push(format!("{tag}速度过慢已换源"));
+                crate::log::info(format!(
+                    "镜像太慢，自动切换下一个候选：{url}（已下 {:.1} MB，第 {switches} 次切换）",
+                    start as f64 / 1048576.0
+                ));
+            }
+            // v1.42：被暂停 / 取消——分片保留，别再拿下一个候选去覆盖它
+            Ok(d) if d.stopped() => {
+                return stop_outcome(dest, d.stop.unwrap_or(Stop::Pause), progress);
+            }
+            Ok(d) if (200..=299).contains(&d.status) => {
+                if d.resumed {
+                    crate::log::info(format!(
+                        "断点续传完成：{}（服务端 206，文件共 {:.1} MB）",
+                        asset.name,
+                        d.bytes as f64 / 1048576.0
+                    ));
+                }
+                if switches > 0 {
+                    crate::log::info(format!(
+                        "下载完成：{}（中途换源 {switches} 次，最终 {:.1} MB）",
+                        asset.name,
+                        d.bytes as f64 / 1048576.0
+                    ));
+                }
+                return Ok(Downloaded::Done(d.bytes));
+            }
+            Ok(d) => {
+                // 明确的 HTTP 错误（404/403/…）：响应体不是资产，分片也没意义
+                let _ = std::fs::remove_file(dest);
+                start = 0;
+                errs.push(format!("{tag}HTTP {}", d.status));
+            }
+            Err(e) => {
+                // 超时 / 断连：保留已写下的分片，下一个候选（或下次启动）接着写
+                start = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                errs.push(format!("{tag}{e}"));
+            }
+        }
+    }
+    // 全军覆没：分片留着只会变成"看着像完整包"的垃圾，删掉（下次从头下）
+    let _ = std::fs::remove_file(dest);
+    Err(format!("下载失败：{}", errs.join("；")))
+}
+
+/// 停机（暂停 / 取消）后的统一收尾：**两种都不删分片**，取消由调用方自己删。
+fn stop_outcome(
+    dest: &Path,
+    stop: Stop,
+    progress: &mut dyn FnMut(u64, &str),
+) -> Result<Downloaded, String> {
+    let got = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+    match stop {
+        // 换源不该走到这里（`download_progress` 自己会接着换候选）；
+        // 真漏出来就当成"这一路放弃"，交给上层按失败处理
+        Stop::Switch => Err("已换源".to_string()),
+        Stop::Pause => {
+            progress(got, "已暂停");
+            crate::log::info(format!(
+                "下载已暂停：{}（已下 {:.1} MB，分片保留）",
+                dest.display(),
+                got as f64 / 1048576.0
+            ));
+            Ok(Downloaded::Paused(got))
+        }
+        Stop::Cancel => Err("已取消".to_string()),
+    }
+}
+
+/// 候选 URL 的短标签（给进度条看："镜像 ghfast.top" / "原始地址"）
+fn short_host(url: &str, mirrored: bool) -> String {
+    if !mirrored {
+        return "原始地址".to_string();
+    }
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let host = rest.split('/').next().unwrap_or(rest);
+    format!("镜像 {host}")
+}
+
+/// 把下载到的东西摊到 `work` 目录：zip 解压，其它（单 exe）直接复制
+pub fn unpack(archive: &Path, work: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(work).map_err(|e| format!("创建解压目录失败：{e}"))?;
+    let is_zip = archive
+        .extension()
+        .map(|e| e.eq_ignore_ascii_case("zip"))
+        .unwrap_or(false);
+    if !is_zip {
+        let name = archive
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "payload.bin".to_string());
+        let dest = work.join(&name);
+        std::fs::copy(archive, &dest).map_err(|e| format!("复制载荷失败：{e}"))?;
+        return Ok(());
+    }
+
+    let f = std::fs::File::open(archive).map_err(|e| format!("打开 zip 失败：{e}"))?;
+    let mut zip = zip::ZipArchive::new(f).map_err(|e| format!("解析 zip 失败：{e}"))?;
+    for i in 0..zip.len() {
+        let mut entry = zip
+            .by_index(i)
+            .map_err(|e| format!("读取 zip 第 {i} 项失败：{e}"))?;
+        // enclosed_name 会挡掉 ../ 与绝对路径（zip slip）
+        let Some(rel) = entry.enclosed_name() else {
+            continue;
+        };
+        let out = work.join(&rel);
+        if entry.is_dir() {
+            std::fs::create_dir_all(&out).map_err(|e| format!("创建目录失败：{e}"))?;
+            continue;
+        }
+        if let Some(dir) = out.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("创建目录失败：{e}"))?;
+        }
+        let mut w = std::fs::File::create(&out).map_err(|e| format!("写入失败 {out:?}：{e}"))?;
+        std::io::copy(&mut entry, &mut w).map_err(|e| format!("解压写入失败：{e}"))?;
+    }
+    Ok(())
+}
+
+/// 在解压结果里找目标 exe（限深 3 层）。
+///
+/// 返回 `(路径, 是否精确匹配文件名)`：上游偶尔会带版本号命名，
+/// 若整个压缩包里只有一个 exe，就认它并按清单里的名字落盘。
+pub fn locate_exe(work: &Path, exe_name: &str) -> Option<(PathBuf, bool)> {
+    let mut all: Vec<PathBuf> = Vec::new();
+    collect_exes(work, 0, &mut all);
+    if let Some(p) = all.iter().find(|p| {
+        p.file_name()
+            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(exe_name))
+            .unwrap_or(false)
+    }) {
+        return Some((p.clone(), true));
+    }
+    if all.len() == 1 {
+        return Some((all.remove(0), false));
+    }
+    None
+}
+
+fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            subdirs.push(p);
+        } else if p
+            .extension()
+            .map(|x| x.eq_ignore_ascii_case("exe"))
+            .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
+    subdirs.sort();
+    for d in subdirs {
+        collect_exes(&d, depth + 1, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard() {
+        assert!(wild_match("arke.exe", "arke.exe"));
+        assert!(wild_match("Argus_*_x64.exe", "Argus_0.8.0_x64.exe"));
+        assert!(!wild_match("Argus_*_x64.exe", "Argus_0.8.0_arm64.exe"));
+        assert!(wild_match(
+            "LightC_portable_x64_*.zip",
+            "LightC_portable_x64_v2.19.4.zip"
+        ));
+        assert!(wild_match("*", "anything.bin"));
+        assert!(!wild_match("*.zip", "a.exe"));
+    }
+
+    /// v1.46：上游改版本号导致资产名对不上时，靠"去版本号的 token"兜底
+    #[test]
+    fn pick_falls_back_when_only_version_changed() {
+        let rel = Release {
+            tag: "v0.3.32".into(),
+            version: "0.3.32".into(),
+            page: String::new(),
+            body: String::new(),
+            assets: vec![
+                asset("mydouyin-0.3.32-windows-amd64.tar.gz", 90),
+                asset("mydouyin-setup-0.3.32-amd64.exe", 50),
+                asset("mydouyin-setup-0.3.32-arm64.exe", 49),
+                asset("mydouyin_0.3.32_amd64.deb", 40),
+                asset("SHA256SUMS", 1),
+            ],
+        };
+        let hit = pick(&rel, "mydouyin-setup-0.3.31-amd64.exe", &[]).expect("应当兜底命中");
+        assert_eq!(hit.name, "mydouyin-setup-0.3.32-amd64.exe");
+
+        // 精确通配优先
+        let exact = pick(&rel, "mydouyin-setup-*-amd64.exe", &[]).expect("精确命中");
+        assert_eq!(exact.name, "mydouyin-setup-0.3.32-amd64.exe");
+
+        // 名字里带数字的产品名不能被当成版本号丢掉
+        let t3 = Release {
+            tag: "v1.7.14".into(),
+            version: "1.7.14".into(),
+            page: String::new(),
+            body: String::new(),
+            assets: vec![
+                asset("Tools3000-v1.7.14-Setup.exe", 60),
+                asset("Tools3000-v1.7.14-win-x64-portable.zip", 30),
+                asset("SHA256SUMS.txt", 1),
+            ],
+        };
+        let hit = pick(&t3, "Tools3000-v1.7.13-win-x64-portable.zip", &[]).expect("应当兜底命中");
+        assert_eq!(hit.name, "Tools3000-v1.7.14-win-x64-portable.zip");
+
+        // 完全对不上的仍然返回 None（不许乱配）
+        assert!(pick(&rel, "other-app-1.0-setup.exe", &[]).is_none());
+        // exclude 在兜底路径里同样生效
+        assert!(pick(&rel, "mydouyin-setup-0.3.31-amd64.exe", &["*arm64*".into()]).is_some());
+    }
+
+    /// v1.46：真网验证（`cargo test --release live_pick -- --ignored --nocapture`）。
+    ///
+    /// 用用户实测失败的那两个 release 走一遍「旧资产名 + 新 release」的匹配，
+    /// 不联网的常规质检不会跑到它（`#[ignore]`）。
+    #[test]
+    #[ignore]
+    fn live_pick_after_version_bump() {
+        let cases = [
+            (
+                "margbug01/MyDouyin",
+                "mydouyin-setup-0.3.31-amd64.exe",
+                "mydouyin-setup-0.3.32-amd64.exe",
+            ),
+            (
+                "yuan278501381/Tools3000",
+                "Tools3000-v1.7.13-win-x64-portable.zip",
+                "Tools3000-v1.7.14-win-x64-portable.zip",
+            ),
+        ];
+        for (repo, old, want) in cases {
+            let rel = latest(repo, None, 20_000).expect("拉 latest 失败");
+            println!("{repo} → {}（{} 个资产）", rel.tag, rel.assets.len());
+            let hit = pick(&rel, old, &[]).unwrap_or_else(|| panic!("{repo} 仍然匹配不到 {old}"));
+            println!("  {old} → {}", hit.name);
+            assert_eq!(hit.name, want, "{repo} 匹配到了别的资产");
+        }
+    }
+
+    fn asset(name: &str, size: u64) -> Asset {
+        Asset {
+            name: name.into(),
+            url: format!("https://example.invalid/{name}"),
+            size,
+        }
+    }
+
+    #[test]
+    fn version_normalize() {
+        assert_eq!(normalize_version("v0.13.0"), "0.13.0");
+        assert_eq!(normalize_version("2.19.4"), "2.19.4");
+        assert_eq!(normalize_version("jq-1.8.2"), "1.8.2");
+        assert_eq!(normalize_version("release-2024.01.15"), "2024.01.15");
+        assert_eq!(normalize_version("1.8.2-rc1"), "1.8.2-rc1");
+        assert_eq!(normalize_version("nightly"), "nightly");
+    }
+
+    #[test]
+    fn mirror_candidates() {
+        let mirrors = vec![
+            "https://ghfast.top/{url}".to_string(),
+            "https://mirror.example/".to_string(),
+            "  ".to_string(),
+        ];
+        let pub_url = "https://github.com/o/r/releases/download/v1/a.zip";
+        let c = download_candidates(pub_url, &mirrors);
+        // 用户配的镜像排前面，空模板被丢掉
+        assert_eq!(c[0].0, format!("https://ghfast.top/{pub_url}"));
+        assert!(c[0].1);
+        // 没有 {url} 占位时按前缀拼
+        assert!(
+            c.iter()
+                .any(|(u, m)| *m && u == &format!("https://mirror.example/{pub_url}"))
+        );
+        // v1.25 起内置镜像兜底：用户没配也能提速（老用户的 settings.json 里只有两条旧默认）
+        assert!(c.iter().any(|(u, m)| *m && u.contains("gh-proxy.com")));
+        // 最后一项必须是原始地址、且标记为非镜像
+        assert_eq!(c.last().unwrap().0, pub_url);
+        assert!(!c.last().unwrap().1);
+        // 镜像数量有上限（每个最坏 12 s），不能无限堆
+        let nmirror = c.iter().filter(|(_, m)| *m).count();
+        assert!(nmirror <= 8, "镜像候选 {nmirror} 个，超过上限");
+        // 不能有重复 URL
+        let mut seen = std::collections::HashSet::new();
+        for (u, _) in &c {
+            assert!(seen.insert(u.clone()), "候选里出现重复：{u}");
+        }
+
+        // api.github.com 要带 Token，绝不走镜像
+        let api_url = "https://api.github.com/repos/o/r/releases/assets/1";
+        let c = download_candidates(api_url, &mirrors);
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].0, api_url);
+        assert!(!c[0].1);
+
+        // 非 GitHub 域名也不需要镜像
+        let other = "https://example.com/a.zip";
+        assert_eq!(download_candidates(other, &mirrors).len(), 1);
+    }
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("udt-fetch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).expect("建临时目录");
+        d
+    }
+
+    #[test]
+    fn skips_when_partial_is_already_the_whole_file() {
+        // "下完了但还没解压就被关掉"：体积已够，直接当完成，不再发请求
+        let d = tmp_dir("skip");
+        let dest = d.join("a.bin");
+        std::fs::write(&dest, vec![7u8; 4096]).expect("写整包");
+        let asset = Asset {
+            name: "a.bin".into(),
+            url: "http://127.0.0.1:1/never".into(),
+            size: 4096,
+        };
+        let mut hint = String::new();
+        let got = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            2_000,
+            &[],
+            Halt::none(),
+            &mut |_, h| hint = h.to_string(),
+        )
+        .expect("应直接返回已完成");
+        assert_eq!(got, Downloaded::Done(4096));
+        assert!(hint.contains("完整"), "提示要说明是已完整，实际：{hint}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// v1.45：速度看门狗的判决逻辑（不真的等 10 秒，直接把窗口拨到过去）
+    #[test]
+    fn speed_guard_verdicts() {
+        // 窗口内还没到 10 秒：不判
+        let mut g = SpeedGuard {
+            at: Instant::now(),
+            bytes: 0,
+            has_next: true,
+        };
+        assert!(!g.verdict(10 << 20), "刚开始不该判慢");
+        // 拨到 11 秒前、只下了 100 KB：判慢
+        let mut slow = SpeedGuard {
+            at: Instant::now() - std::time::Duration::from_secs(11),
+            bytes: 0,
+            has_next: true,
+        };
+        assert!(slow.verdict(100 * 1024), "11 秒 100 KB 应判慢");
+        // 同样时间下了 5 MB：不判，并且窗口重开
+        let mut fast = SpeedGuard {
+            at: Instant::now() - std::time::Duration::from_secs(11),
+            bytes: 0,
+            has_next: true,
+        };
+        assert!(!fast.verdict(5 << 20), "够快不该换源");
+        assert!(fast.at.elapsed().as_secs_f64() < 1.0, "窗口应重开");
+        // 没有下一个候选：再慢也不折腾
+        let mut last = SpeedGuard {
+            at: Instant::now() - std::time::Duration::from_secs(11),
+            bytes: 0,
+            has_next: false,
+        };
+        assert!(!last.verdict(1024), "最后一路不换");
+    }
+
+    /// v1.43：star 数的解析（离线单测，不联网）
+    #[test]
+    fn repo_stat_parses_stargazers() {
+        let body = br#"{"full_name":"ray-lea/argus","stargazers_count":12345,"forks_count":42}"#;
+        let st = parse_repo_stat(body, "ray-lea/argus").expect("应能解析");
+        assert_eq!(st.stars, 12345);
+        // 少字段要报错，而不是静静显示 0
+        assert!(parse_repo_stat(br#"{"full_name":"x/y"}"#, "x/y").is_err());
+        assert!(parse_repo_stat(b"{not json", "x/y").is_err());
+    }
+
+    #[test]
+    fn failed_download_leaves_no_half_file() {
+        // 连不上：全部候选失败 → 分片删掉（续传只保"进程被杀"，不保"下载失败"）
+        let d = tmp_dir("fail");
+        let dest = d.join("b.bin");
+        std::fs::write(&dest, vec![1u8; 1024]).expect("写分片");
+        let asset = Asset {
+            name: "b.bin".into(),
+            url: "http://127.0.0.1:1/never".into(),
+            size: 0,
+        };
+        let e = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            1_000,
+            &[],
+            Halt::none(),
+            &mut |_, _| {},
+        )
+        .expect_err("连不上必须报错");
+        assert!(e.starts_with("下载失败"), "错误信息前缀：{e}");
+        assert!(!dest.exists(), "失败后不该留下半截文件");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// v1.42 暂停 / 继续的端到端验证：本地慢速 HTTP 服务 + 真 Range。
+    ///
+    /// 断言三件事：①暂停后**分片还在**且长度等于停手时的字节数；
+    /// ②再跑一次就能接着下完，内容与原始载荷逐字节一致；③续传请求真的带了 `Range`。
+    #[test]
+    fn pause_then_resume_continues_from_partial() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let body: Vec<u8> = (0..400_000u32).map(|i| (i % 251) as u8).collect();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let addr = l.local_addr().expect("取地址");
+        let seen: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>> =
+            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen2 = seen.clone();
+        let body2 = body.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { break };
+                let mut buf = [0u8; 4096];
+                let n = s.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let range = req
+                    .lines()
+                    .find(|x| x.to_ascii_lowercase().starts_with("range:"))
+                    .map(|x| x.trim().to_string());
+                seen2.lock().map(|mut v| v.push(range.clone())).ok();
+                let start = range
+                    .as_deref()
+                    .and_then(|r| r.split('=').nth(1))
+                    .and_then(|v| v.split('-').next())
+                    .and_then(|v| v.trim().parse::<usize>().ok())
+                    .unwrap_or(0)
+                    .min(body2.len());
+                let part = &body2[start..];
+                let code = if start > 0 {
+                    "206 Partial Content"
+                } else {
+                    "200 OK"
+                };
+                let head = format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    part.len()
+                );
+                if s.write_all(head.as_bytes()).is_err() {
+                    continue;
+                }
+                for c in part.chunks(16 * 1024) {
+                    if s.write_all(c).is_err() {
+                        break;
+                    }
+                    let _ = s.flush();
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        });
+
+        let d = tmp_dir("pause");
+        let dest = d.join("p.bin");
+        let asset = Asset {
+            name: "p.bin".into(),
+            url: format!("http://{addr}/p.bin"),
+            size: body.len() as u64,
+        };
+        let pause = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let half = body.len() as u64 / 2;
+        let pw = &pause;
+        let first = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            5_000,
+            &[],
+            Halt::new(&pause, &cancel),
+            &mut |n, _| {
+                if n >= half {
+                    pw.store(true, Ordering::Relaxed);
+                }
+            },
+        )
+        .expect("暂停不是错误");
+        let got = match first {
+            Downloaded::Paused(n) => n,
+            other => panic!("第一轮应是暂停，实际 {other:?}"),
+        };
+        assert!(got > 0 && got < body.len() as u64, "应是半截：{got}");
+        assert_eq!(
+            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            got,
+            "暂停后分片必须留在磁盘上，长度等于停手时的字节数"
+        );
+
+        // 点"继续"：同一份分片 + 新一次请求
+        pause.store(false, Ordering::Relaxed);
+        let second = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            5_000,
+            &[],
+            Halt::new(&pause, &cancel),
+            &mut |_, _| {},
+        )
+        .expect("续传应成功");
+        assert_eq!(second, Downloaded::Done(body.len() as u64));
+        assert_eq!(
+            std::fs::read(&dest).expect("读回"),
+            body,
+            "续传后内容必须完整"
+        );
+        let ranges = seen.lock().map(|v| v.clone()).unwrap_or_default();
+        assert!(
+            ranges
+                .iter()
+                .flatten()
+                .any(|r| r == &format!("Range: bytes={got}-")),
+            "续传必须带 Range: bytes={got}-，实际 {ranges:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+}

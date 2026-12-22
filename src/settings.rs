@@ -1,0 +1,336 @@
+//! 界面偏好持久化：`data/settings.json`。
+//!
+//! 承载 FR-05.2（视图选择记忆）、FR-05.10（窗口位置/大小/视图/排序恢复）、
+//! FR-05.15 + U4（图标墙档位 64/48/32，默认 48）、FR-05.8（主题记忆）。
+//! 与 catalog.json 分开存：偏好损坏不该影响软件清单，反之亦然。
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+/// 右侧内容区的四种视图（FR-05.2）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum View {
+    /// ① 大图标：网格，图标为主，仅名称
+    #[default]
+    Large,
+    /// ② 小图标 + 简介：网格，图标 + 名称 + 两行简介
+    Small,
+    /// ③ 详细列表：多列，可点表头排序
+    Detail,
+    /// ④ 紧凑列表：单行密集
+    Compact,
+}
+
+impl View {
+    pub const ALL: [View; 4] = [View::Large, View::Small, View::Detail, View::Compact];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            View::Large => "大图标",
+            View::Small => "图标+简介",
+            View::Detail => "详细列表",
+            View::Compact => "紧凑列表",
+        }
+    }
+
+    pub fn from_arg(s: &str) -> Option<View> {
+        match s.to_ascii_lowercase().as_str() {
+            "large" | "大图标" => Some(View::Large),
+            "small" | "简介" => Some(View::Small),
+            "detail" | "详细" => Some(View::Detail),
+            "compact" | "紧凑" => Some(View::Compact),
+            _ => None,
+        }
+    }
+}
+
+/// 排序字段（仅详细列表视图生效，但状态全局记忆）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum Sort {
+    #[default]
+    Name,
+    Version,
+    Programs,
+    Size,
+    /// FR-05.2a：最近启动时间（没启动过的排最后）
+    Launched,
+}
+
+impl Sort {
+    #[allow(dead_code)]
+    pub const ALL: [Sort; 5] = [
+        Sort::Name,
+        Sort::Version,
+        Sort::Programs,
+        Sort::Size,
+        Sort::Launched,
+    ];
+
+    #[allow(dead_code)]
+    pub fn label(self) -> &'static str {
+        match self {
+            Sort::Name => "名称",
+            Sort::Version => "版本",
+            Sort::Programs => "程序数",
+            Sort::Size => "大小",
+            Sort::Launched => "最近启动",
+        }
+    }
+}
+
+/// 窗口几何（逻辑点）。全 0 表示"没有记录过"，用默认尺寸
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct WindowGeom {
+    #[serde(default)]
+    pub w: f32,
+    #[serde(default)]
+    pub h: f32,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
+}
+
+impl WindowGeom {
+    /// 尺寸可用（位置可能仍为 0，此时只恢复大小）
+    pub fn has_size(&self) -> bool {
+        self.w >= 640.0 && self.h >= 400.0
+    }
+
+    pub fn has_pos(&self) -> bool {
+        !(self.x == 0.0 && self.y == 0.0)
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub view: View,
+    /// 大图标视图的图标档位：64 / 48 / 32（U4 默认 48）
+    #[serde(default = "default_icon_size")]
+    pub icon_size: u32,
+    #[serde(default)]
+    pub sort: Sort,
+    #[serde(default)]
+    pub sort_desc: bool,
+    /// 主题：true=深色（原 U1 默认）；v1.10 起默认改为浅色卡片风（参考 LightC 界面基线）
+    #[serde(default)]
+    pub dark: bool,
+    #[serde(default)]
+    pub window: WindowGeom,
+    // ---- 更新策略（Q2 / FR-08.10 / FR-10.1 / FR-13.3）
+    /// 全局更新方式：自动静默 / 手动确认
+    #[serde(default)]
+    pub update_mode: UpdateMode,
+    /// 启动时是否检查更新
+    #[serde(default = "default_true")]
+    pub check_on_start: bool,
+    /// 距上次成功拉取源的最小间隔（小时）。0 = 每次启动都查
+    #[serde(default = "default_interval")]
+    pub update_interval_hours: u32,
+    /// 静默更新的单次下载体积上限（MB），0 = 用默认 512 MB 上限
+    #[serde(default)]
+    pub auto_update_max_mb: u32,
+    /// FR-08.4 下载镜像：模板列表，`{url}` 为原始地址占位；按序尝试后回落直连。
+    /// 只作用于公开 GitHub 资产（带凭据的 api 地址与私有库不走镜像，避免 token 外泄）。
+    #[serde(default = "default_mirrors")]
+    pub mirrors: Vec<String>,
+    /// FR-13.12（v1.33）：附加源。按顺序在主源之后拉取，**只补主源没有的包**
+    /// （同 id 一律主源胜出），用于订阅朋友推荐的清单。一行一个地址，空行忽略。
+    #[serde(default)]
+    pub extra_sources: Vec<String>,
+    /// 界面字号：80%~200%，5% 一档，默认 100%。
+    /// v1.16 起只乘字号与随字走的尺寸（不改 `pixels_per_point`），窗口尺寸恒定。
+    #[serde(default = "default_ui_scale")]
+    pub ui_scale: f32,
+    /// FR-14.6 回收站保留天数：超过这个天数的 `data/.trash/*` 在启动时清理；0 = 不自动清理
+    #[serde(default = "default_trash_days")]
+    pub trash_days: u32,
+    /// FR-05.24 展开模式：图标墙把包内每个程序平铺成独立图标（默认关）
+    #[serde(default)]
+    pub expand_programs: bool,
+    /// FR-06.7 启动后最小化自身（默认关；工具类软件被本程序遮住时可开）
+    #[serde(default)]
+    pub minimize_on_start: bool,
+    /// v1.34 托盘常驻：显示托盘图标（默认开，双击图标回主窗口）
+    #[serde(default = "default_true")]
+    pub tray_icon: bool,
+    /// v1.34 托盘常驻：点关闭时收进托盘而不是退出（默认关，避免"关不掉"的困惑）
+    #[serde(default)]
+    pub tray_on_close: bool,
+    /// v1.45 同时下载数量：1~5，默认 3。导入 / 其他版本 / 软件库更新共用一个闸门。
+    #[serde(default = "default_max_dl")]
+    pub max_dl: u8,
+    /// v1.47 保留旧版本：更新替换时把旧文件留一份在包目录 `.versions/<时间戳>/`。
+    /// 默认**不保留**（用户定的默认值）；单个包可用 `extra.keep_old` 覆盖。
+    #[serde(default)]
+    pub keep_old: bool,
+    #[serde(flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+/// v1.45：默认同时下 3 条（需求方指定）
+fn default_max_dl() -> u8 {
+    3
+}
+
+fn default_trash_days() -> u32 {
+    30
+}
+
+/// 默认两个国内常用的 GitHub 加速前缀（用户可清空，清空即纯直连）
+fn default_mirrors() -> Vec<String> {
+    vec![
+        "https://ghfast.top/{url}".to_string(),
+        "https://gh-proxy.com/{url}".to_string(),
+    ]
+}
+
+fn default_icon_size() -> u32 {
+    48
+}
+
+fn default_ui_scale() -> f32 {
+    1.0
+}
+
+/// 更新方式（Q2 已定：默认自动静默；条目可在清单里覆盖为 inherit / manual / ignore）
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateMode {
+    /// 自动静默：检查到新版本就直接替换（仍受 FR-08.14 闸门约束）
+    #[default]
+    Auto,
+    /// 手动确认：只提示，用户点「更新此包 / 全部更新」才动
+    Manual,
+}
+
+impl UpdateMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            UpdateMode::Auto => "自动静默",
+            UpdateMode::Manual => "手动确认",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            UpdateMode::Auto => {
+                "启动时检查到新版本即自动替换（旧版仍进 .versions），结果在状态行可见"
+            }
+            UpdateMode::Manual => "只在面板里提示，点按钮才下载替换",
+        }
+    }
+
+    pub fn from_arg(s: &str) -> Option<UpdateMode> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" | "silent" | "自动" | "静默" => Some(UpdateMode::Auto),
+            "manual" | "手动" | "提示" => Some(UpdateMode::Manual),
+            _ => None,
+        }
+    }
+}
+
+fn default_interval() -> u32 {
+    6
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            schema_version: 1,
+            view: View::Large,
+            icon_size: 48,
+            sort: Sort::Name,
+            sort_desc: false,
+            dark: false,
+            window: WindowGeom::default(),
+            update_mode: UpdateMode::Auto,
+            check_on_start: true,
+            update_interval_hours: 6,
+            auto_update_max_mb: 0,
+            mirrors: default_mirrors(),
+            extra_sources: Vec::new(),
+            ui_scale: 1.0,
+            trash_days: 30,
+            expand_programs: false,
+            minimize_on_start: false,
+            tray_icon: true,
+            tray_on_close: false,
+            max_dl: default_max_dl(),
+            keep_old: false,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+impl Settings {
+    /// 夹在安全区间：0.8~2.0（设置面板滑块同范围）。手改 settings.json 写进 0 / NaN / 10
+    /// 也不会把界面搞没。
+    pub fn ui_scale_clamped(&self) -> f32 {
+        if self.ui_scale.is_finite() {
+            self.ui_scale.clamp(0.8, 2.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// 静默更新的下载上限（字节）：0 表示用 512 MB 默认值
+    pub fn auto_update_limit_bytes(&self) -> u64 {
+        if self.auto_update_max_mb == 0 {
+            512u64 << 20
+        } else {
+            (self.auto_update_max_mb as u64) << 20
+        }
+    }
+}
+
+impl Settings {
+    pub fn path(root: &Path) -> PathBuf {
+        root.join("data").join("settings.json")
+    }
+
+    /// 读偏好；文件不存在或损坏一律回落到默认值（不阻塞启动、不弹错）
+    pub fn load(root: &Path) -> Self {
+        let p = Settings::path(root);
+        let Ok(bytes) = std::fs::read(&p) else {
+            return Settings::default();
+        };
+        match serde_json::from_slice::<Settings>(&bytes) {
+            Ok(s) => {
+                let mut s = s;
+                if s.schema_version == 0 {
+                    s.schema_version = 1;
+                }
+                if !matches!(s.icon_size, 64 | 48 | 32) {
+                    s.icon_size = 48;
+                }
+                s
+            }
+            Err(e) => {
+                println!("[settings] 解析失败，使用默认值：{e}");
+                Settings::default()
+            }
+        }
+    }
+
+    /// 原子写：.tmp → rename
+    pub fn save(&self, root: &Path) -> Result<(), String> {
+        let dir = root.join("data");
+        std::fs::create_dir_all(&dir).map_err(|e| format!("创建 data 目录失败：{e}"))?;
+        let tmp = dir.join("settings.json.tmp");
+        let target = dir.join("settings.json");
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| format!("序列化偏好失败：{e}"))?;
+        std::fs::write(&tmp, bytes).map_err(|e| format!("写 settings.json.tmp 失败：{e}"))?;
+        std::fs::rename(&tmp, &target).map_err(|e| format!("替换 settings.json 失败：{e}"))?;
+        Ok(())
+    }
+}

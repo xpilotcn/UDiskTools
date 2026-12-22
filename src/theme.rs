@@ -1,0 +1,233 @@
+//! 视觉层：配色、圆角、字号、控件尺寸。
+//!
+//! 参考基线：LightC 2.19.4 的浅色卡片风（见 `doc/assets/ref-lightc-2026.png`）：
+//! 暖白画布 + 纯白大圆角卡片 + 草绿强调色 + 胶囊选中 + 小字号灰阶层次。
+//! 深色是同一套结构的暗色映射，两份共用一个 `Palette` 接口，界面代码只读字段、不写死颜色。
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use eframe::egui::{self, Color32, CornerRadius, FontId, TextStyle};
+
+/// 全局字号缩放（80%~200%，1.0 = 设计基线）。
+///
+/// v1.16 起字号不再靠 `Context::set_zoom_factor`：那个会改 `pixels_per_point`，
+/// egui-winit 为保持"逻辑尺寸不变"会去改窗口物理大小，拖滑块时窗口会跟着变。
+/// 这里只乘字号与随字走的尺寸，`pixels_per_point` 一动不动，窗口大小恒定。
+static FONT_SCALE: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32 的位模式
+
+/// 下发字号缩放（设置面板与启动时各调一次）。
+pub fn set_scale(s: f32) {
+    FONT_SCALE.store(s.clamp(0.5, 3.0).to_bits(), Ordering::Relaxed);
+}
+
+/// 当前字号缩放。
+pub fn scale() -> f32 {
+    f32::from_bits(FONT_SCALE.load(Ordering::Relaxed))
+}
+
+/// 把一个"设计基准字号"换算成当前字号。界面里所有写死的字号都必须过这一层，
+/// 否则放大时会出现"正文变大、角标还是 9px"的断层。
+pub fn fs(base: f32) -> f32 {
+    base * scale()
+}
+
+/// 一套配色。所有界面代码都从这里取色，禁止在绘制处写 `Color32::from_rgb`。
+#[derive(Clone, Copy)]
+pub struct Palette {
+    /// 窗口画布底色（卡片之间的缝）
+    pub canvas: Color32,
+    /// 卡片底
+    pub card: Color32,
+    /// 卡片内嵌区块（浅一档的块，如首页磁盘行、空态区）
+    pub inner: Color32,
+    /// 分隔线 / 卡片描边
+    pub line: Color32,
+    /// 主文字
+    pub text: Color32,
+    /// 次级文字（副标题、说明）
+    pub text2: Color32,
+    /// 弱文字（提示、计数、占位）
+    pub muted: Color32,
+    /// 强调色（草绿）
+    pub accent: Color32,
+    /// 强调色按下态
+    pub accent_dark: Color32,
+    /// 强调色的浅底（图标块、标签底）
+    pub accent_weak: Color32,
+    /// 悬停底色
+    pub hover: Color32,
+    /// 错误/警告文字
+    pub warn: Color32,
+    /// 当前是否深色
+    pub dark: bool,
+}
+
+const LIGHT: Palette = Palette {
+    canvas: Color32::from_rgb(0xF3, 0xF3, 0xF0),
+    card: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+    inner: Color32::from_rgb(0xF7, 0xF7, 0xF4),
+    line: Color32::from_rgb(0xEA, 0xEA, 0xE4),
+    text: Color32::from_rgb(0x24, 0x24, 0x28),
+    text2: Color32::from_rgb(0x55, 0x55, 0x5D),
+    muted: Color32::from_rgb(0x6E, 0x6E, 0x78),
+    accent: Color32::from_rgb(0x1F, 0xBF, 0x5B),
+    accent_dark: Color32::from_rgb(0x0B, 0x7A, 0x38),
+    accent_weak: Color32::from_rgb(0xE7, 0xF8, 0xEE),
+    hover: Color32::from_rgb(0xF0, 0xF0, 0xEC),
+    warn: Color32::from_rgb(0xC0, 0x39, 0x2B),
+    dark: false,
+};
+
+const DARK: Palette = Palette {
+    canvas: Color32::from_rgb(0x17, 0x17, 0x1A),
+    card: Color32::from_rgb(0x1F, 0x1F, 0x23),
+    inner: Color32::from_rgb(0x26, 0x26, 0x2B),
+    line: Color32::from_rgb(0x30, 0x30, 0x36),
+    text: Color32::from_rgb(0xE9, 0xE9, 0xEC),
+    text2: Color32::from_rgb(0xB2, 0xB2, 0xBA),
+    muted: Color32::from_rgb(0x8E, 0x8E, 0x99),
+    accent: Color32::from_rgb(0x2B, 0xD2, 0x6B),
+    accent_dark: Color32::from_rgb(0x22, 0xB2, 0x59),
+    accent_weak: Color32::from_rgb(0x1A, 0x33, 0x24),
+    hover: Color32::from_rgb(0x2A, 0x2A, 0x30),
+    warn: Color32::from_rgb(0xFF, 0x7B, 0x72),
+    dark: true,
+};
+
+/// 按当前主题取配色。
+pub fn pal(ui: &egui::Ui) -> Palette {
+    if ui.visuals().dark_mode { DARK } else { LIGHT }
+}
+
+/// 把配色与尺寸写进 egui 样式。切主题后要重新调用（`App` 每帧比对一次，见 `App::sync_theme`）。
+pub fn apply(ctx: &egui::Context, dark: bool) {
+    let p = if dark { DARK } else { LIGHT };
+    let theme = if dark {
+        egui::Theme::Dark
+    } else {
+        egui::Theme::Light
+    };
+    let mut style = (*ctx.style_of(theme)).clone();
+    let v = &mut style.visuals;
+
+    v.dark_mode = dark;
+    v.override_text_color = Some(p.text);
+    v.panel_fill = p.canvas;
+    v.window_fill = p.card;
+    v.extreme_bg_color = p.inner;
+    v.faint_bg_color = p.inner;
+    v.window_stroke = egui::Stroke::new(1.0, p.line);
+    v.window_corner_radius = CornerRadius::same(14);
+    v.menu_corner_radius = CornerRadius::same(10);
+    v.window_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: if dark {
+            Color32::from_black_alpha(80)
+        } else {
+            Color32::from_black_alpha(18)
+        },
+    };
+    v.popup_shadow = v.window_shadow;
+
+    // 选中：绿色描边 + 很淡的绿底（列表/胶囊的选中态在绘制处另有处理）
+    v.selection.bg_fill = if dark {
+        p.accent_weak
+    } else {
+        Color32::from_rgb(0xEC, 0xFA, 0xF1)
+    };
+    v.selection.stroke = egui::Stroke::new(1.0, p.accent);
+    v.hyperlink_color = p.accent;
+
+    // 控件：白底 + 细描边 + 8 px 圆角；悬停换底色，按下用浅绿
+    let w = &mut v.widgets;
+    w.noninteractive.bg_fill = p.card;
+    w.noninteractive.bg_stroke = egui::Stroke::new(1.0, p.line);
+    w.noninteractive.fg_stroke = egui::Stroke::new(1.0, p.text2);
+    w.noninteractive.corner_radius = CornerRadius::same(8);
+
+    w.inactive.bg_fill = p.card;
+    w.inactive.weak_bg_fill = p.card;
+    w.inactive.bg_stroke = egui::Stroke::new(1.0, p.line);
+    // 滚动条滑块取的就是这一项（见 `ScrollStyle::foreground_color`）。
+    // 用 text2 而不是 text：常驻滚动条若用正文黑，会在白卡上像一根黑杠，太抢眼；
+    // 未激活控件的文字本来就该比激活态浅一档。
+    w.inactive.fg_stroke = egui::Stroke::new(1.0, p.text2);
+    w.inactive.corner_radius = CornerRadius::same(8);
+
+    w.hovered.bg_fill = p.hover;
+    w.hovered.weak_bg_fill = p.hover;
+    w.hovered.bg_stroke = egui::Stroke::new(1.0, p.line);
+    w.hovered.fg_stroke = egui::Stroke::new(1.0, p.text);
+    w.hovered.corner_radius = CornerRadius::same(8);
+
+    w.active.bg_fill = p.accent_weak;
+    w.active.weak_bg_fill = p.accent_weak;
+    w.active.bg_stroke = egui::Stroke::new(1.0, p.accent);
+    w.active.fg_stroke = egui::Stroke::new(1.0, p.accent_dark);
+    w.active.corner_radius = CornerRadius::same(8);
+
+    w.open.bg_fill = p.hover;
+    w.open.weak_bg_fill = p.hover;
+    w.open.bg_stroke = egui::Stroke::new(1.0, p.line);
+    w.open.corner_radius = CornerRadius::same(8);
+
+    // 字号：标题压到 19 px（参考图标题不夸张），正文 13.5 更接近系统界面观感
+    // 全部 × 字号缩放；行高/间距/滑块宽也跟着长，否则字一大就互相压。
+    let s = scale();
+    style.text_styles = [
+        (TextStyle::Heading, FontId::proportional(19.0 * s)),
+        (TextStyle::Body, FontId::proportional(13.5 * s)),
+        (TextStyle::Button, FontId::proportional(13.5 * s)),
+        (TextStyle::Small, FontId::proportional(11.0 * s)),
+        (TextStyle::Monospace, FontId::monospace(12.5 * s)),
+    ]
+    .into();
+
+    style.spacing.item_spacing = egui::vec2(8.0 * s, 7.0 * s);
+    style.spacing.button_padding = egui::vec2(10.0 * s, 5.0 * s);
+    style.spacing.window_margin = egui::Margin::same(12);
+    style.spacing.menu_margin = egui::Margin::same(8);
+    style.spacing.interact_size.y = 26.0 * s;
+    style.spacing.slider_width = 120.0 * s;
+
+    // 滚动条：两个默认行为叠在一起导致"完全看不见"——
+    // ① 主题把 `widgets.inactive.bg_fill` 设成卡片色，滑块取 bg_fill 就等于白底白条；
+    // ② egui 默认 `ScrollStyle::floating()`，`dormant_handle_opacity = 0`，静止时干脆不画。
+    // 弹窗被主窗口压扁后全靠滚动条提示"下面还有内容"，所以换成常驻（solid）+ 前景色滑块。
+    let mut scroll = egui::style::ScrollStyle::solid();
+    scroll.bar_width = 6.0 * s;
+    scroll.handle_min_length = 26.0 * s;
+    scroll.bar_outer_margin = 2.0;
+    scroll.foreground_color = true;
+    style.spacing.scroll = scroll;
+
+    ctx.set_style_of(theme, style);
+}
+
+/// 一张标准卡片：白色、14 px 圆角、1 px 描边、内边距 14/12。
+pub fn card(p: Palette) -> egui::Frame {
+    egui::Frame::new()
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0, p.line))
+        .corner_radius(CornerRadius::same(14))
+        .inner_margin(egui::Margin::symmetric(14, 12))
+}
+
+/// 主按钮：绿色实心胶囊。用于"开始扫描"这类主动作。
+pub fn primary<'a>(text: impl Into<egui::WidgetText>, p: Palette) -> egui::Button<'a> {
+    egui::Button::new(text.into().color(Color32::WHITE))
+        .fill(p.accent)
+        .corner_radius(CornerRadius::same(16))
+        .min_size(egui::vec2(0.0, 30.0))
+}
+
+/// 次按钮：白底细边胶囊。
+pub fn ghost<'a>(text: impl Into<egui::WidgetText>, p: Palette) -> egui::Button<'a> {
+    egui::Button::new(text)
+        .fill(p.card)
+        .stroke(egui::Stroke::new(1.0, p.line))
+        .corner_radius(CornerRadius::same(16))
+        .min_size(egui::vec2(0.0, 30.0))
+}

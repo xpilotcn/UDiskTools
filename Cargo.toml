@@ -1,0 +1,25 @@
+[package]
+name = "udisktools"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# 只启 glow（OpenGL）后端，不引入 wgpu；中文字体不内置，故仅保留 default_fonts
+# clipboard = egui-winit 自带的系统剪贴板后端（arboard）。有了它，所有 TextEdit
+# 的 Ctrl+C / Ctrl+V / Ctrl+X / Ctrl+A 都是框架原生行为，程序里不需要任何自写代码。
+eframe = { version = "0.38.1", default-features = false, features = [
+    "glow",
+    "default_fonts",
+    "clipboard",
+] }
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+# 仅解 deflate（GitHub 上的便携版 zip 都是 deflate）；不启 bzip2/zstd/aes 以控体积
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+
+# 便携单文件。v1.26 起不再刻意压体积（用户明确放宽）：opt-level 回到 3、关掉 fat LTO，
+# 构建也快得多；仍 strip 符号 + abort，保持单文件即可运行。
+[profile.release]
+opt-level = 3
+strip = true
+panic = "abort"

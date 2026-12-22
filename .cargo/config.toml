@@ -1,0 +1,9 @@
+# 本项目产物要拷到别人的电脑上跑，必须用通用指令集。
+# 用户级 ~/.cargo/config.toml 里有 `rustflags = ["-C","target-cpu=native"]`，
+# native 编出来的 exe 只在同款 CPU 上安全，换台机器可能直接"非法指令"崩溃。
+#
+# 为什么用 [target.*] 而不是 [build]：同一层级下 build.rustflags 会与全局合并，
+# 全局那句 native 排在后面反而生效；target 专属的 rustflags 是**替换** build.rustflags，
+# 才能把 native 彻底摘掉。x86-64 = 通用基线，任何 64 位 Windows 都能跑。
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-cpu=x86-64"]

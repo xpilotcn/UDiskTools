@@ -1,0 +1,212 @@
+//! 系统「打开文件」对话框（`GetOpenFileNameW`）。
+//!
+//! 只为一个按钮服务：新建包时挑一个 exe。刻意不引入 rfd / winapi crate，
+//! 手写 60 行 FFI 换来的是 exe 体积不涨（NFR-02 体积敏感）。
+
+#[cfg(windows)]
+mod imp {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    #[repr(C)]
+    struct OpenFileNameW {
+        l_struct_size: u32,
+        hwnd_owner: isize,
+        h_instance: isize,
+        lpstr_filter: *const u16,
+        lpstr_custom_filter: *mut u16,
+        n_max_cust_filter: u32,
+        n_filter_index: u32,
+        lpstr_file: *mut u16,
+        n_max_file: u32,
+        lpstr_file_title: *mut u16,
+        n_max_file_title: u32,
+        lpstr_initial_dir: *const u16,
+        lpstr_title: *const u16,
+        flags: u32,
+        n_file_offset: u16,
+        n_file_extension: u16,
+        lpstr_def_ext: *const u16,
+        l_cust_data: isize,
+        lpfn_hook: isize,
+        lp_template_name: *const u16,
+        pv_reserved: *mut core::ffi::c_void,
+        dw_reserved: u32,
+        flags_ex: u32,
+    }
+
+    #[link(name = "comdlg32")]
+    unsafe extern "system" {
+        fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+    }
+
+    pub fn pick_exe() -> Option<PathBuf> {
+        const OFN_READONLY: u32 = 0x0000_0001;
+        const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+        const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+        const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+        const OFN_EXPLORER: u32 = 0x0008_0000;
+
+        // egui 主线程没做 COM 初始化时 explorer 风格对话框可能直接返回失败；
+        // 幂等调用（重复返回 S_FALSE / RPC_E_CHANGED_MODE 都无所谓）
+        unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+
+        let mut buf = vec![0u16; 2048];
+        let filter: Vec<u16> = "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+        let title: Vec<u16> = "选择要加入软件包的程序\0".encode_utf16().collect();
+        let def_ext: Vec<u16> = "exe\0".encode_utf16().collect();
+
+        let mut ofn = OpenFileNameW {
+            l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
+            hwnd_owner: 0,
+            h_instance: 0,
+            lpstr_filter: filter.as_ptr(),
+            lpstr_custom_filter: std::ptr::null_mut(),
+            n_max_cust_filter: 0,
+            n_filter_index: 1,
+            lpstr_file: buf.as_mut_ptr(),
+            n_max_file: buf.len() as u32,
+            lpstr_file_title: std::ptr::null_mut(),
+            n_max_file_title: 0,
+            lpstr_initial_dir: std::ptr::null(),
+            lpstr_title: title.as_ptr(),
+            flags: OFN_EXPLORER
+                | OFN_FILEMUSTEXIST
+                | OFN_PATHMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_READONLY,
+            n_file_offset: 0,
+            n_file_extension: 0,
+            lpstr_def_ext: def_ext.as_ptr(),
+            l_cust_data: 0,
+            lpfn_hook: 0,
+            lp_template_name: std::ptr::null(),
+            pv_reserved: std::ptr::null_mut(),
+            dw_reserved: 0,
+            flags_ex: 0,
+        };
+
+        let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+        if ok == 0 {
+            return None;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+        if len == 0 {
+            return None;
+        }
+        Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        /// 结构体布局必须和 Win32 的 OPENFILENAMEW 一致（x64 = 152 字节），
+        /// 布局错了对话框会读写越界。
+        #[test]
+        fn layout_matches_win32() {
+            assert_eq!(std::mem::size_of::<OpenFileNameW>(), 152);
+        }
+    }
+}
+
+/// `SHBrowseForFolderW` 的 `BROWSEINFOW`（x64 = 64 字节）
+#[cfg(windows)]
+#[repr(C)]
+struct BrowseInfoW {
+    hwnd_owner: isize,
+    pidl_root: *const core::ffi::c_void,
+    psz_display_name: *mut u16,
+    lpsz_title: *const u16,
+    ul_flags: u32,
+    lpfn: isize,
+    l_param: isize,
+    i_image: i32,
+}
+
+/// 文件夹选择器（`SHBrowseForFolderW`）。v1.32 新增，给"跟另一块 U 盘对比"挑目录用。
+#[cfg(windows)]
+pub fn pick_dir(title: &str) -> Option<std::path::PathBuf> {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::OsStringExt;
+    use std::path::PathBuf;
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *const core::ffi::c_void;
+        fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, path: *mut u16) -> i32;
+    }
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
+        fn CoTaskMemFree(p: *const core::ffi::c_void);
+    }
+
+    const BIF_RETURNONLYFSDIRS: u32 = 0x0000_0001;
+    const BIF_EDITBOX: u32 = 0x0000_0010;
+    const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
+
+    unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
+
+    let mut shown = vec![0u16; 260];
+    let t: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut bi = BrowseInfoW {
+        hwnd_owner: 0,
+        pidl_root: std::ptr::null(),
+        psz_display_name: shown.as_mut_ptr(),
+        lpsz_title: t.as_ptr(),
+        ul_flags: BIF_RETURNONLYFSDIRS | BIF_EDITBOX | BIF_NEWDIALOGSTYLE,
+        lpfn: 0,
+        l_param: 0,
+        i_image: 0,
+    };
+    let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
+    if pidl.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) };
+    unsafe { CoTaskMemFree(pidl) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(0);
+    if len == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..len])))
+}
+
+#[cfg(not(windows))]
+pub fn pick_dir(_title: &str) -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(windows)]
+pub use imp::pick_exe;
+
+#[cfg(not(windows))]
+pub fn pick_exe() -> Option<std::path::PathBuf> {
+    None
+}
+
+#[cfg(all(windows, test))]
+mod dir_tests {
+    use super::*;
+
+    /// BROWSEINFOW 在 x64 上是 64 字节（8+8+8+8+4+pad+8+8+4+pad），
+    /// 布局错了 `SHBrowseForFolderW` 会读写越界。
+    #[test]
+    fn browseinfo_layout_matches_win32() {
+        assert_eq!(std::mem::size_of::<BrowseInfoW>(), 64);
+    }
+}

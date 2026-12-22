@@ -1,0 +1,386 @@
+{
+  "schema_version": 2,
+  "source_name": "我的软件源",
+  "updated_at": "2026-12-21T18:46:21+08:00",
+  "categories": [
+    {
+      "id": "cat_system",
+      "name": "系统工具",
+      "dir": "01-system",
+      "order": 10
+    },
+    {
+      "id": "cat_optimize",
+      "name": "Windows 优化",
+      "dir": "02-optimize",
+      "order": 15
+    },
+    {
+      "id": "cat_hardware",
+      "name": "硬件检测",
+      "dir": "03-hardware",
+      "order": 20
+    },
+    {
+      "id": "cat_file",
+      "name": "文件工具",
+      "dir": "04-file",
+      "order": 30
+    },
+    {
+      "id": "cat_network",
+      "name": "网络工具",
+      "dir": "05-network",
+      "order": 40
+    },
+    {
+      "id": "cat_media",
+      "name": "影音处理",
+      "dir": "06-media",
+      "order": 50
+    },
+    {
+      "id": "cat_image",
+      "name": "图像处理",
+      "dir": "07-image",
+      "order": 60
+    },
+    {
+      "id": "cat_dev",
+      "name": "开发工具",
+      "dir": "08-dev",
+      "order": 70
+    },
+    {
+      "id": "cat_office",
+      "name": "办公效率",
+      "dir": "09-office",
+      "order": 80
+    },
+    {
+      "id": "cat_security",
+      "name": "安全维护",
+      "dir": "10-security",
+      "order": 90
+    },
+    {
+      "id": "cat_other",
+      "name": "其他",
+      "dir": "11-other",
+      "order": 100
+    }
+  ],
+  "packages": [
+    {
+      "id": "arke",
+      "name": "Arke",
+      "category_id": "cat_optimize",
+      "description": "Rust + GPUI 写的现代 Windows 文件管理器：十万文件目录不卡顿、全盘秒搜、空格预览、多标签",
+      "version": "0.14.1",
+      "dir": "apps/02-optimize/arke",
+      "favorite": true,
+      "tags": [
+        "文件管理",
+        "开源",
+        "Rust"
+      ],
+      "programs": [
+        {
+          "id": "arke",
+          "name": "Arke（免安装 x64）",
+          "exe": "arke.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "AGPL-3.0；单文件便携版，首次运行可能弹 SmartScreen，选「仍要运行」即可",
+          "source": {
+            "asset_exclude": [
+              "*-setup.exe",
+              "*.sha256",
+              "*.minisig",
+              "*arm64*",
+              "*.pdb"
+            ],
+            "asset_include": "arke.exe",
+            "download_page": "https://github.com/Koimsurai/Arke/releases",
+            "repo": "Koimsurai/Arke",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-20T22:20:00+08:00",
+      "backup_keep": 1,
+      "icon": "icons/arke.png",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*.sha256",
+          "*.minisig",
+          "*arm64*",
+          "*.pdb"
+        ],
+        "asset_include": "arke.exe",
+        "homepage": "https://github.com/Koimsurai/Arke",
+        "repo": "Koimsurai/Arke",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 60819456,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-21T13:38:46+08:00"
+    },
+    {
+      "id": "argus",
+      "name": "Argus",
+      "category_id": "cat_optimize",
+      "description": "Rust + GPUI 的现代 Windows 任务管理器：进程树、性能曲线、30 天历史回溯、文件占用排查",
+      "version": "0.9.1",
+      "dir": "apps/02-optimize/argus",
+      "favorite": true,
+      "tags": [
+        "任务管理器",
+        "性能监控",
+        "开源",
+        "Rust"
+      ],
+      "programs": [
+        {
+          "id": "argus",
+          "name": "Argus（免安装 x64）",
+          "exe": "Argus.exe",
+          "default": true,
+          "run_as_admin": true,
+          "note": "AGPL-3.0；上游资产名带版本号，落盘统一重命名为 Argus.exe；以管理员运行才能看到全部进程与服务",
+          "source": {
+            "asset_exclude": [
+              "*-setup.exe",
+              "*arm64*",
+              "*.json",
+              "*.txt",
+              "*.sig"
+            ],
+            "asset_include": "Argus_*_x64.exe",
+            "download_page": "https://github.com/Ray-lea/Argus/releases",
+            "repo": "Ray-lea/Argus",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-20T22:20:00+08:00",
+      "backup_keep": 1,
+      "icon": "icons/argus.png",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "Argus_*_x64.exe",
+        "homepage": "https://argustask.com/",
+        "repo": "Ray-lea/Argus",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 60072448,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-21T13:38:46+08:00"
+    },
+    {
+      "id": "lightc",
+      "name": "LightC",
+      "category_id": "cat_optimize",
+      "description": "轻量 C 盘清理与空间分析：垃圾清理、社交软件专清、系统瘦身、大目录与全盘变化分析",
+      "version": "2.20.0",
+      "dir": "apps/02-optimize/lightc",
+      "favorite": true,
+      "tags": [
+        "磁盘清理",
+        "C盘",
+        "系统瘦身",
+        "开源"
+      ],
+      "programs": [
+        {
+          "id": "lightc",
+          "name": "LightC（便携版）",
+          "exe": "LightC.exe",
+          "default": true,
+          "run_as_admin": true,
+          "note": "Tauri 应用，上游以 zip 发布，整包解压替换；包内 LightC.portable / LightC.portable.json 是便携标记（保留才会把数据存本地而不写 AppData）；需要系统 WebView2 运行时（Win10 1803+ 一般自建，Win11 自带）",
+          "source": {
+            "download_page": "https://github.com/Chunyu33/light-c/releases",
+            "type": "bundle"
+          }
+        }
+      ],
+      "added_at": "2026-12-20T22:20:00+08:00",
+      "backup_keep": 1,
+      "icon": "icons/lightc.png",
+      "package_source": {
+        "asset_exclude": [
+          "*webview2*",
+          "*-setup.exe",
+          "*.sig",
+          "*.json",
+          "*.txt"
+        ],
+        "asset_include": "LightC_portable_x64_*.zip",
+        "homepage": "https://www.lightc.app/",
+        "repo": "Chunyu33/light-c",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 23630428,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-21T13:45:07+08:00"
+    },
+    {
+      "id": "tools3000",
+      "name": "Tools3000",
+      "category_id": "cat_optimize",
+      "description": "English · 简体中文说明 · Upgrade / 升级方式",
+      "version": "1.7.13",
+      "dir": "apps/02-optimize/tools3000",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "tools3000-gpuihost",
+          "name": "Tools3000_GpuiHost",
+          "exe": "Tools3000_GpuiHost.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：yuan278501381/Tools3000 的 v1.7.13，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "Tools3000-v1.7.13-win-x64-portable.zip",
+            "download_page": "https://github.com/yuan278501381/Tools3000/releases",
+            "repo": "yuan278501381/Tools3000",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-21T16:28:08+08:00",
+      "last_launched_at": "2026-12-21T16:30:55+08:00",
+      "note": "从 yuan278501381/Tools3000 一键导入（v1.7.13）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "Tools3000-v1.7.13-win-x64-portable.zip",
+        "homepage": "https://github.com/yuan278501381/Tools3000",
+        "repo": "yuan278501381/Tools3000",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-21T16:28:08+08:00"
+    },
+    {
+      "id": "geek",
+      "name": "Geek Uninstaller",
+      "category_id": "cat_optimize",
+      "description": "单文件便携卸载工具：快速列出已装程序，标准卸载后再深扫残留文件与注册表，顽固条目可强制卸载，支持切到 Microsoft Store 应用视图",
+      "version": "1.6.1.201",
+      "dir": "apps/02-optimize/geek",
+      "favorite": false,
+      "tags": [
+        "卸载",
+        "清理残留",
+        "绿色便携"
+      ],
+      "programs": [
+        {
+          "id": "geek",
+          "name": "Geek Uninstaller（免安装 x64）",
+          "exe": "geek.exe",
+          "default": true,
+          "run_as_admin": true,
+          "note": "免费版仅限个人非商业使用；卸载系统级软件需管理员权限；单文件绿色版，首次运行可能弹 SmartScreen",
+          "source": {
+            "download_page": "https://geekuninstaller.com/download",
+            "type": "direct",
+            "url": "https://geekuninstaller.com/geek.zip"
+          }
+        }
+      ],
+      "added_at": "2026-12-21T18:30:00+08:00",
+      "backup_keep": 1,
+      "direct_probe": {
+        "at": "2026-12-21T18:46:21+08:00",
+        "etag": "\"6b1ac5ca-4a4120\"",
+        "fp": "etag:\"6b1ac5ca-4a4120\"",
+        "last_modified": "Thu, 10 Dec 2026 15:31:22 GMT",
+        "len": 4866336
+      },
+      "package_source": {
+        "download_page": "https://geekuninstaller.com/download",
+        "homepage": "https://geekuninstaller.com/",
+        "type": "direct",
+        "update_strategy": "whole",
+        "url": "https://geekuninstaller.com/geek.zip",
+        "version": "1.6.1.201"
+      },
+      "size_bytes": 11966888,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-21T18:46:21+08:00"
+    },
+    {
+      "id": "rustyfiles",
+      "name": "RustyFiles",
+      "category_id": "cat_optimize",
+      "description": "Rust + GPUI 写的双栏文件管理器：标签页、双窗格、压缩包当目录浏览、空格快速预览，宣称「永不卡死」；Windows 便携版，另有 macOS 版（更新走 GitHub Release）",
+      "version": "1.3.2",
+      "dir": "apps/02-optimize/rustyfiles",
+      "favorite": false,
+      "tags": [
+        "文件管理",
+        "双窗格",
+        "开源",
+        "Rust"
+      ],
+      "programs": [
+        {
+          "id": "rustyfiles",
+          "name": "RustyFiles（免安装 x64）",
+          "exe": "current/rustyfiles.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：gelenmedya/rustyfiles 的 v1.3.2；启动的是 current/rustyfiles.exe 本体，跳过包内 Update.exe 自更新，版本由本工具统一管理",
+          "source": {
+            "asset_include": "rustyfiles-win-Portable.zip",
+            "download_page": "https://github.com/gelenmedya/rustyfiles/releases",
+            "repo": "gelenmedya/rustyfiles",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-21T18:35:09+08:00",
+      "note": "从 gelenmedya/rustyfiles 一键导入（v1.3.2）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "rustyfiles-win-Portable.zip",
+        "homepage": "https://github.com/gelenmedya/rustyfiles",
+        "repo": "gelenmedya/rustyfiles",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 173249109,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-21T18:35:09+08:00"
+    }
+  ],
+  "source_name": "我的软件源"
+}
