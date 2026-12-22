@@ -871,12 +871,93 @@ pub fn get_to_file_progress_from(
     })
 }
 
+/// 服务端不认 Range 时的哨兵：分片下载据此整体回退，绝不把全量写进某个分片。
+pub const NO_RANGE: &str = "服务端不支持分段";
+
+/// v1.65 分片下载：只取 `[start, end]`（含两端）这一段，写进一个**全新**的临时文件。
+///
+/// 与 [`get_to_file_progress_from`] 的区别是 Range **闭合**（`bytes=a-b`），
+/// 而且服务端必须回 206；回 200（不认 Range 的镜像/CDN）直接返回 [`NO_RANGE`]，
+/// 由上层整体放弃分片退回单连接——宁可慢，也不能拼出一份错位的文件。
+///
+/// 返回这一段实际落盘的字节数，由调用方核对是否等于段长（不等就是坏段）。
+#[allow(clippy::too_many_arguments)]
+pub fn get_range_to_file(
+    url: &str,
+    headers: &[(&str, &str)],
+    dest: &std::path::Path,
+    start: u64,
+    end: u64,
+    timeout_ms: u32,
+    halt: Halt<'_>,
+    progress: &mut dyn FnMut(u64),
+) -> Result<u64, String> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建下载目录失败：{e}"))?;
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(dest)
+        .map_err(|e| format!("打开分片文件失败：{e}"))?;
+
+    let mut hdrs: Vec<(&str, &str)> = headers.to_vec();
+    let range = format!("bytes={start}-{end}");
+    hdrs.push(("Range", &range));
+    hdrs.push(("Cache-Control", "no-cache"));
+
+    let mut bytes: u64 = 0;
+    let mut started = false;
+    let mut sink = |status: u32, c: &[u8]| -> Result<(), String> {
+        use std::io::Write;
+        if halt.stop().is_some() {
+            return Err(STOP_MARK.to_string());
+        }
+        if !started {
+            started = true;
+            if status != 206 {
+                return Err(NO_RANGE.to_string());
+            }
+        }
+        f.write_all(c).map_err(|e| format!("写入分片失败：{e}"))?;
+        bytes += c.len() as u64;
+        progress(bytes);
+        Ok(())
+    };
+    let want = end.saturating_sub(start) + 1;
+    let r = exchange(
+        "GET",
+        url,
+        &hdrs,
+        None,
+        Timing::dl(timeout_ms),
+        // 防呆：比段长多给 64 KB 余量，多出来的一律当异常
+        want + 64 * 1024,
+        &mut sink,
+    );
+    drop(sink);
+    match r {
+        Ok((status, _)) if (200..=299).contains(&status) => {
+            f.sync_all().map_err(|e| format!("同步分片失败：{e}"))?;
+            Ok(bytes)
+        }
+        // 停机哨兵：不是错误，上层看 halt 状态收尾
+        Err(e) if e == STOP_MARK => {
+            let _ = f.sync_all();
+            Err(STOP_MARK.to_string())
+        }
+        Err(e) => Err(e),
+        Ok((status, _)) => Err(format!("分片请求失败：HTTP {status}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
-
     /// 极简本地 HTTP 服务：按 `honor_range` 决定认不认 `Range`，只服务一次请求。
     /// 返回 (base_url, 收到的 Range 头)
     fn serve_once(

@@ -400,10 +400,19 @@ pub fn download(
 /// v1.42：`halt` 里带着暂停 / 取消开关，被喊停时返回 `Downloaded::Paused`（分片保留）。
 /// v1.45：速度看门狗——采样窗口（秒）、"算慢"的阈值（B/s）、一条任务最多自动换源几次。
 ///
-/// 10 秒是需求方定的节奏：镜像挂了或限速，十几兆的东西等 10 秒就能看出苗头，
-/// 又不至于刚起步（TCP 慢启动）就误判。
-const SPEED_WINDOW: f64 = 10.0;
-const SLOW_BPS: f64 = 120.0 * 1024.0;
+/// v1.65 判据换成"跟自己比"：不再用一条固定的 120 KB/s  Absolute 线，
+/// 而是看这一路有没有相对自己的起步速度明显掉下来。
+///
+/// 为什么改：固定阈值两头都不对——本来就只有 60 KB/s 的镜像会被反复判"慢"，
+/// 每次白等 10 秒去试下一个（常常还是 60 KB/s），一条 100 MB 的包能把候选链跑空；
+/// 反过来一路从 600 KB/s 掉到 200 KB/s（已经明显不对）却不触发。
+///
+/// 窗口从 10 秒缩到 5 秒：判据是相对的，误判风险小，就不用再等那么久才敢下结论。
+const SPEED_WINDOW: f64 = 5.0;
+/// 本窗口速度低于基线的这个比例 → 认为这路衰减了，换源。
+const DECAY_RATIO: f64 = 0.2;
+/// 绝对兜底（B/s）：基线本身就低到这个程度，说明这路没救，直接换。
+const HARD_FLOOR: f64 = 20.0 * 1024.0;
 const MAX_SWITCH: usize = 3;
 
 /// 一路候选上的测速窗口：每隔 `SPEED_WINDOW` 秒算一次这段的平均速度。
@@ -412,6 +421,9 @@ struct SpeedGuard {
     bytes: u64,
     /// 后面还有候选可换吗（最后一路就别折腾了）
     has_next: bool,
+    /// 这路的基线速度（B/s）。首块赛跑赢家直接用赛跑实测值（见 `download_progress`），
+    /// 其余情况留空，由第一个完整窗口自己算出来。
+    base: Option<f64>,
 }
 
 impl SpeedGuard {
@@ -419,17 +431,32 @@ impl SpeedGuard {
     fn verdict(&mut self, now: u64) -> bool {
         let dt = self.at.elapsed().as_secs_f64();
         // 没有下一个候选就不折腾：最后一路再慢也只能接着下
-        if !self.has_next || dt < SPEED_WINDOW {
+        if !self.has_next {
             return false;
         }
-        let inst = now.saturating_sub(self.bytes) as f64 / dt;
-        if inst >= SLOW_BPS || now <= self.bytes {
-            // 够快，或者压根没动（卡死的交给读取超时）：重新开窗
-            self.at = Instant::now();
-            self.bytes = now;
-            false
-        } else {
-            true
+        if now <= self.bytes {
+            // 这窗口压根没动：卡死的交给读取超时，别在这儿抢裁决
+            if dt >= SPEED_WINDOW {
+                self.at = Instant::now();
+                self.bytes = now;
+            }
+            return false;
+        }
+        if dt < SPEED_WINDOW {
+            return false;
+        }
+        let inst = (now - self.bytes) as f64 / dt;
+        self.at = Instant::now();
+        self.bytes = now;
+        match self.base {
+            // 第一个完整窗口：这就是这路的基线，除了"低到没法看"之外不据此判死
+            None => {
+                self.base = Some(inst.max(1.0));
+                inst < HARD_FLOOR
+            }
+            // 之后每个窗口跟基线比。地板取 `HARD_FLOOR` 的一半，免得基线很小时
+            // 相对阈值低到几乎不可能触发（5 KB/s 的 20% 是 1 KB/s，等于不判）
+            Some(b) => inst < (b * DECAY_RATIO).max(HARD_FLOOR * 0.5),
         }
     }
 }
@@ -646,7 +673,10 @@ fn pick_lane(sizes: &[u64], winner: isize) -> Option<usize> {
 /// 真下起来却挤牙膏（限速、拥塞）。赛跑用"真的写进 256 KB 磁盘"当判据，
 /// 把这种情况挑出来。赢家的临时文件直接改名成 `dest`，主流程按已有长度续传。
 ///
-/// 返回 `Some((赢家索引, 已落盘字节))`；`None` = 没跑成（取消、两路都没写出东西）。
+/// 返回 `Some((赢家索引, 已落盘字节, 赢家耗时毫秒))`；`None` = 没跑成（取消、
+/// 两路都没写出东西）。耗时是给看门狗当基线用的：赛跑实测出来的速度比
+/// "第一个 5 秒窗口的平均值"更准，还能省掉一个窗口的等待。
+#[allow(clippy::too_many_arguments)]
 fn race_first_block(
     cands: &[(String, bool)],
     headers: &[(&str, &str)],
@@ -655,7 +685,7 @@ fn race_first_block(
     timeout_ms: u32,
     halt: Halt<'_>,
     progress: &mut dyn FnMut(u64, &str),
-) -> Option<(usize, u64)> {
+) -> Option<(usize, u64, u64)> {
     let lanes = cands.len().min(RACE_LANES);
     if lanes < 2 {
         return None;
@@ -674,6 +704,9 @@ fn race_first_block(
     }
     let stop_all = std::sync::atomic::AtomicBool::new(false);
     let winner = std::sync::atomic::AtomicIsize::new(-1);
+    // 赢家凑够 256 KB 的时刻（相对赛跑起点的毫秒数），给看门狗当基线
+    let won_ms = std::sync::atomic::AtomicU64::new(0);
+    let t_start = Instant::now();
     let cleanup = |skip: Option<usize>| {
         for (i, t) in tmps.iter().enumerate() {
             if Some(i) != skip {
@@ -689,6 +722,7 @@ fn race_first_block(
             let tmp = tmps[i].clone();
             let stop_all = &stop_all;
             let winner = &winner;
+            let won_ms = &won_ms;
             // 镜像超时照样压到 12 s（跟主循环一致）
             let tmo = if mirrored {
                 timeout_ms.min(12_000)
@@ -707,7 +741,11 @@ fn race_first_block(
                             )
                             .is_ok()
                     {
-                        // 抢到了：让所有股在下一个读块前停手（含自己）
+                        // 抢到了：记下时刻（给看门狗当基线），并让所有股在下一个读块前停手
+                        won_ms.store(
+                            t_start.elapsed().as_millis().max(1) as u64,
+                            std::sync::atomic::Ordering::SeqCst,
+                        );
                         stop_all.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 };
@@ -725,7 +763,6 @@ fn race_first_block(
         }
         // 主线程：`progress` 是 `&mut`，只能在这一条线程上喂进度，所以这里轮询
         // 各股临时文件的大小，把最大值报上去（用户看到的是"越跑越多"，不是死等）
-        let t0 = Instant::now();
         loop {
             let got = tmps
                 .iter()
@@ -735,7 +772,7 @@ fn race_first_block(
             progress(got, "首块赛跑，抢最快的那条…");
             if winner.load(std::sync::atomic::Ordering::SeqCst) >= 0
                 || halt.stop().is_some()
-                || t0.elapsed().as_millis() >= RACE_BUDGET_MS as u128
+                || t_start.elapsed().as_millis() >= RACE_BUDGET_MS as u128
             {
                 break;
             }
@@ -766,7 +803,201 @@ fn race_first_block(
         let _ = std::fs::remove_file(&tmps[pick]);
     }
     cleanup(Some(pick));
-    Some((pick, got))
+    // 赢家没凑够 256 KB（预算到期收网）时，耗时就是整个预算，写清楚免得基线偏高
+    let ms = match won_ms.load(std::sync::atomic::Ordering::SeqCst) {
+        0 => t_start.elapsed().as_millis().max(1) as u64,
+        n => n,
+    };
+    Some((pick, got, ms))
+}
+
+// ---- v1.65：4 路 Range 分片 -------------------------------------------------
+/// 同时开几条连接。4 条是折中：公益镜像对并发很敏感，再多容易 429。
+const SEGS: usize = 4;
+/// 剩余体积小于这个数就不分片：每条连接都要重新握手一次，摊不开。
+const SEG_MIN_REMAIN: u64 = 8 * 1024 * 1024;
+/// 每段至少这么大，不够就少分几条。
+const SEG_MIN_CHUNK: u64 = 2 * 1024 * 1024;
+/// 总进度这么久一点没动，就判卡死、退回单连接。
+const SEG_IDLE_MS: u64 = 20_000;
+
+/// 分片下载的三种结局。
+enum SegOutcome {
+    /// 每段都齐了，`dest` 已是完整文件
+    Done(u64),
+    /// 不支持分段 / 某段坏了 / 卡死 → 上层退回单连接
+    Fallback,
+    /// 用户暂停或取消
+    Stopped(Stop),
+}
+
+/// v1.65 四路 Range 分片：对**同一条**候选开 `lanes` 条连接，各取一段写进
+/// `.seg{k}-<文件名>`，全部齐了再按序拼到 `dest` 后面。
+///
+/// 只用同一条 URL——多条镜像同时下同一份文件，最后拼起来对不上号时无法判定
+/// 谁的字节是错的。锁死一条，出问题就是"这条不行"，回退很干净。
+///
+/// `have` 是 `dest` 上已有的字节（首块赛跑赢来的那 256 KB），分片只覆盖它之后的部分，
+/// 所以拼完不需要重下开头。
+#[allow(clippy::too_many_arguments)]
+fn segmented(
+    cand: &(String, bool),
+    headers: &[(&str, &str)],
+    dest: &Path,
+    have: u64,
+    size: u64,
+    timeout_ms: u32,
+    halt: Halt<'_>,
+    progress: &mut dyn FnMut(u64, &str),
+) -> SegOutcome {
+    let remain = size.saturating_sub(have);
+    if remain < SEG_MIN_REMAIN {
+        return SegOutcome::Fallback;
+    }
+    let lanes = SEGS.min((remain / SEG_MIN_CHUNK) as usize);
+    if lanes < 2 {
+        return SegOutcome::Fallback;
+    }
+    let Some(dir) = dest.parent() else {
+        return SegOutcome::Fallback;
+    };
+    let fname = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    // 段边界：[have, size) 等分，最后一段吃掉除不尽的余数
+    let chunk = remain / lanes as u64;
+    let mut ranges: Vec<(u64, u64)> = Vec::with_capacity(lanes);
+    for k in 0..lanes {
+        let a = have + chunk * k as u64;
+        let b = if k + 1 == lanes {
+            size
+        } else {
+            have + chunk * (k + 1) as u64
+        };
+        ranges.push((a, b - 1));
+    }
+    let tmps: Vec<PathBuf> = (0..lanes)
+        .map(|k| dir.join(format!(".seg{k}-{fname}")))
+        .collect();
+    let wipe = || {
+        for t in &tmps {
+            let _ = std::fs::remove_file(t);
+        }
+    };
+    wipe();
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let done = std::sync::atomic::AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<Result<u64, String>>>> =
+        (0..lanes).map(|_| std::sync::Mutex::new(None)).collect();
+    let tmo = if cand.1 {
+        timeout_ms.min(12_000)
+    } else {
+        timeout_ms
+    };
+
+    std::thread::scope(|s| {
+        for k in 0..lanes {
+            let url = cand.0.as_str();
+            let (a, b) = ranges[k];
+            let tmp = tmps[k].clone();
+            let stop = &stop;
+            let done = &done;
+            let slot = &slots[k];
+            s.spawn(move || {
+                let r = net::get_range_to_file(
+                    url,
+                    headers,
+                    &tmp,
+                    a,
+                    b,
+                    tmo,
+                    halt.with_switch(stop),
+                    &mut |_| {},
+                );
+                // 一段出事就让别的段也停手，别白烧流量
+                if r.is_err() {
+                    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                if let Ok(mut g) = slot.lock() {
+                    *g = Some(r);
+                }
+                done.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+        // `progress` 是 `&mut`，只能主线程喂，所以在这儿轮询各段文件大小求和
+        let mut last = have;
+        let mut last_at = Instant::now();
+        loop {
+            let got: u64 = have
+                + tmps
+                    .iter()
+                    .map(|t| std::fs::metadata(t).map(|m| m.len()).unwrap_or(0))
+                    .sum::<u64>();
+            progress(got, "分片加速下载中…");
+            if done.load(std::sync::atomic::Ordering::SeqCst) >= lanes || halt.stop().is_some() {
+                break;
+            }
+            if got > last {
+                last = got;
+                last_at = Instant::now();
+            } else if last_at.elapsed().as_millis() >= SEG_IDLE_MS as u128 {
+                // 一点没动：别耗着，让上层回退单连接
+                stop.store(true, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(150));
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // scope 退出 = 所有段都收手了，这时动这些文件才安全
+
+    if let Some(st) = halt.stop() {
+        wipe();
+        return SegOutcome::Stopped(st);
+    }
+    // 每段都得齐、字节数还得跟段长一个不差：差一个字节拼出来就是坏文件
+    for k in 0..lanes {
+        let want = ranges[k].1 - ranges[k].0 + 1;
+        let ok = match slots[k].lock().map(|g| g.clone()) {
+            Ok(Some(Ok(n))) => n == want,
+            _ => false,
+        };
+        if !ok {
+            wipe();
+            return SegOutcome::Fallback;
+        }
+    }
+    // 拼接：dest 已有 have 字节，按序追加，最后把长度钉死成 size
+    let mut out = match std::fs::OpenOptions::new().write(true).open(dest) {
+        Ok(f) => f,
+        Err(_) => {
+            wipe();
+            return SegOutcome::Fallback;
+        }
+    };
+    let joined = (|| -> std::io::Result<()> {
+        use std::io::{Seek, SeekFrom, Write};
+        out.seek(SeekFrom::End(0))?;
+        for t in &tmps {
+            let mut src = std::fs::File::open(t)?;
+            std::io::copy(&mut src, &mut out)?;
+        }
+        out.set_len(size)?;
+        out.flush()
+    })();
+    wipe();
+    match joined {
+        Ok(()) => SegOutcome::Done(size),
+        Err(e) => {
+            // 拼到一半失败：把 dest 截回赛跑留下的那截，否则主循环会从一个
+            // "看着像进度、其实错位"的长度续传，拼出来的文件是坏的
+            let _ = out.set_len(have);
+            crate::log::info(format!("分片拼接失败（{e}），回退单连接续传"));
+            SegOutcome::Fallback
+        }
+    }
 }
 
 // 与 net 层同理：这些参数共同描述"这一次下载"，平铺比打包更好读。
@@ -841,23 +1072,27 @@ pub fn download_progress(
     let total = cands.len();
 
     let mut start = have;
+    // 赛跑实测出来的速度（B/s），给主循环第一路当看门狗基线
+    let mut lead_bps: Option<f64> = None;
     // v1.64：首块赛跑——只有"从零开始"才有意义（已有分片的直接按测速顺序续传，
-    // 再赛跑等于把已下的那截丢掉重下）。门槛：至少 2 路、包不小于 4 MB。
+    // 再赛跑等于把已下的那截丢掉重下）。门槛：至少 2 路、包不小于 16 MB。
     if have == 0
         && cands.len() >= 2
         && (asset.size == 0 || asset.size >= RACE_MIN_BYTES)
-        && let Some((idx, got)) = race_first_block(
+        && let Some((idx, got, ms)) = race_first_block(
             &cands, &headers, dest, max_bytes, timeout_ms, halt, progress,
         )
     {
         if let Some(s) = halt.stop() {
             return stop_outcome(dest, s, progress);
         }
+        lead_bps = Some(got as f64 * 1000.0 / ms.max(1) as f64);
         crate::log::info(format!(
-            "首块赛跑（{}）：{} 抢到（已落盘 {:.0} KB），由它继续",
+            "首块赛跑（{}）：{} 抢到（已落盘 {:.0} KB，{:.0} KB/s），由它继续",
             asset.name,
             short_host(&cands[idx].0, cands[idx].1),
-            got as f64 / 1024.0
+            got as f64 / 1024.0,
+            lead_bps.unwrap_or(0.0) / 1024.0
         ));
         // 赢家挪到第一位；其余保持原序，原始地址仍在最后
         let w = cands.remove(idx);
@@ -865,6 +1100,28 @@ pub fn download_progress(
         start = got;
     }
     let mut errs: Vec<String> = Vec::new();
+    // v1.65：四路 Range 分片。赛跑已经把最快的镜像排到了第一位，就用它开 4 条连接
+    // 同时下——单连接被镜像限速到 60 KB/s 时，这才是唯一能真的把带宽吃满的办法。
+    // 失败/不支持（回退单连接）时 `segmented` 已把 `dest` 截回 `start`，续传不会错位。
+    if asset.size > 0 && (asset.size as f64) < max_bytes as f64 && !cands.is_empty() {
+        match segmented(
+            &cands[0], &headers, dest, start, asset.size, timeout_ms, halt, progress,
+        ) {
+            SegOutcome::Done(n) => {
+                crate::log::info(format!(
+                    "四路分片下载完成：{}（{:.1} MB）",
+                    asset.name,
+                    n as f64 / 1048576.0
+                ));
+                return Ok(Downloaded::Done(n));
+            }
+            SegOutcome::Stopped(s) => return stop_outcome(dest, s, progress),
+            SegOutcome::Fallback => {
+                // 分片没成：以磁盘实际长度为准继续单连接
+                start = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+            }
+        }
+    }
     // v1.45：速度看门狗。同一路连续 `SPEED_WINDOW` 秒都跑不到 `SLOW_BPS`，
     // 就让下载层停手（`Stop::Switch`）、保留分片，换下一个候选带 Range 接着下。
     // 只在"还有别的候选"时切，且一条任务最多切 `MAX_SWITCH` 次，免得来回横跳。
@@ -891,10 +1148,13 @@ pub fn download_progress(
             timeout_ms
         };
         let has_next = i + 1 < total && switches < MAX_SWITCH;
+        // 第一路手里有赛跑实测速度就直接当基线，省掉一个窗口的观察期
+        let base = if i == 0 { lead_bps } else { None };
         let mut guard = SpeedGuard {
             at: Instant::now(),
             bytes: start,
             has_next,
+            base,
         };
         let mut cb = |n: u64| {
             if guard.has_next && guard.verdict(n) {
@@ -1321,9 +1581,19 @@ mod tests {
             Halt::none(),
             &mut |_, _| {},
         );
-        let (idx, got) = r.expect("赛跑应该抢到一条");
-        assert!(got >= RACE_BYTES, "赢家至少落 256 KB，实际 {got}");
+        let (idx, got, ms) = r.expect("赛跑应该抢到一条");
+        // 只断言"真的写出了东西"：落多少完全看当时网络，硬要求 256 KB
+        // 会在慢链路上假失败（链路 40 KB/s 时 3 秒预算凑不出 256 KB，属正常收网）
+        assert!(got > 0, "赛跑应至少落一些字节，实际 {got}");
         assert!(idx < cands.len());
+        assert!(
+            (1..=RACE_BUDGET_MS).contains(&ms),
+            "耗时应落在预算内，实际 {ms} ms"
+        );
+        if got >= RACE_BYTES {
+            // 真抢到了：时刻必须是"凑够 256 KB"的那一刻，不能是整个预算
+            assert!(ms < RACE_BUDGET_MS, "赢家的耗时不该等于预算，实际 {ms} ms");
+        }
         assert_eq!(
             std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
             got,
@@ -1344,6 +1614,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).expect("建临时目录");
         d
+    }
+
+    /// 能扛多路并发的极简 HTTP 服务：按 `honor_range` 决定认不认 `Range`。
+    /// 返回 (base_url, 命中计数) —— 计数用来断言"真的开了 4 条连接"。
+    fn serve_multi(
+        body: std::sync::Arc<Vec<u8>>,
+        honor_range: bool,
+        times: usize,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let addr = l.local_addr().expect("取地址");
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        std::thread::spawn(move || {
+            for _ in 0..times {
+                let Ok((mut s, _)) = l.accept() else { return };
+                h2.fetch_add(1, Ordering::SeqCst);
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                        }
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let range = text.lines().find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+                    let (code, payload, extra) = match (&range, honor_range) {
+                        (Some(r), true) => {
+                            let spec = r.trim_start_matches("bytes=");
+                            let (a, b) = spec.split_once('-').expect("Range 形如 a-b");
+                            let a: usize = a.parse().expect("起点");
+                            let b: usize = if b.is_empty() {
+                                body.len() - 1
+                            } else {
+                                b.parse().expect("终点")
+                            };
+                            let b = b.min(body.len() - 1);
+                            (
+                                206,
+                                body[a..=b].to_vec(),
+                                format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len()),
+                            )
+                        }
+                        _ => (200, body.to_vec(), String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\n{extra}Accept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(&payload);
+                    let _ = s.flush();
+                });
+            }
+        });
+        (format!("http://{addr}/blob"), hits)
+    }
+
+    /// v1.65 四路分片：段边界、段长校验、按序拼接、临时件清理，全在本地验，
+    /// 不碰外网。拼错一个字节这份数据就对不上（每字节是 i % 251）。
+    #[test]
+    fn segmented_joins_lanes_into_original() {
+        use std::sync::atomic::Ordering;
+        let body: Vec<u8> = (0..20 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let len = body.len() as u64;
+        let (url, hits) = serve_multi(std::sync::Arc::new(body.clone()), true, SEGS);
+        let d = tmp_dir("seg");
+        let dest = d.join("out.bin");
+        // 假装首块赛跑已经赢下前 256 KB
+        let have = 256 * 1024u64;
+        std::fs::write(&dest, &body[..have as usize]).expect("写已有分片");
+
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = segmented(
+            &(url, false),
+            &[],
+            &dest,
+            have,
+            len,
+            10_000,
+            Halt::new(&pause, &cancel),
+            &mut |_, _| {},
+        );
+        match r {
+            SegOutcome::Done(n) => assert_eq!(n, len, "总长应等于资产体积"),
+            _ => panic!("四路分片应该成功"),
+        }
+        let got = std::fs::read(&dest).expect("读回成品");
+        assert_eq!(got.len(), body.len(), "成品长度不对");
+        assert!(got == body, "四段拼出来的内容必须与原始数据逐字节相同");
+        assert_eq!(hits.load(Ordering::SeqCst), SEGS, "应该真的开了 4 条连接");
+        let left: Vec<String> = std::fs::read_dir(&d)
+            .expect("列目录")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".seg"))
+            .collect();
+        assert!(left.is_empty(), "分片临时件没清干净：{left:?}");
+        assert_eq!(
+            std::fs::read_dir(&d).unwrap().count(),
+            1,
+            "完工后目录里只该剩成品"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 服务端不认 Range（回 200 全量）时必须整体回退，且 `dest` 要停回原样，
+    /// 否则主循环会从一个错位的长度续传，拼出坏文件。
+    #[test]
+    fn segmented_falls_back_when_server_ignores_range() {
+        let body = vec![7u8; 12 * 1024 * 1024];
+        let (url, _hits) = serve_multi(std::sync::Arc::new(body.clone()), false, SEGS);
+        let d = tmp_dir("segnorange");
+        let dest = d.join("out.bin");
+        let have = 1024 * 1024u64;
+        std::fs::write(&dest, &body[..have as usize]).expect("写已有分片");
+
+        let pause = std::sync::atomic::AtomicBool::new(false);
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let r = segmented(
+            &(url, false),
+            &[],
+            &dest,
+            have,
+            body.len() as u64,
+            10_000,
+            Halt::new(&pause, &cancel),
+            &mut |_, _| {},
+        );
+        assert!(
+            matches!(r, SegOutcome::Fallback),
+            "不认 Range 时必须回退单连接"
+        );
+        assert_eq!(
+            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            have,
+            "回退后 dest 必须还是原来那截分片"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -1374,37 +1793,61 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// v1.45：速度看门狗的判决逻辑（不真的等 10 秒，直接把窗口拨到过去）
+    /// 速度看门狗的判决逻辑（不真的等 5 秒，直接把窗口拨到过去）
+    fn guard(secs: u64, bytes: u64, has_next: bool, base: Option<f64>) -> SpeedGuard {
+        SpeedGuard {
+            at: Instant::now() - std::time::Duration::from_secs(secs),
+            bytes,
+            has_next,
+            base,
+        }
+    }
+    const KB: f64 = 1024.0;
+
+    /// v1.65：判据改成"跟自己比"——同一路掉到基线的 20% 以下才换
     #[test]
     fn speed_guard_verdicts() {
-        // 窗口内还没到 10 秒：不判
-        let mut g = SpeedGuard {
-            at: Instant::now(),
-            bytes: 0,
-            has_next: true,
-        };
-        assert!(!g.verdict(10 << 20), "刚开始不该判慢");
-        // 拨到 11 秒前、只下了 100 KB：判慢
-        let mut slow = SpeedGuard {
-            at: Instant::now() - std::time::Duration::from_secs(11),
-            bytes: 0,
-            has_next: true,
-        };
-        assert!(slow.verdict(100 * 1024), "11 秒 100 KB 应判慢");
-        // 同样时间下了 5 MB：不判，并且窗口重开
-        let mut fast = SpeedGuard {
-            at: Instant::now() - std::time::Duration::from_secs(11),
-            bytes: 0,
-            has_next: true,
-        };
-        assert!(!fast.verdict(5 << 20), "够快不该换源");
-        assert!(fast.at.elapsed().as_secs_f64() < 1.0, "窗口应重开");
+        // 窗口没到：不判
+        let mut g = guard(1, 0, true, None);
+        assert!(!g.verdict(10 << 20), "窗口没到不该判");
+
+        // 第一个完整窗口跑出 512 KB/s：这是基线，不当场判死；窗口重开
+        let mut g = guard(6, 0, true, None);
+        assert!(!g.verdict(3 << 20), "首窗 512 KB/s 不该判");
+        assert_eq!(
+            g.base.map(|b| (b / KB).round() as i64),
+            Some(512),
+            "首窗速度应记为基线"
+        );
+        assert!(g.at.elapsed().as_secs_f64() < 1.0, "窗口应重开");
+
+        // 同样这路下一窗只跑到 30 KB/s（基线的 6%）：判
+        let mut g = guard(6, 3 << 20, true, Some(512.0 * KB));
+        assert!(g.verdict((3 << 20) + 180 * 1024), "掉到基线 6% 应换源");
+
+        // 掉到 400 KB/s（基线的 78%）：不判——这是正常的网络抖动
+        let mut g = guard(6, 0, true, Some(512.0 * KB));
+        assert!(!g.verdict(2400 * 1024), "基线的 78% 不该换源");
+
+        // 本来就慢的镜像（基线 50 KB/s）掉到 20 KB/s（40%）：不判。
+        // 这正是旧判据的毛病——固定 120 KB/s 会让它每 10 秒白切一次
+        let mut g = guard(6, 0, true, Some(50.0 * KB));
+        assert!(!g.verdict(120 * 1024), "慢镜像的相对衰减不该被误杀");
+
+        // 但基线 50 KB/s 一路掉到 4 KB/s（8%）就该换，绝对地板 10 KB/s
+        let mut g = guard(6, 0, true, Some(50.0 * KB));
+        assert!(g.verdict(24 * 1024), "掉到 4 KB/s 应换源");
+
+        // 首窗就低到没法看（5 KB/s < 20 KB/s 地板）：当场换
+        let mut g = guard(6, 0, true, None);
+        assert!(g.verdict(30 * 1024), "首窗 5 KB/s 应直接换");
+
+        // 窗口里压根没动：交给读取超时，不在这儿抢裁决
+        let mut g = guard(6, 0, true, None);
+        assert!(!g.verdict(0), "没动不该由看门狗裁决");
+
         // 没有下一个候选：再慢也不折腾
-        let mut last = SpeedGuard {
-            at: Instant::now() - std::time::Duration::from_secs(11),
-            bytes: 0,
-            has_next: false,
-        };
+        let mut last = guard(6, 0, false, None);
         assert!(!last.verdict(1024), "最后一路不换");
     }
 
