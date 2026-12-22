@@ -4857,6 +4857,9 @@ impl App {
         let mut queue_clear = false;
         let mut toggle_pause = false;
         let mut cancel_apply = false;
+        // v1.59：更新批量的「全部暂停 / 全部继续」
+        let mut pause_all_upd = false;
+        let mut resume_all_upd = false;
         let mut open_path: Option<PathBuf> = None;
 
         egui::Area::new(egui::Id::unique("dl_center"))
@@ -5413,6 +5416,40 @@ impl App {
                             });
                             ui.add_space(3.0);
                             thin_bar(ui, p, b_frac, p.accent_dark);
+                            // v1.59：这一批的暂停/继续也放在这里，跟面板里的按钮一致
+                            let b_live = self.batch_live();
+                            let b_paused = self.batch_paused_n();
+                            if b_live || b_paused > 0 {
+                                ui.add_space(3.0);
+                                ui.horizontal(|ui| {
+                                    if b_paused > 0
+                                        && act_button(
+                                            ui,
+                                            p,
+                                            Some(Icon::Play),
+                                            &format!("继续全部更新（{b_paused}）"),
+                                            ActKind::Subtle,
+                                            "所有暂停中的更新一起接着下（断点续传）",
+                                        )
+                                        .clicked()
+                                    {
+                                        resume_all_upd = true;
+                                    }
+                                    if b_live
+                                        && act_button(
+                                            ui,
+                                            p,
+                                            Some(Icon::Pause),
+                                            "暂停全部更新",
+                                            ActKind::Subtle,
+                                            "正在下的全部停在当前数据块，已下的部分保留",
+                                        )
+                                        .clicked()
+                                    {
+                                        pause_all_upd = true;
+                                    }
+                                });
+                            }
                         }
                         let live_n = items.iter().filter(|i| i.live).count();
                         // v1.42：暂停项既不算"进行中"也不算"已完成"，单独计
@@ -5497,6 +5534,34 @@ impl App {
         if let Some((id, act)) = job_act {
             self.apply_job_act(ctx, id, act);
         }
+        // v1.59：下载中心里的「暂停全部更新 / 继续全部更新」
+        if pause_all_upd {
+            let mut n = 0usize;
+            for j in &self.upds {
+                if j.done.is_none() && !j.paused {
+                    j.live.pause();
+                    n += 1;
+                }
+            }
+            if n > 0 {
+                self.status = format!("正在暂停 {n} 个更新…");
+            }
+        }
+        if resume_all_upd {
+            let ids: Vec<u64> = self
+                .upds
+                .iter()
+                .filter(|j| j.paused && j.done.is_none())
+                .map(|j| j.id)
+                .collect();
+            let n = ids.len();
+            for id in ids {
+                self.resume_upd(ctx, id);
+            }
+            if n > 0 {
+                self.status = format!("继续 {n} 个更新（断点续传）");
+            }
+        }
         // v1.46：全部重试——逐条走和单条重试完全相同的路径，
         // 所以「同时下载数量」的限流照样生效，多出来的会进队列。
         if !retry_all.is_empty() {
@@ -5521,6 +5586,13 @@ impl App {
                 .filter(|j| j.paused && j.done.is_none())
                 .map(|j| j.id)
                 .collect();
+            // v1.59：暂停中的更新线程已经退出了，置 cancel 不再有用，得整条丢掉
+            let paused_upd: Vec<u64> = self
+                .upds
+                .iter()
+                .filter(|j| j.paused && j.done.is_none())
+                .map(|j| j.id)
+                .collect();
             for j in &self.dl {
                 j.live.cancel.store(true, Relaxed);
             }
@@ -5535,6 +5607,9 @@ impl App {
             }
             for id in paused_var {
                 self.discard_var(id);
+            }
+            for id in paused_upd {
+                self.discard_upd(id);
             }
             self.status = "正在取消所有下载与更新…".to_string();
         }
