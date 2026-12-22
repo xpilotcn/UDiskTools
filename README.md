@@ -164,9 +164,9 @@ U 盘里塞几十个绿色软件的人大概都遇到过这些事：
 4. 把已有的绿色软件拖进窗口，或点 `+` 用 GitHub 项目地址一键导入。
 
 > 国内直连 `github.com` 下 release 附件可能只有几十 KB/s（实测这个体积的文件要三分半，218 秒）。急用可以套一层加速前缀：
-> `https://ghfast.top/https://github.com/xpilotcn/UDiskTools/releases/download/v1.37/UDiskTools.exe`
+> `https://ghfast.top/https://github.com/xpilotcn/UDiskTools/releases/download/v1.47b/UDiskTools.exe`
 >
-> 下载后核对 SHA-256：`245515BC73E5D13DB26A416590EE305D15C4E9DCB0D7D4A62DB7D5BF4E0A55BB`
+> 下载后核对 SHA-256：`C519F1B42066B2452CF7F64C0AF5729E96866D878F36209A32158E61D70AEF52`
 
 > 想要多台电脑共用一个清单？把整个目录同步过去即可，`data/catalog.json` 是纯文本，冲突时可读可改。
 
@@ -229,7 +229,7 @@ apps/
 - **事务式更新**：先下载到 staging，尺寸校验通过才动盘；覆盖用 `xxx.udt-new` + `rename` 原子换名，失败逆序回滚
 - **零依赖托盘**：`Shell_NotifyIconW` + 窗口过程子类化，没有引 `tray-icon` 之类的 crate
 - **单文件分发**：`opt-level=3 + strip + panic=abort`，图标资源由 `build.rs` 调系统 `rc.exe` 编译嵌入
-- **可诊断**：62 条单元测试覆盖版本比较、通配匹配、SHA256 向量、目录摘要、清单合并等易错逻辑；`cargo clippy` 零警告
+- **可诊断**：81 条单元测试覆盖版本比较、通配匹配、SHA256 向量、目录摘要、清单合并、断点续传、备份剪枝等易错逻辑；`cargo clippy` 零警告
 - **界面零素材依赖**：图标、角标、进度条全部用 `Painter` 几何绘制，不引图标字体、不打包 SVG/PNG，缩放不失真
 
 ## 构建
