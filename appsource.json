@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "updated_at": "2026-12-22T13:52:11+08:00",
+  "updated_at": "2026-12-22T17:02:00+08:00",
   "categories": [
     {
       "id": "cat_system",
@@ -459,6 +459,7 @@
         }
       ],
       "added_at": "2026-12-22T00:15:13+08:00",
+      "keep_old": false,
       "note": "从 margbug01/MyDouyin 一键导入（v0.3.31）",
       "package_source": {
         "asset_exclude": [
@@ -661,6 +662,70 @@
       },
       "update_policy": "inherit",
       "updated_at": "2026-12-22T13:51:50+08:00"
+    },
+    {
+      "id": "komi-store",
+      "name": "Komi Store",
+      "category_id": "cat_network",
+      "description": "免费开源的软件商店：在 GitHub / Codeberg / Forgejo 上一键浏览、发现并安装开发者发布的应用（原 GitHub Store）",
+      "version": "1.9.4",
+      "dir": "apps/05-network/komi-store",
+      "favorite": false,
+      "tags": [
+        "软件商店",
+        "开源",
+        "GitHub"
+      ],
+      "programs": [
+        {
+          "id": "komi-store",
+          "name": "Komi Store（免安装 x64）",
+          "exe": "Komi-Store.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "开源软件商店，选的是上游 windows-portable.zip；解压后含 Komi-Store.exe + app/ + runtime/",
+          "source": {
+            "asset_exclude": [
+              "*arm64*",
+              "*.dmg",
+              "*.pkg",
+              "*.deb",
+              "*.rpm",
+              "*.apk",
+              "*.msi",
+              "*.AppImage",
+              "*.zsync",
+              "*.tar.zst"
+            ],
+            "asset_include": "Komi-Store-*-windows-portable.zip",
+            "download_page": "https://github.com/komi-store/komi-store/releases",
+            "repo": "komi-store/komi-store",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T17:02:00+08:00",
+      "package_source": {
+        "asset_exclude": [
+          "*arm64*",
+          "*.dmg",
+          "*.pkg",
+          "*.deb",
+          "*.rpm",
+          "*.apk",
+          "*.msi",
+          "*.AppImage",
+          "*.zsync",
+          "*.tar.zst"
+        ],
+        "asset_include": "Komi-Store-*-windows-portable.zip",
+        "homepage": "https://www.komistore.app",
+        "repo": "komi-store/komi-store",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 320548014,
+      "update_policy": "inherit"
     }
   ],
   "source_name": "我的软件源"
