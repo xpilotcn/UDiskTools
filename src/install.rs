@@ -128,7 +128,10 @@ pub fn update_package(
     // v1.45：并发更新时这几样都要能传下去——停机开关（取消）、字节进度（下载中心），
     // 以及"清单由调用方在 UI 线程合并落盘"（`save=false`，避免两个线程抢 catalog.json）
     halt: crate::net::Halt<'_>,
-    progress: &mut dyn FnMut(u64),
+    // v1.58：`progress(已下字节, 总字节)`。原来只报已下字节，调用方拿不到总量，
+    // 下载中心里"全选更新"那几条就永远算不出百分比（进度条零长、百分比恒 0%）。
+    // 总量未知（服务器没给 Content-Length）时第二项传 0。
+    progress: &mut dyn FnMut(u64, u64),
     save: bool,
     // v1.47：更新成功后是否保留旧版本（`false` = 连本次备份一起删掉，只留新版本）
     keep_old: bool,
@@ -361,7 +364,7 @@ fn run_groups(
     max_bytes: u64,
     mirrors: &[String],
     halt: crate::net::Halt<'_>,
-    progress: &mut dyn FnMut(u64),
+    progress: &mut dyn FnMut(u64, u64),
     report: &mut dyn FnMut(&str),
 ) -> Result<GroupResult, String> {
     let mut replaced: Vec<String> = Vec::new();
@@ -503,7 +506,7 @@ fn run_groups(
             300_000,
             mirrors,
             halt,
-            &mut |n, _hint| progress(n),
+            &mut |n, _hint| progress(n, dl_size),
         );
         let got = match got {
             Ok(fetch::Downloaded::Done(n)) => n,

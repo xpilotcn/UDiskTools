@@ -2,7 +2,7 @@
 
 随身 U 盘里的软件集合管理器：插上 U 盘、双击一个 exe，就能看到自己收集的全部工具——左侧分类导航，右侧图标墙，点图标直接启动；首页一眼看清当前这台电脑的软硬件底细；需要时从 GitHub 上游把软件更新到新版。
 
-- 用 Rust + eframe/egui 写成，**单个 exe，7.81 MB，无运行库依赖**
+- 用 Rust + eframe/egui 写成，**单个 exe，7.82 MB，无运行库依赖**
 - **零第三方 HTTP 依赖**：网络层自己绑 WinHTTP，凭据用 DPAPI 加密
 - 便携：所有数据都在 exe 旁边（`data/`、`apps/`），不写注册表、不写 AppData
 - 离线可用：源拉不到就用本地缓存，功能与纯离线一致
@@ -73,6 +73,8 @@ udisktools.exe --export              # 把清单导出成 appsource.json 同构�
 udisktools.exe --show-view fav        # 启动即切到收藏 / 最近使用（fav | recent，截图用）
 udisktools.exe --fake-apply 7        # 假装更新进行中（截进度条用，不写盘）
 udisktools.exe --fake-upd 2          # 假装检查出 2 个包可更新（截侧栏角标用，不联网）
+udisktools.exe --fake-updjob 42      # 假装一条软件库更新任务下到 42%（截下载中心进度条用，不联网）
+                                     # 传 101 及以上 = 假装服务器没给总量，看兜底的流动光带
 udisktools.exe --root <目录>          # 指定数据根目录（默认 exe 所在目录）
 udisktools.exe --bench 500           # 500 条压测数据，测启动与内存基线
 udisktools.exe --set-token           # 录入 GitHub Token（DPAPI 加密存盘）
@@ -89,7 +91,7 @@ cargo clippy --release
 cargo test --release
 ```
 
-`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,189,440 B（≈7.81 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**115 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份。
+`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,195,584 B（≈7.82 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**115 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份。
 
 `build.rs` 只用系统自带的 `rc.exe`（Windows Kits）把 `res/app.rc` 编成资源，把 `assets/udisktools.ico` 嵌进 exe——**不引 winres/embed-resource**；本机找不到 `rc.exe` 时只打印 warning，编译照常通过（只是 exe 没有图标）。
 

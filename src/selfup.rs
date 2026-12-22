@@ -361,7 +361,7 @@ mod tests {
 
     fn asset_json(name: &str, size: u64, digest: &str) -> String {
         format!(
-            r#"{{"name":"{name}","size":{size},"browser_download_url":"https://github.com/xpilotcn/UDiskTools/releases/download/v1.57/{name}","digest":"{digest}"}}"#
+            r#"{{"name":"{name}","size":{size},"browser_download_url":"https://github.com/xpilotcn/UDiskTools/releases/download/v99.0/{name}","digest":"{digest}"}}"#
         )
     }
 
@@ -369,7 +369,7 @@ mod tests {
     fn parse_picks_self_exe_and_reads_digest() {
         let sha = "a".repeat(64);
         let body = rel_json(
-            "v1.57",
+            "v99.0",
             &format!(
                 "{},{}",
                 asset_json("appsource.json", 21304, "sha256:bb"),
@@ -377,10 +377,10 @@ mod tests {
             ),
         );
         let info = parse(body.as_bytes()).unwrap();
-        assert_eq!(info.version, "1.57");
+        assert_eq!(info.version, "99.0");
         assert_eq!(info.size, 8_200_000);
         assert_eq!(info.sha256.as_deref(), Some(sha.as_str()));
-        assert!(info.newer, "1.57 应当比本机 {} 新", VERSION);
+        assert!(info.newer, "99.0 应当比本机 {} 新", VERSION);
         assert!(
             info.notes.contains("下载清单"),
             "说明应取正文首行：{}",
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn parse_rejects_release_without_exe() {
-        let body = rel_json("v1.57", &asset_json("appsource.json", 100, "sha256:bb"));
+        let body = rel_json("v99.0", &asset_json("appsource.json", 100, "sha256:bb"));
         let err = parse(body.as_bytes()).unwrap_err();
         assert!(err.contains("没有 UDiskTools.exe"), "{err}");
     }

@@ -321,6 +321,8 @@ pub struct LaunchArgs {
     pub dpi: Option<f32>,
     /// v1.25：假导入进度百分比（截图/自测用，不联网不写盘）
     pub fake_dl: u8,
+    /// v1.58：假"软件库更新"任务进度百分比（截图/自测用，验证下载中心进度条，不联网不写盘）
+    pub fake_updjob: u8,
     /// v1.25：启动即打开下载进度窗口（截图/自测用）
     pub show_dl: bool,
     /// --bench 时不写 settings.json，避免污染真实偏好
@@ -1282,6 +1284,41 @@ impl App {
                 });
             }
             app.task_seq = 20 + args.fake_queue as u64;
+            app.show_dl = true;
+        }
+        // v1.58：假的"软件库更新"任务，用来目检「全选更新」那条路径的字节进度条
+        // （这条路径以前 total 恒为 0，进度条画不出来；自测时能一眼看出有没有）
+        if args.fake_updjob > 0 {
+            let live = std::sync::Arc::new(ghimport::Live::new());
+            // 传 101 及以上 = 模拟"服务器没给总量"，用来看兜底的流动光带
+            let total = if args.fake_updjob > 100 {
+                0
+            } else {
+                42_128_640u64
+            };
+            let got = if total == 0 {
+                12_000_000
+            } else {
+                total * args.fake_updjob.min(100) as u64 / 100
+            };
+            live.set(ghimport::Phase::Download, got, total, "下载中");
+            let (tx, rx) = std::sync::mpsc::channel();
+            // 截图进程不退出前不能把这个发送端丢掉，否则接收侧会判成"线程异常退出"
+            std::mem::forget(tx);
+            app.upds.push(UpdJob {
+                id: 31,
+                pkg_id: "demo/updjob".to_string(),
+                name: "LightC".to_string(),
+                to_version: "2.20.0".to_string(),
+                live,
+                rx,
+                t0: Instant::now(),
+                prev: (Instant::now(), got),
+                speed: 4_100_000.0,
+                done: None,
+                journal: None,
+            });
+            app.task_seq = 31;
             app.show_dl = true;
         }
         // v1.46：假的失败卡片，用来目检「重试」/「全部重试」（不联网、不写盘）
@@ -2269,7 +2306,7 @@ impl App {
                     resume,
                     // 源清单更新是串行老流程：不暂停、不画字节进度、清单自己落盘
                     crate::net::Halt::none(),
-                    &mut |_| {},
+                    &mut |_, _| {},
                     true,
                     keep_old,
                     &mut rep,
@@ -3028,12 +3065,12 @@ impl App {
                 &mirrors,
                 false,
                 crate::net::Halt::new(&live_w.pause, &live_w.cancel),
-                &mut |n| {
+                &mut |n, total| {
                     let hint = step_p.lock().map(|g| g.clone()).unwrap_or_default();
                     live_w.set(
                         ghimport::Phase::Download,
                         n,
-                        0,
+                        total,
                         if hint.is_empty() {
                             "下载中".to_string()
                         } else {
@@ -4229,6 +4266,12 @@ impl App {
             let mut line = String::new();
             if sn.got > 0 {
                 line.push_str(&human_bytes(sn.got));
+                // v1.58：总量现在能拿到了，顺手把"已下 / 总量"补全，用户一眼能估还要多久
+                if sn.total > 0 {
+                    line.push_str(&format!(" / {}", human_bytes(sn.total)));
+                }
+            } else if sn.total > 0 && j.done.is_none() {
+                line.push_str(&format!("0 B / {}", human_bytes(sn.total)));
             }
             if j.done.is_none() && j.speed > 1.0 {
                 if !line.is_empty() {
@@ -4487,7 +4530,9 @@ impl App {
                                                 ui.with_layout(
                                                     egui::Layout::right_to_left(egui::Align::Min),
                                                     |ui| {
-                                                        if it.live || it.paused {
+                                                        // v1.58：算不出百分比时（总量未知）不显示 0%，
+                                                        // 免得用户以为卡死在起点
+                                                        if it.paused || (it.live && it.frac > 0.0) {
                                                             ui.label(
                                                                 egui::RichText::new(format!(
                                                                     "{:.0}%",
@@ -4514,7 +4559,19 @@ impl App {
                                                 } else {
                                                     p.accent
                                                 };
-                                                thin_bar(ui, p, it.frac, col);
+                                                // v1.58：还算不出百分比（总量未知，或整包更新刚进第一个包）
+                                                // 时画一段匀速滑过的光带，表明"在动"，而不是一条空槽像卡死
+                                                if it.live && it.frac <= 0.0 {
+                                                    thin_bar_indet(
+                                                        ui,
+                                                        p,
+                                                        col,
+                                                        ui.input(|i| i.time) as f32,
+                                                    );
+                                                    ui.ctx().request_repaint();
+                                                } else {
+                                                    thin_bar(ui, p, it.frac, col);
+                                                }
                                             }
                                             if !it.line.is_empty() {
                                                 ui.add_space(3.0);
@@ -7223,16 +7280,33 @@ impl App {
                 );
                 ui.add_space(4.0);
                 let frac = self.dl_overall();
+                // v1.58：还算不出百分比（总量未知）时，让填充段轻轻来回滑，文字写"—"，
+                // 别停在 0% 让用户以为下载卡住了
+                let unknown = frac <= 0.0;
+                let shown = if unknown {
+                    let t = ui.input(|i| i.time) as f32;
+                    let tri = 1.0 - ((t * 0.5).fract() * 2.0 - 1.0).abs();
+                    0.06 + 0.30 * tri
+                } else {
+                    frac
+                };
                 let bar = ui.add(
-                    egui::ProgressBar::new(frac)
+                    egui::ProgressBar::new(shown)
                         .desired_width(150.0)
                         .fill(p.accent_dark)
                         .text(
-                            egui::RichText::new(format!("{:.0}%", frac * 100.0))
-                                .size(theme::fs(10.0))
-                                .color(egui::Color32::WHITE),
+                            egui::RichText::new(if unknown {
+                                "—".to_string()
+                            } else {
+                                format!("{:.0}%", frac * 100.0)
+                            })
+                            .size(theme::fs(10.0))
+                            .color(egui::Color32::WHITE),
                         ),
                 );
+                if unknown {
+                    ui.ctx().request_repaint();
+                }
                 // v1.49：这条进度条一直是"点一下开下载中心"，但外观跟普通进度条没区别，
                 // 用户不会想到去点。悬停时加一圈强调色描边，配合手型光标。
                 if bar.hovered() {
@@ -13604,6 +13678,25 @@ fn thin_bar(ui: &mut egui::Ui, p: theme::Palette, frac: f32, fill: Color32) {
         let mut got = rect;
         got.set_width((rect.width() * frac.clamp(0.0, 1.0)).max(3.0 * s));
         ui.painter().rect_filled(got, r, fill);
+    }
+}
+
+/// 总量未知时的"不确定"细条：一段光带匀速滑过，表示"正在动、但算不出百分比"。
+/// 尾部和槽两端按矩形求交裁掉，滑出边界的那一截不会画到外面去。
+fn thin_bar_indet(ui: &mut egui::Ui, p: theme::Palette, fill: Color32, t: f32) {
+    let s = theme::scale();
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0 * s), Sense::hover());
+    let r = CornerRadius::same(2);
+    ui.painter().rect_filled(rect, r, p.line);
+    let w = (rect.width() * 0.26).max(26.0 * s).min(rect.width());
+    // 2.0 s 走一遍：从左外侧滑到右外侧，回卷靠 fract 取小数部分
+    let cyc = (t / 2.0).fract();
+    let x = rect.left() + (rect.width() + w) * cyc - w;
+    let band = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w, rect.height()));
+    let band = band.intersect(rect);
+    if band.width() > 0.5 {
+        ui.painter().rect_filled(band, r, fill);
     }
 }
 
