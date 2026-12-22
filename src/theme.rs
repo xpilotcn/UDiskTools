@@ -93,7 +93,10 @@ const LIGHT: Palette = Palette {
     line: Color32::from_rgb(0xEA, 0xEA, 0xE4),
     text: Color32::from_rgb(0x24, 0x24, 0x28),
     text2: Color32::from_rgb(0x55, 0x55, 0x5D),
-    muted: Color32::from_rgb(0x6E, 0x6E, 0x78),
+    // v1.49：原来是 0x6E6E78，白卡上的对比度约 5.1:1，看着有点"灰得发虚"
+    // （小字号 + 灰底卡片尤其明显）。往上提一档到 0x5C5C66，约 6.4:1，
+    // 仍在 WCAG AA(4.5:1) 之上，但还不至于和正文 text2 抢层级。
+    muted: Color32::from_rgb(0x5C, 0x5C, 0x66),
     accent: Color32::from_rgb(0x1F, 0xBF, 0x5B),
     accent_dark: Color32::from_rgb(0x0B, 0x7A, 0x38),
     accent_weak: Color32::from_rgb(0xE7, 0xF8, 0xEE),

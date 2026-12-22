@@ -60,6 +60,9 @@ struct Detail {
     note: Note,
     /// v1.30：其他版本 / 其他平台的可下载清单
     vars: Vars,
+    /// v1.49：`Vars::Loading` 的起点。弱网时"读取中…"可能一挂十几秒，
+    /// 界面据此显示已等多少秒，并在超过 `vars_slow_hint` 时给出提示与重试入口。
+    vars_t0: Option<std::time::Instant>,
 }
 
 /// v1.35：README 首屏最多渲染的行数。
@@ -5832,17 +5835,8 @@ impl App {
                 if glyph_button(ui, p, Glyph::Refresh, "重新读取本地清单").clicked() {
                     reload = true;
                 }
-                // v1.32 FR-09.4：跟另一块 U 盘的清单对比
-                if glyph_button(
-                    ui,
-                    p,
-                    Glyph::Compare,
-                    "与另一块 U 盘对比（列出仅本地有 / 仅对方有 / 版本不同）",
-                )
-                .clicked()
-                {
-                    self.cmp = Some(CmpPanel::new());
-                }
+                // v1.49：原来这里还有个「两盘对比」图标（低频率，和刷新/设置挤一排），
+                // 现在挪进 设置 → 数据 →「与另一块 U 盘对比」。
                 if glyph_button(ui, p, Glyph::Plus, "新建软件包").clicked() {
                     self.open_new_editor();
                 }
@@ -6055,6 +6049,16 @@ impl App {
                                 .color(egui::Color32::WHITE),
                         ),
                 );
+                // v1.49：这条进度条一直是"点一下开下载中心"，但外观跟普通进度条没区别，
+                // 用户不会想到去点。悬停时加一圈强调色描边，配合手型光标。
+                if bar.hovered() {
+                    ui.painter().rect_stroke(
+                        bar.rect.expand(1.0),
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, p.accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
                 let tip = if paused_n > 0 {
                     format!("{live_n} 项进行中，{paused_n} 项已暂停；点开看下载中心")
                 } else {
@@ -6063,23 +6067,23 @@ impl App {
                 if ui
                     .interact(bar.rect, bar.id.with("dl_open"), egui::Sense::click())
                     .on_hover_text(tip)
+                    .on_hover_cursor(egui::CursorIcon::PointingHand)
                     .clicked()
                 {
                     open_dl = true;
                 }
             } else if done_n > 0 {
                 ui.add_space(8.0);
-                let r = ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(format!("最近完成 {done_n} 项"))
-                            .size(theme::fs(10.5))
-                            .color(p.accent_dark),
-                    )
-                    .sense(egui::Sense::click()),
+                // v1.49：原来是纯灰字"最近完成 N 项"，同样看不出能点；改成浅底小块。
+                let r = link_chip(
+                    ui,
+                    p,
+                    egui::RichText::new(format!("最近完成 {done_n} 项"))
+                        .size(theme::fs(10.5))
+                        .color(p.accent_dark),
+                    "点开下载中心看这些下载/更新去了哪里",
                 );
-                if r.on_hover_text("点开下载中心看这些下载/更新去了哪里")
-                    .clicked()
-                {
+                if r.clicked() {
                     open_dl = true;
                 }
             }
@@ -6214,8 +6218,10 @@ impl App {
                     if plus_chip(ui, pal_, "新建分类").clicked() {
                         cat_act = Some(CatAct::New);
                     }
+                    // v1.49：这里原来写的是**包数**，标题却是"软件分类"，读起来像"有 9 个分类"。
+                    // 改成分类总数并带上单位，跟下面"全部软件 N"的口径分开。
                     ui.label(
-                        egui::RichText::new(format!("{total}"))
+                        egui::RichText::new(format!("{} 个分类", cats.len()))
                             .size(theme::fs(10.5))
                             .color(pal_.muted),
                     );
@@ -7827,6 +7833,9 @@ impl App {
                                         });
                                         ui.horizontal(|ui| {
                                             ui.label(small("来源"));
+                                            // v1.49：上面几行 TextEdit 都按 24*s 画，而 ComboBox 的高度
+                                            // 只认 `interact_size.y`（默认 ~20），并排就差出半个字高。
+                                            ui.spacing_mut().interact_size.y = 24.0 * s;
                                             let cw = 132.0 * s;
                                             egui::ComboBox::from_id_salt(("prog_src", i))
                                                 .selected_text(src_name(&d.src_type))
@@ -8076,6 +8085,7 @@ impl App {
             l2_shown: L2_PREVIEW_LINES,
             note,
             vars: Vars::Idle,
+            vars_t0: None,
         });
         self.detail_closed = false;
         // v1.43：顺手把 ★ 拉起来（有缓存就立刻显示，没有就先画「★ …」）
@@ -8437,6 +8447,7 @@ impl App {
         }
         if let Some(d) = self.detail.as_mut() {
             d.vars = Vars::Loading;
+            d.vars_t0 = Some(std::time::Instant::now());
         }
         let root = self.root.clone();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -8544,6 +8555,7 @@ impl App {
                 if let Some(d) = self.detail.as_mut()
                     && d.pkg_id == pid
                 {
+                    d.vars_t0 = None;
                     match &res {
                         Ok(v) => d.vars = Vars::Ok(v.clone()),
                         Err(e) => d.vars = Vars::Err(e.clone()),
@@ -8569,6 +8581,7 @@ impl App {
                     && matches!(d.vars, Vars::Loading)
                 {
                     d.vars = Vars::Err("加载线程异常退出".to_string());
+                    d.vars_t0 = None;
                 }
                 self.var_list_rx = None;
             }
@@ -9126,6 +9139,9 @@ impl App {
         let mut open_src: Option<String> = None;
         let mut want_vars = false;
         let mut vars_force = false;
+        // v1.49：Loading 超时后点「重新读取」——先把状态打回 Idle（否则 `start_var_list`
+        // 开头的 `if matches!(d.vars, Vars::Loading) { return; }` 会把它挡回去）
+        let mut vars_retry = false;
         let mut dl_var: Option<crate::variants::Variant> = None;
 
         ui.add_space(4.0);
@@ -9612,15 +9628,45 @@ impl App {
                             }
                         }
                         Vars::Loading => {
+                            // v1.49：弱网下这里可能一挂十几秒，原来只有转圈 + "读取中…"，
+                            // 用户只能干等、也没法重来。现在显示已等秒数，8 秒起提示"网络慢或限流"，
+                            // 15 秒起给一个「重新读取」（先把状态打回 Idle 再排一次请求）。
+                            let waited = d
+                                .vars_t0
+                                .map(|t| t.elapsed().as_secs())
+                                .unwrap_or_default();
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 6.0 * theme::scale();
                                 ui.spinner();
                                 ui.label(
-                                    egui::RichText::new("读取中…")
+                                    egui::RichText::new(format!("读取中… {waited} 秒"))
                                         .size(theme::fs(11.5))
                                         .color(p.muted),
                                 );
                             });
+                            if waited >= 8 {
+                                ui.label(
+                                    egui::RichText::new(
+                                        "网络有点慢，或 GitHub API 在限流（匿名每小时 60 次）；\
+                                         实在等不到就点下面重新读取",
+                                    )
+                                    .size(theme::fs(10.8))
+                                    .color(p.muted),
+                                );
+                            }
+                            if waited >= 15
+                                && act_button(
+                                    ui,
+                                    p,
+                                    Some(Icon::Refresh),
+                                    "重新读取",
+                                    ActKind::Ghost,
+                                    "放弃这次请求，重新拉一次上游资产清单",
+                                )
+                                .clicked()
+                            {
+                                vars_retry = true;
+                            }
                         }
                         Vars::Err(e) => {
                             ui.label(
@@ -9788,6 +9834,13 @@ impl App {
                 .insert("detail_width".to_string(), serde_json::json!(w));
             let _ = self.prefs.save(&self.root);
         }
+        if vars_retry {
+            if let Some(d) = self.detail.as_mut() {
+                d.vars = Vars::Idle;
+                d.vars_t0 = None;
+            }
+            self.start_var_list(true);
+        }
         if want_vars {
             self.start_var_list(vars_force);
         }
@@ -9890,6 +9943,9 @@ impl App {
         let mut changed = false;
         // v1.34：托盘开关变了要立刻建/删图标，而不是等下次启动
         let mut apply_tray = false;
+        // v1.49：顶栏那个「两盘对比」图标挪进来了——它一年也用不上几次，
+        // 却和「刷新」「设置」挤在同一排图标里；这里点一下记个标志，出面板的代码留在本函数末尾。
+        let mut want_cmp = false;
         // 固定尺寸 + 自绘外框：字号改成纯字体缩放后，egui::Window 的自动尺寸会让面板随字号长，
         // 而 200% 下它的标题栏背景还会画到窗口外面（实测有多余白块）。
         // 换成 Area + Frame 完全自控：面板恒为 560×700，内容超了就滚动。
@@ -10220,6 +10276,16 @@ impl App {
                 {
                     self.scan_pkgs();
                 }
+                ui.add_space(4.0);
+                if ui
+                    .button("与另一块 U 盘对比")
+                    .on_hover_text(
+                        "选另一块 U 盘的根目录（或它的 data/catalog.json），列出仅本地有 / 仅对方有 / 版本不同。只读，不改任何一边",
+                    )
+                    .clicked()
+                {
+                    want_cmp = true;
+                }
 
                 ui.separator();
 
@@ -10467,6 +10533,10 @@ impl App {
         self.settings_pos = Some(area.response.rect.min);
 
         self.show_settings = open;
+        if want_cmp {
+            // v1.49：设置面板留在原地（用户可能还要继续调），对比面板盖在上面
+            self.cmp = Some(CmpPanel::new());
+        }
         if apply_tray {
             if self.prefs.tray_icon {
                 if self.tray.is_none() {
@@ -11176,8 +11246,6 @@ enum Glyph {
     Settings,
     Theme,
     Plus,
-    /// v1.32：两盘对比（上下双向箭头）
-    Compare,
 }
 
 /// 顶栏图标按钮：v1.48 起热区 32×32（`theme::HIT_ICON`），图标半尺寸 8 px 并全部随界面
@@ -11265,27 +11333,6 @@ fn glyph_button(ui: &mut egui::Ui, p: theme::Palette, kind: Glyph, tip: &str) ->
                         Stroke::new(1.5 * z, c),
                     );
                 }
-            }
-        }
-        Glyph::Compare => {
-            // 上下双向箭头：两块盘互换内容的意思
-            for (dx, dir) in [(-0.44f32, 1.0f32), (0.44, -1.0)] {
-                let x = ctr.x + r * dx;
-                let (y0, y1) = (ctr.y - r * 0.78, ctr.y + r * 0.78);
-                painter.line_segment(
-                    [egui::pos2(x, y0), egui::pos2(x, y1)],
-                    Stroke::new(1.6 * z, c),
-                );
-                let head = if dir > 0.0 { y1 } else { y0 };
-                painter.add(egui::Shape::convex_polygon(
-                    vec![
-                        egui::pos2(x - 3.2 * z, head - dir * 3.2 * z),
-                        egui::pos2(x + 3.2 * z, head - dir * 3.2 * z),
-                        egui::pos2(x, head),
-                    ],
-                    c,
-                    Stroke::NONE,
-                ));
             }
         }
     }

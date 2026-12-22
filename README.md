@@ -2,14 +2,14 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.49%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.48%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **插上 U 盘、双击一个 exe，就能用上自己攒了多年的那一整套 Windows 工具。**
 
 UDiskTools 是一个 U 盘便携软件集合管理器：软件本体、清单、分类、笔记、更新记录，全部躺在这块 U 盘的目录里，不写注册表、不写 AppData。换一台电脑插上就能用，拔下来什么痕迹都不留。
 
-- 单个 exe，**7.49 MB**，无运行库依赖（不装 .NET、不装 VC++）
+- 单个 exe，**7.48 MB**，无运行库依赖（不装 .NET、不装 VC++）
 - Rust + eframe/egui 写成，**零第三方 HTTP 依赖**：网络层自己绑 WinHTTP，凭据用 DPAPI 加密
 - 离线可用：拉不到源就用本地缓存，功能与纯离线一致
 - 可常驻：通知区图标，收起窗口后仍能后台检查更新
@@ -55,6 +55,18 @@ U 盘里塞几十个绿色软件的人大概都遇到过这些事：
 > **点到为止的尺寸**：界面上每个能点的东西都有热区下限——顶栏图标 32 px、面板关闭 30 px、行内小方块 26 px，图标本体占热区一半左右，而且**热区跟着界面字号一起放大**（v1.48）。原来顶栏是 26 px 的箱配 5 px 图标、7 处关闭按钮是 13 号字的 "×"，150% 字号下尤其难瞄准。
 
 ![可点元素的尺寸：顶栏图标、关闭按钮、新建分类](docs/screenshots/20-hit-targets.png)
+
+> **"能点"也要看得出来**（v1.49）：状态栏那条下载进度条一直能点开下载中心，现在悬停会亮起一圈绿边、光标变手形；「最近完成 N 项」从灰字改成浅底小块。侧栏原来写「软件分类 9」，那个 9 其实是**包数**、而分类有 11 个，现在直接写「11 个分类」。顶栏那个 `⇅`（两盘对比）跟 `↻`（刷新）形状太像、又半年用不上一次，收进了 设置 → 数据。
+
+![侧栏分类计数改成「11 个分类」，状态栏仍是「9 个包 / 11 个分类」的双口径](docs/screenshots/22-sidebar-count.png)
+
+弱网下「其他版本」也不会再无限「读取中…」：8 秒告诉你为什么慢（GitHub API 匿名每小时只有 60 次），15 秒给一个能重来的按钮——点它会先复位状态再重新拉，不会因为"正在读"把自己挡回去。
+
+![弱网：读取中带秒数，并给出原因和「重新读取」](docs/screenshots/23-detail-timeout.png)
+
+编辑器的「来源」下拉原来比上面的输入框矮半个字高（下拉框高度只认 `interact_size.y`，输入框是按 24×缩放画的），现在一行内等高：
+
+![编辑器：来源下拉与目录输入框等高](docs/screenshots/24-src-align.png)
 
 ![详情抽屉](docs/screenshots/04-detail.png)
 
