@@ -4112,7 +4112,7 @@ impl App {
                                         Some(Icon::Folder),
                                         "",
                                         ActKind::Subtle,
-                                        "打开下载目录 data/staging（下载与解压的临时区）",
+                                        "打开下载目录（下载与解压的临时区）",
                                     )
                                     .clicked()
                                     {
@@ -5788,7 +5788,7 @@ impl App {
         if !u.meta_only && u.to.exists() {
             if u.from.exists() {
                 self.status = format!(
-                    "原位置已被占用：{}；可稍后从 data/.trash 手工还原",
+                    "原位置已被占用：{}；可稍后从回收站手工还原",
                     u.from.display()
                 );
                 return;
@@ -5972,7 +5972,7 @@ impl eframe::App for App {
                 self.minimize_pending = false;
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
-                crate::log::info("启动后最小化（FR-06.7）");
+                crate::log::info("启动后最小化");
             }
         }
         if self.frames == 2 && !self.printed {
@@ -6219,7 +6219,7 @@ impl App {
                         theme::primary(label, p).min_size(egui::vec2(0.0, 28.0)),
                     )
                     .on_hover_text(
-                        "多线程检查每个软件的上游官方最新版（无 GitHub 来源的孤版不检查）",
+                        "检查每个软件在 GitHub 上的官方最新版；没有 GitHub 来源的包不检查",
                     )
                     .clicked()
                 {
@@ -7977,7 +7977,7 @@ impl App {
 
                         if ce.id.is_none() {
                             ui.label(
-                                egui::RichText::new("目录名（apps/ 下的子目录，建好不再变）")
+                                egui::RichText::new("目录名（建好后不再改变）")
                                     .size(theme::fs(12.0))
                                     .color(p.muted),
                             );
@@ -8426,7 +8426,7 @@ impl App {
                                 });
                                 ui.label(
                                     egui::RichText::new(if ed.keep_old {
-                                        "更新后旧文件保留在包目录的 .versions 里"
+                                        "更新后旧文件保留在包目录的 .versions 文件夹里"
                                     } else {
                                         "更新后只留新版本，旧文件不保留"
                                     })
@@ -9817,7 +9817,7 @@ impl App {
         if !path.exists() {
             let name = self.catalog.packages[idx].name.clone();
             let tpl = format!(
-                "# {name} · 我的笔记\n\n> 这份笔记只在你自己的 U 盘里，不会被源更新覆盖。\n\n- 安装/配置要点：\n- 踩过的坑：\n"
+                "# {name} · 我的笔记\n\n> 这份笔记只在你自己的 U 盘里，不会被源更新覆盖。\n\n- 安装/配置要点：\n- 注意事项：\n"
             );
             if let Err(e) = std::fs::write(&path, tpl) {
                 self.status = format!("创建笔记失败：{e}");
@@ -10088,7 +10088,7 @@ impl App {
                         if d.l2_local {
                             ui.label(
                                 egui::RichText::new(
-                                    "本地已存一份说明，点开秒开；联网时会顺带换成上游最新",
+                                    "本地已存一份说明，打开很快；联网时会补充上游最新内容",
                                 )
                                 .size(theme::fs(10.3))
                                 .color(p.muted),
@@ -10177,7 +10177,7 @@ impl App {
                                     Some(Icon::Chevron),
                                     &format!("继续查看（还有 {} 行）", total - shown),
                                     ActKind::Subtle,
-                                    "说明整份已在本地，往下补一段不再联网",
+                                    "这份说明已完整存在本地，继续加载不会再联网",
                                 )
                                 .clicked()
                                 {
@@ -10847,7 +10847,7 @@ impl App {
                             })
                             .inner
                             .on_hover_text(
-                                "留空 = 用本项目的软件源清单（本程序自己的 appsource.json）；\n填自己的地址后必须点下面「验证并保存」，不合格不会保存",
+                                "留空 = 用内置的默认软件源；\n填了自己的地址后要点「验证并保存」，格式不合格不会保存",
                             )
                             .changed()
                         {
@@ -10856,7 +10856,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "默认就是本项目仓库里的 appsource.json，不用填也不用验证；换成自己的地址才需要验证",
+                                    "留空就用内置的默认软件源，不用填写也不用验证；填了自己的地址才需要验证",
                                 )
                                 .small()
                                 .color(weak_s),
@@ -10886,7 +10886,7 @@ impl App {
                             if ui
                                 .button("选择…")
                                 .on_hover_text(
-                                    "选一份 appsource.json（或本程序导出过的清单 json）。\n选完会复制到程序目录（和 UDiskTools.exe 放一起），离线源永远跟着 U 盘走",
+                                    "选一份 appsource.json 或本程序导出过的清单 json。\n选完会复制到程序目录（和 UDiskTools.exe 放一起），离线源会一直跟着这个 U 盘",
                                 )
                                 .clicked()
                             {
@@ -10953,7 +10953,7 @@ impl App {
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(
-                                    "离线时「拉取清单」「检查软件源清单」都只读这份文件，不联网；没选文件时不会悄悄回退成联网",
+                                    "离线模式下只读这份文件、不联网；没有选文件时会直接提示，不会自动改为联网",
                                 )
                                 .small()
                                 .color(weak_s),
@@ -10986,9 +10986,21 @@ impl App {
                             }
                         }
                         if ui
+                            .button("导入清单…")
+                            .on_hover_text(
+                                "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动（也可以把 json 直接拖进窗口）",
+                            )
+                            .clicked()
+                        {
+                            let dir = self.root.to_string_lossy().to_string();
+                            if let Some(p) = crate::picker::pick_json(Some(&dir)) {
+                                self.import_list_file(&p);
+                            }
+                        }
+                        if ui
                             .button("导出当前清单为软件源…")
                             .on_hover_text(
-                                "直接覆盖程序目录里的 appsource.json（和 UDiskTools.exe 同目录）：格式与远端源完全一致，可分享给别人、也能当离线源/备份",
+                                "把当前清单写成 appsource.json，覆盖程序目录里那份（和 UDiskTools.exe 同目录）：格式与远端软件源完全一致，可以直接分享给别人，也能当离线源或备份",
                             )
                             .clicked()
                         {
@@ -11078,7 +11090,7 @@ impl App {
                     ui.label("自动更新单包上限");
                     if ui
                         .add(egui::DragValue::new(&mut mb).range(0..=4096).suffix(" MB"))
-                        .on_hover_text("静默更新时单次下载超过这个体积就跳过并提示；0 = 不限制（默认 512 MB 兜底）")
+                        .on_hover_text("静默更新时单次下载超过这个体积就跳过并提示；0 = 不限制（默认 512 MB）")
                         .changed()
                     {
                         self.prefs.auto_update_max_mb = mb;
@@ -11207,7 +11219,7 @@ impl App {
                         .inner;
                     if resp
                         .on_hover_text(
-                            "GitHub 导入、其他版本下载、软件库更新共用这个闸门；多出来的先排队",
+                            "GitHub 导入、其他版本下载、软件库更新共用这个并发上限；多出来的先排队",
                         )
                         .changed()
                     {
@@ -11225,7 +11237,7 @@ impl App {
                     if ui
                         .button("检查软件源清单")
                         .on_hover_text(
-                            "拉取 appsource.json 与本地清单比对，列出补包与版本差异（原顶栏「检查更新」）",
+                            "拉取软件源清单与本地比对，列出可补的包与版本差异",
                         )
                         .clicked()
                     {
@@ -11235,72 +11247,11 @@ impl App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "查「本工具订阅的软件源」里有没有新包 / 新版本；查单个软件的上游版本用顶栏「软件库更新」",
+                        "查当前软件源里有没有新包、有没有新版本；查某个软件自己的上游版本，用顶栏「软件库更新」",
                     )
                     .small()
                     .color(weak),
                 );
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 数据（FR-09.1）
-                // v1.54c：原来的「导出清单 JSON」删掉了——它和软件源区的
-                // 「导出当前清单为软件源…」写的是同一个 root\appsource.json，功能完全重复
-                theme::section_title(ui, "数据");
-                ui.horizontal_wrapped(|ui| {
-                    // v1.52 迁移：两个方向都能走——从云端拉（默认源）或从本地文件导入。
-                    if ui
-                        .button("拉取清单")
-                        .on_hover_text("从默认源（GitHub 上的 appsource.json）拉清单并只登记，不下载软件文件")
-                        .clicked()
-                    {
-                        self.pull_list(ui.ctx());
-                    }
-                    if ui
-                        .button("导入清单…")
-                        .on_hover_text("选一个 appsource.json / catalog.json：只补缺，不动已有条目（也可直接把 json 拖进窗口）")
-                        .clicked()
-                    {
-                        let dir = self.root.to_string_lossy().to_string();
-                        if let Some(p) = crate::picker::pick_json(Some(&dir)) {
-                            self.import_list_file(&p);
-                        }
-                    }
-                    if ui
-                        .button("补齐缺失文件")
-                        .on_hover_text("清单里有、本地却没文件的包，逐个从各自 GitHub 上游下回来")
-                        .clicked()
-                    {
-                        self.fetch_missing(ui.ctx());
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(
-                        "导出文件含全部分类与条目，可直接当软件源分享或做备份；换新电脑时把 exe + 这份 json 带过去，「导入清单」即可恢复整库",
-                    )
-                    .small()
-                    .color(weak),
-                );
-                ui.add_space(4.0);
-                if ui
-                    .button("扫描损坏文件")
-                    .on_hover_text(
-                        "对每个记录过 SHA256 的包重算一遍，列出被改动或缺失的（右键包可记录 / 重算校验值）",
-                    )
-                    .clicked()
-                {
-                    self.scan_pkgs();
-                }
-                ui.add_space(4.0);
-                if ui
-                    .button("与另一块 U 盘对比")
-                    .on_hover_text(
-                        "选另一块 U 盘的根目录（或它的 data/catalog.json），列出仅本地有 / 仅对方有 / 版本不同。只读，不改任何一边",
-                    )
-                    .clicked()
-                {
-                    want_cmp = true;
-                }
 
                 theme::section_sep(ui, theme::pal(ui));
 
@@ -11321,7 +11272,7 @@ impl App {
                     }
                     ui.label(
                         egui::RichText::new(if !self.readonly {
-                            "记录中 · 按天轮转 / 5 MB / 留 7 天 · data/logs"
+                            "记录中 · 每天一个文件 / 单文件 5 MB / 保留 7 天"
                         } else {
                             "未启用（目录不可写）"
                         })
@@ -11367,8 +11318,8 @@ impl App {
                             ))
                             .min_size(egui::vec2(46.0 * s, 24.0 * s));
                         let resp = ui.add(btn).on_hover_text(match v {
-                            0.9 => "比设计基线小一档，一屏能多放内容",
-                            1.0 => "设计基线，推荐",
+                            0.9 => "比默认字号小一档，一屏能多放内容",
+                            1.0 => "默认字号，推荐",
                             1.1 => "稍大一点，长时间看不累",
                             1.25 => "明显放大，适合高分屏",
                             _ => "最大档，一屏放得最少",
@@ -11383,7 +11334,7 @@ impl App {
                     if (self.zoom - 1.0).abs() > 0.001
                         && ui
                             .button(egui::RichText::new("重置").size(theme::fs(11.0)))
-                            .on_hover_text("回到 100% 设计基线")
+                            .on_hover_text("恢复到 100% 默认字号")
                             .clicked()
                     {
                         self.zoom = 1.0;
@@ -11395,7 +11346,7 @@ impl App {
                 ui.label(
                     egui::RichText::new(
                         "只放大界面字体，窗口大小保持不变；字号变大后一屏能放的内容会变少，属正常。\
-                         点一档应用一次，不再边拖边变。",
+                         每点一次应用一档。",
                     )
                     .small()
                     .color(weak),
@@ -11425,7 +11376,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     // v1.23：主界面不再放这一档，只留在这里（只对大图标视图有意义）
                     ui.label("大图标尺寸")
-                        .on_hover_text("只影响「大图标」视图；主界面不再显示这组按钮");
+                        .on_hover_text("只影响「大图标」视图的图标尺寸");
                     for (px, name) in [(64u32, "大 64"), (48, "中 48"), (32, "小 32")] {
                         if toggle_chip(ui, self.prefs.icon_size == px, name, true, "").clicked() {
                             self.prefs.icon_size = px;
@@ -11508,7 +11459,7 @@ impl App {
                     }
                     if ui
                         .button("清空回收站")
-                        .on_hover_text("永久删除 data/.trash 里的全部项目，不可恢复")
+                        .on_hover_text("永久删除回收站里的全部项目，不可恢复")
                         .clicked()
                     {
                         let (n, bytes) = self.empty_trash();
@@ -11522,7 +11473,7 @@ impl App {
                 });
                 ui.label(
                     egui::RichText::new(
-                        "删除的包先移进 data/.trash，删除后 10 秒内可在状态栏撤销；过期只能在这里手工还原",
+                        "删除的包先进回收站，10 秒内可在状态栏撤销；超过保留天数后只能在这里手工还原",
                     )
                     .small()
                     .color(weak),
@@ -11541,9 +11492,9 @@ impl App {
                 let has_token = crate::cred::has_token(&self.root);
                 ui.label(
                     egui::RichText::new(if has_token {
-                        "凭据：已保存（DPAPI 加密，仅本机本用户可解）"
+                        "凭据：已保存（仅本机当前账户可解密）"
                     } else {
-                        "凭据：未配置（私有库需要 PAT，可在更新面板填写）"
+                        "凭据：未配置（私有仓库需要访问令牌，可在「软件库更新」面板填写）"
                     })
                     .small()
                     .color(weak),
@@ -11554,6 +11505,27 @@ impl App {
                         .monospace()
                         .color(weak),
                 );
+                ui.add_space(6.0);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("扫描损坏文件")
+                        .on_hover_text(
+                            "逐包重算校验值，列出被改动或缺失的文件。单个包也可以右键「重算校验值」单独检查",
+                        )
+                        .clicked()
+                    {
+                        self.scan_pkgs();
+                    }
+                    if ui
+                        .button("与另一块 U 盘对比")
+                        .on_hover_text(
+                            "选另一块 U 盘的根目录，列出仅本地有 / 仅对方有 / 版本不同的包。只读，两边都不改动",
+                        )
+                        .clicked()
+                    {
+                        want_cmp = true;
+                    }
+                });
                                 });
                             });
                     });
@@ -11673,7 +11645,7 @@ impl App {
                         });
                         ui.label(
                             egui::RichText::new(
-                                "选另一块 U 盘的根目录（或直接选它的 data/catalog.json）。只读对比，不改任何一边。",
+                                "选另一块 U 盘的根目录，或者直接选对方目录里的清单文件。只读对比，两边都不改动。",
                             )
                             .size(theme::fs(10.5))
                             .color(p.muted),
