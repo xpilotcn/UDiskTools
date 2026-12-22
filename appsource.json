@@ -1,7 +1,6 @@
 {
   "schema_version": 2,
-  "source_name": "我的软件源",
-  "updated_at": "2026-12-21T18:46:21+08:00",
+  "updated_at": "2026-12-22T13:52:11+08:00",
   "categories": [
     {
       "id": "cat_system",
@@ -110,6 +109,7 @@
       "added_at": "2026-12-20T22:20:00+08:00",
       "backup_keep": 1,
       "icon": "icons/arke.png",
+      "last_launched_at": "2026-12-22T10:07:30+08:00",
       "package_source": {
         "asset_exclude": [
           "*-setup.exe",
@@ -133,7 +133,7 @@
       "name": "Argus",
       "category_id": "cat_optimize",
       "description": "Rust + GPUI 的现代 Windows 任务管理器：进程树、性能曲线、30 天历史回溯、文件占用排查",
-      "version": "0.9.1",
+      "version": "0.9.2",
       "dir": "apps/02-optimize/argus",
       "favorite": true,
       "tags": [
@@ -168,6 +168,7 @@
       "added_at": "2026-12-20T22:20:00+08:00",
       "backup_keep": 1,
       "icon": "icons/argus.png",
+      "last_launched_at": "2026-12-21T23:27:01+08:00",
       "package_source": {
         "asset_exclude": [
           "*-setup.exe",
@@ -182,9 +183,9 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 60072448,
+      "size_bytes": 63747464,
       "update_policy": "inherit",
-      "updated_at": "2026-12-21T13:38:46+08:00"
+      "updated_at": "2026-12-22T08:54:07+08:00"
     },
     {
       "id": "lightc",
@@ -240,7 +241,7 @@
       "name": "Tools3000",
       "category_id": "cat_optimize",
       "description": "English · 简体中文说明 · Upgrade / 升级方式",
-      "version": "1.7.13",
+      "version": "1.7.14",
       "dir": "apps/02-optimize/tools3000",
       "favorite": false,
       "tags": [
@@ -279,8 +280,9 @@
         "type": "github",
         "update_strategy": "whole"
       },
+      "size_bytes": 55344128,
       "update_policy": "inherit",
-      "updated_at": "2026-12-21T16:28:08+08:00"
+      "updated_at": "2026-12-22T09:28:21+08:00"
     },
     {
       "id": "geek",
@@ -319,6 +321,7 @@
         "last_modified": "Thu, 10 Dec 2026 15:31:22 GMT",
         "len": 4866336
       },
+      "last_launched_at": "2026-12-22T13:09:03+08:00",
       "package_source": {
         "download_page": "https://geekuninstaller.com/download",
         "homepage": "https://geekuninstaller.com/",
@@ -362,6 +365,7 @@
         }
       ],
       "added_at": "2026-12-21T18:35:09+08:00",
+      "last_launched_at": "2026-12-21T21:55:07+08:00",
       "note": "从 gelenmedya/rustyfiles 一键导入（v1.3.2）",
       "package_source": {
         "asset_exclude": [
@@ -377,9 +381,286 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 173249109,
+      "size_bytes": 252573431,
       "update_policy": "inherit",
       "updated_at": "2026-12-21T18:35:09+08:00"
+    },
+    {
+      "id": "qingjian",
+      "name": "qingjian",
+      "category_id": "cat_office",
+      "description": "GitHub 下载慢可以用网盘： 夸克网盘",
+      "version": "0.4.1",
+      "dir": "apps/09-office/qingjian",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "qingjian-0-4-1-windows-x86-64-setup",
+          "name": "qingjian-0.4.1-windows-x86_64-setup",
+          "exe": "qingjian-0.4.1-windows-x86_64-setup.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：qingjian-team/qingjian 的 v0.4.1，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "qingjian-0.4.1-windows-x86_64-setup.exe",
+            "download_page": "https://github.com/qingjian-team/qingjian/releases",
+            "repo": "qingjian-team/qingjian",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T00:00:16+08:00",
+      "note": "从 qingjian-team/qingjian 一键导入（v0.4.1）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "qingjian-0.4.1-windows-x86_64-setup.exe",
+        "homepage": "https://github.com/qingjian-team/qingjian",
+        "repo": "qingjian-team/qingjian",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-22T00:00:16+08:00"
+    },
+    {
+      "id": "mydouyin",
+      "name": "MyDouyin",
+      "category_id": "cat_media",
+      "description": "macOS 需要 13 Ventura 及以上（Apple Silicon 选 arm64.dmg，Intel 选 amd64.dmg；macOS 12 Monterey 及更早版本暂不支持）。",
+      "version": "0.3.32",
+      "dir": "apps/06-media/mydouyin",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "mydouyin-setup-0-3-31-amd64",
+          "name": "mydouyin-setup-0.3.31-amd64",
+          "exe": "mydouyin-setup-0.3.31-amd64.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：margbug01/MyDouyin 的 v0.3.31，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "mydouyin-setup-0.3.31-amd64.exe",
+            "download_page": "https://github.com/margbug01/MyDouyin/releases",
+            "repo": "margbug01/MyDouyin",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T00:15:13+08:00",
+      "note": "从 margbug01/MyDouyin 一键导入（v0.3.31）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "mydouyin-setup-0.3.31-amd64.exe",
+        "homepage": "https://github.com/margbug01/MyDouyin",
+        "repo": "margbug01/MyDouyin",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 17901221,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-22T09:28:19+08:00"
+    },
+    {
+      "id": "deskbox",
+      "name": "DeskBox",
+      "category_id": "cat_office",
+      "description": "从 Tianyu199509/DeskBox 导入（v1.6.4）",
+      "version": "1.6.4",
+      "dir": "apps/09-office/deskbox",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "deskbox-setup-1-6-4-x64",
+          "name": "DeskBox_Setup_1.6.4_x64",
+          "exe": "DeskBox_Setup_1.6.4_x64.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：Tianyu199509/DeskBox 的 v1.6.4，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "DeskBox_Setup_1.6.4_x64.exe",
+            "download_page": "https://github.com/Tianyu199509/DeskBox/releases",
+            "repo": "Tianyu199509/DeskBox",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T10:52:02+08:00",
+      "note": "从 Tianyu199509/DeskBox 一键导入（v1.6.4）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "DeskBox_Setup_1.6.4_x64.exe",
+        "homepage": "https://github.com/Tianyu199509/DeskBox",
+        "repo": "Tianyu199509/DeskBox",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-22T10:52:02+08:00"
+    },
+    {
+      "id": "hongguo-player",
+      "name": "hongguo-player",
+      "category_id": "cat_media",
+      "description": "短剧播放器 (红果短剧非官方第三方电脑客户端) 完全免费，无广告。如果觉得好用，欢迎分享给身边爱看短剧的朋友 🙏",
+      "version": "1.2.38",
+      "dir": "apps/06-media/hongguo-player",
+      "favorite": true,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "hongguo-v1-2-38-windows-amd64",
+          "name": "hongguo-v1.2.38-windows-amd64",
+          "exe": "hongguo-v1.2.38-windows-amd64.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：yangbin1322/hongguo-player 的 v1.2.38，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "hongguo-v1.2.38-windows-amd64.exe",
+            "download_page": "https://github.com/yangbin1322/hongguo-player/releases",
+            "repo": "yangbin1322/hongguo-player",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T13:25:30+08:00",
+      "note": "从 yangbin1322/hongguo-player 一键导入（v1.2.38）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "hongguo-v1.2.38-windows-amd64.exe",
+        "homepage": "https://github.com/yangbin1322/hongguo-player",
+        "repo": "yangbin1322/hongguo-player",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-22T13:25:30+08:00"
+    },
+    {
+      "id": "rufus",
+      "name": "rufus",
+      "category_id": "cat_system",
+      "description": "从 pbatard/rufus 导入（v4.16）",
+      "version": "4.16",
+      "dir": "apps/01-system/rufus",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "rufus-4-16",
+          "name": "rufus-4.16",
+          "exe": "rufus-4.16.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：pbatard/rufus 的 v4.16，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "rufus-4.16.exe",
+            "download_page": "https://github.com/pbatard/rufus/releases",
+            "repo": "pbatard/rufus",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T13:30:23+08:00",
+      "note": "从 pbatard/rufus 一键导入（v4.16）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "rufus-4.16.exe",
+        "homepage": "https://github.com/pbatard/rufus",
+        "repo": "pbatard/rufus",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-22T13:30:23+08:00"
+    },
+    {
+      "id": "win-set",
+      "name": "win-set",
+      "category_id": "cat_optimize",
+      "description": "Dism++_mod_v10.1.1002.1B",
+      "version": "1.1.2",
+      "dir": "apps/02-optimize/win-set",
+      "favorite": true,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "dism-x64",
+          "name": "Dism++x64",
+          "exe": "Dism++x64.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：lhj3432/win-set 的 1.1.2，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "Dism++_mod_v10.1.1002.1B.zip",
+            "download_page": "https://github.com/lhj3432/win-set/releases",
+            "repo": "lhj3432/win-set",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-22T13:51:50+08:00",
+      "note": "从 lhj3432/win-set 一键导入（1.1.2）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "Dism++_mod_v10.1.1002.1B.zip",
+        "homepage": "https://github.com/lhj3432/win-set",
+        "repo": "lhj3432/win-set",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-22T13:51:50+08:00"
     }
   ],
   "source_name": "我的软件源"
