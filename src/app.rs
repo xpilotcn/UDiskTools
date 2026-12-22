@@ -2718,6 +2718,9 @@ impl App {
                 JobAct::Retry => self.retry_job(ctx, id),
             }
         }
+        // v1.62：动作一落到停机标志上就立刻重画，让"取消中…"这一帧马上出现在
+        // 用户眼前——否则要等到下一次事件（鼠标移一下）才刷新，看着像没点上。
+        ctx.request_repaint();
     }
 
     /// v1.46：把一条**已结束且失败/被取消**的任务原样再提交一次。
@@ -2829,6 +2832,28 @@ impl App {
                 }
                 self.status = format!("已暂停：{name}（已下的部分保留）");
                 crate::log::info(format!("软件库更新暂停：{name}"));
+                continue;
+            }
+            // v1.62：用户自己点的取消也是 Err("已取消")，别当"更新失败"报红——
+            // 改标成"已取消"，顺手把这一包的分片目录清掉（和「取消并清理」同一个效果）
+            let cancelled =
+                self.upds[i].live.cancelled() && matches!(&got, Err(e) if e.contains("已取消"));
+            if cancelled {
+                let name = self.upds[i].name.clone();
+                let pkg_id = self.upds[i].pkg_id.clone();
+                if let Some(t) = self.upds[i].journal.clone() {
+                    resume::clear(&self.root, &t);
+                }
+                let _ =
+                    std::fs::remove_dir_all(self.root.join("data").join("staging").join(&pkg_id));
+                if let Some(j) = self.upds.get_mut(i) {
+                    j.done = Some(Err("已取消".to_string()));
+                    j.speed = 0.0;
+                    j.live.set_phase(ghimport::Phase::Cancelled);
+                }
+                self.status = format!("已取消：{name}");
+                self.toast = Some((format!("已取消 {name}"), Instant::now()));
+                crate::log::info(format!("软件库更新取消：{name}"));
                 continue;
             }
             let res: Result<String, String> = match got {
@@ -3240,7 +3265,6 @@ impl App {
             journal: Some(journal),
             paused: false,
         });
-        self.show_dl = true;
         self.status = format!("开始更新：{name}");
         crate::log::info(format!("软件库更新开始：{name}"));
         ctx.request_repaint();
@@ -3648,7 +3672,11 @@ impl App {
     /// v1.25：下载详情窗口（点状态栏进度条弹出）。
     ///
     /// v1.37：顶栏下载按钮的角标数据 —— (进行中数, 已结束数, 最靠前那条的进度)
-    fn dl_summary(&self) -> (usize, usize, f32) {
+    ///
+    /// v1.62：`with_upds=false` 时不统计整包更新。状态栏原来把更新任务同时算进
+    /// "下载 N 项"和"更新 N/M 包"两条里，同一批画了两条进度，看着像重复；
+    /// 现在状态栏的下载条只管导入/其他版本，更新走自己那条。
+    fn dl_summary(&self, with_upds: bool) -> (usize, usize, f32) {
         let mut act = 0usize;
         let mut fin = 0usize;
         // v1.41：排队等着的也算"进行中"，否则角标在排队时一个都不亮，用户以为没点上
@@ -3686,19 +3714,21 @@ impl App {
                 fin += 1;
             }
         }
-        for j in &self.upds {
-            if j.done.is_none() && !j.paused {
-                act += 1;
-                let sn = j.live.snap();
-                let f = if sn.total > 0 {
-                    (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
+        if with_upds {
+            for j in &self.upds {
+                if j.done.is_none() && !j.paused {
+                    act += 1;
+                    let sn = j.live.snap();
+                    let f = if sn.total > 0 {
+                        (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    frac = if any { frac.max(f) } else { f };
+                    any = true;
                 } else {
-                    0.0
-                };
-                frac = if any { frac.max(f) } else { f };
-                any = true;
-            } else {
-                fin += 1;
+                    fin += 1;
+                }
             }
         }
         if matches!(self.apply, ApplyState::Running { .. })
@@ -3731,8 +3761,11 @@ impl App {
     }
 
     /// v1.45：状态栏用的一行汇总（进行中+排队、暂停中、已完成）。
+    ///
+    /// v1.62：不含整包更新——更新在状态栏有自己那条「更新 N/M 包」，算进来就会
+    /// 同一批画两条，用户看到的"重复进度"就是这个。
     fn dl_counts(&self) -> (usize, usize, usize) {
-        let (act, fin, _) = self.dl_summary();
+        let (act, fin, _) = self.dl_summary(false);
         let paused = self
             .dl
             .iter()
@@ -3746,9 +3779,9 @@ impl App {
         (act.saturating_sub(paused), paused, fin)
     }
 
-    /// v1.45：状态栏那条进度条取"最靠前的一条"的进度。
+    /// v1.45：状态栏那条进度条取"最靠前的一条"的进度（同样不含整包更新，见 `dl_counts`）。
     fn dl_overall(&self) -> f32 {
-        self.dl_summary().2
+        self.dl_summary(false).2
     }
 
     /// v1.59：软件库更新的整批进度——(已结束包数, 总包数, 0..1)。
@@ -4051,12 +4084,17 @@ impl App {
         let mut resume_all_upd = false;
         let mut cancel_all_upd = false;
         let mut row_act: Option<(u64, JobAct)> = None;
-        // 每行自己的更新任务：(包 id, 任务 id, 0..1, 在跑, 已暂停)
-        let job_rows: Vec<(String, u64, f32, bool, bool)> = self
+        // 每行自己的更新任务：(包 id, 任务 id, 0..1, 在跑, 已暂停, 正在取消)
+        //
+        // v1.62：最后那个"正在取消"是给按钮用的。用户点了取消之后，线程要等一个接收
+        // 超时（最多 1.5 s）才真停手，这段时间如果按钮还照常可点、进度条还照常涨，
+        // 用户就会以为没点上而连点。所以点下之后立刻把这一行切成"取消中…"。
+        let job_rows: Vec<(String, u64, f32, bool, bool, bool)> = self
             .upds
             .iter()
             .map(|j| {
                 let sn = j.live.snap();
+                let cancelling = j.done.is_none() && j.live.cancelled();
                 let frac = match &j.done {
                     Some(r) => {
                         if r.is_ok() {
@@ -4077,8 +4115,9 @@ impl App {
                     j.pkg_id.clone(),
                     j.id,
                     frac,
-                    j.done.is_none() && !j.paused,
+                    j.done.is_none() && !j.paused && !cancelling,
                     j.paused,
+                    cancelling,
                 )
             })
             .collect();
@@ -4225,6 +4264,58 @@ impl App {
                         });
                         ui.add_space(6.0);
 
+                        // v1.62：这一批的总进度直接画在面板里——点「全部更新」不再自动弹
+                        // 下载中心，就地就能看到还有几个包、整体到哪儿了。
+                        if let Some((b_done, b_total, b_frac)) = self.batch_progress() {
+                            let b_paused = self.batch_paused_n();
+                            if self.batch_live() || b_paused > 0 {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("本批总进度")
+                                            .size(theme::fs(10.5))
+                                            .color(p.muted),
+                                    );
+                                    let shown = if b_frac <= 0.0 {
+                                        let t = ui.input(|i| i.time) as f32;
+                                        0.06 + 0.30 * (1.0 - ((t * 0.5).fract() * 2.0 - 1.0).abs())
+                                    } else {
+                                        b_frac
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(shown)
+                                            .desired_width(220.0)
+                                            .fill(p.accent_dark)
+                                            .text(
+                                                egui::RichText::new(if b_frac <= 0.0 {
+                                                    "—".to_string()
+                                                } else {
+                                                    format!("{:.0}%", b_frac * 100.0)
+                                                })
+                                                .size(theme::fs(10.0))
+                                                .color(egui::Color32::WHITE),
+                                            ),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!("{b_done}/{b_total} 包"))
+                                            .size(theme::fs(10.0))
+                                            .color(p.text2),
+                                    );
+                                    if b_paused > 0 {
+                                        ui.label(
+                                            egui::RichText::new(format!("暂停 {b_paused}"))
+                                                .size(theme::fs(10.0))
+                                                .color(p.muted),
+                                        );
+                                    }
+                                });
+                                if b_frac > 0.0 && b_paused == 0 {
+                                    ui.ctx().request_repaint_after(
+                                        std::time::Duration::from_millis(200),
+                                    );
+                                }
+                            }
+                        }
+
                         // ---- 列表
                         egui::ScrollArea::vertical()
                             .auto_shrink([false, false])
@@ -4299,9 +4390,19 @@ impl App {
                                                     |ui| {
                                                         let active = job
                                                             .as_ref()
-                                                            .is_some_and(|(_, _, _, live, paused)| *live || *paused);
-                                                        if active {
-                                                            let (_, jid, _, live, paused) = *job.as_ref().unwrap();
+                                                            .is_some_and(|(_, _, _, live, paused, _)| *live || *paused);
+                                                        let cancelling = job
+                                                            .as_ref()
+                                                            .is_some_and(|(_, _, _, _, _, c)| *c);
+                                                        if cancelling {
+                                                            // v1.62：已经点了取消，别让按钮再被连点
+                                                            ui.label(
+                                                                egui::RichText::new("取消中…")
+                                                                    .size(theme::fs(10.5))
+                                                                    .color(p.muted),
+                                                            );
+                                                        } else if active {
+                                                            let (_, jid, _, live, paused, _) = *job.as_ref().unwrap();
                                                             if act_button(
                                                                 ui,
                                                                 p,
@@ -4365,19 +4466,21 @@ impl App {
                                                 );
                                             });
                                             // 有任务就画它自己的进度条
-                                            if let Some((_, _, frac, live, paused)) = job
-                                                && (live || paused)
+                                            if let Some((_, _, frac, live, paused, cancelling)) = job
+                                                && (live || paused || cancelling)
                                             {
                                                 ui.add_space(4.0);
                                                 thin_bar(
                                                     ui,
                                                     p,
                                                     frac,
-                                                    if paused { p.muted } else { p.accent },
+                                                    if paused || cancelling { p.muted } else { p.accent },
                                                 );
                                                 ui.add_space(2.0);
                                                 ui.label(
-                                                    egui::RichText::new(if paused {
+                                                    egui::RichText::new(if cancelling {
+                                                        "正在取消…".to_string()
+                                                    } else if paused {
                                                         format!("已暂停 · {:.0}%", frac * 100.0)
                                                     } else {
                                                         format!("下载中 {:.0}%", frac * 100.0)
@@ -4428,6 +4531,17 @@ impl App {
                                     });
                                 }
                             });
+                        // v1.62：关掉这个窗口不影响下载，右上角「下载队列」随时能接着看
+                        if self.batch_live() || self.batch_paused_n() > 0 {
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(
+                                    "关掉本窗口不影响下载，右上角「下载队列」可继续查看每条进度",
+                                )
+                                .size(theme::fs(9.5))
+                                .color(p.muted),
+                            );
+                        }
                     });
             });
         self.show_lib = open;
@@ -4541,7 +4655,6 @@ impl App {
         } else {
             self.pend.push_back(Pend::Upd { pkg_id, to });
             self.status = format!("已排队：更新 {name}（有空位就自动开始）");
-            self.show_dl = true;
             crate::log::info(format!("软件库更新排队：{name}"));
         }
     }
@@ -4587,6 +4700,9 @@ impl App {
             qpos: Option<usize>,
             /// v1.42：已暂停（进度条与百分比留在停手那一刻）
             paused: bool,
+            /// v1.62：已经点过「取消」，线程还在收尾（最多 1.5 s）——
+            /// 这一栏不再给"取消"按钮，改成「取消中…」并压住整卡操作，防止连点
+            cancelling: bool,
         }
 
         let mut items: Vec<Item> = Vec::new();
@@ -4649,6 +4765,12 @@ impl App {
                     false,
                     "分片已保留，点「继续」接着下".to_string(),
                 ),
+                // v1.62：点了取消、线程还在收尾
+                None if j.live.cancelled() => (
+                    "取消中".to_string(),
+                    false,
+                    "已通知停手，分片随后清理".to_string(),
+                ),
                 None => ("进行中".to_string(), false, String::new()),
             };
             items.push(Item {
@@ -4665,6 +4787,7 @@ impl App {
                 queued: false,
                 qpos: None,
                 paused: j.paused,
+                cancelling: j.done.is_none() && j.live.cancelled(),
             });
         }
         // v1.41：排队中的一键导入也列出来——点了"拉取并新建"却没动静，就是因为看不到它
@@ -4687,6 +4810,7 @@ impl App {
                 queued: true,
                 qpos: Some(i),
                 paused: false,
+                cancelling: false,
             });
         }
         // v1.45：还没轮到槽位的变体 / 更新也列出来（不然"全部更新"点了像没反应）
@@ -4726,6 +4850,7 @@ impl App {
                 // 变体 / 更新的排队项在 `pend` 里，用负数偏移区分（`queue_drop` 只认 gh_queue）
                 qpos: None,
                 paused: false,
+                cancelling: false,
             });
         }
         for j in &self.var {
@@ -4797,6 +4922,12 @@ impl App {
                     false,
                     "分片已保留，点「继续」接着下".to_string(),
                 ),
+                // v1.62：点了取消、线程还在收尾
+                None if j.live.cancelled() => (
+                    "取消中".to_string(),
+                    false,
+                    "已通知停手，分片随后清理".to_string(),
+                ),
                 None => ("进行中".to_string(), false, String::new()),
             };
             items.push(Item {
@@ -4813,6 +4944,7 @@ impl App {
                 queued: false,
                 qpos: None,
                 paused: j.paused,
+                cancelling: j.done.is_none() && j.live.cancelled(),
             });
         }
         for j in &self.upds {
@@ -4878,6 +5010,9 @@ impl App {
                     if j.paused {
                         // v1.59：暂停中的不再显示"更新中"，否则用户看不出停没停
                         "已暂停".to_string()
+                    } else if j.live.cancelled() {
+                        // v1.62：取消已下，线程还在收尾
+                        "取消中".to_string()
                     } else {
                         "更新中".to_string()
                     },
@@ -4899,6 +5034,7 @@ impl App {
                 queued: false,
                 qpos: None,
                 paused: j.paused && j.done.is_none(),
+                cancelling: j.done.is_none() && j.live.cancelled(),
             });
         }
         if matches!(self.apply, ApplyState::Running { .. })
@@ -4937,6 +5073,7 @@ impl App {
                 queued: false,
                 qpos: None,
                 paused: false,
+                cancelling: false,
             });
         }
 
@@ -5132,7 +5269,7 @@ impl App {
                                             });
                                             if it.live || it.paused {
                                                 ui.add_space(5.0);
-                                                let col = if it.paused {
+                                                let col = if it.paused || it.cancelling {
                                                     p.muted
                                                 } else if it.kind == Kind::Apply {
                                                     p.accent_dark
@@ -5141,7 +5278,7 @@ impl App {
                                                 };
                                                 // v1.58：还算不出百分比（总量未知，或整包更新刚进第一个包）
                                                 // 时画一段匀速滑过的光带，表明"在动"，而不是一条空槽像卡死
-                                                if it.live && it.frac <= 0.0 {
+                                                if it.live && !it.cancelling && it.frac <= 0.0 {
                                                     thin_bar_indet(
                                                         ui,
                                                         p,
@@ -5171,6 +5308,15 @@ impl App {
                                             // 第二行：这一条自己的操作
                                             ui.add_space(4.0);
                                             ui.horizontal(|ui| {
+                                                // v1.62：点过取消的这一栏立刻变「取消中…」，
+                                                // 按钮收起——之前能连点，越点越让人以为没生效
+                                                if it.cancelling {
+                                                    ui.label(
+                                                        egui::RichText::new("取消中…")
+                                                            .size(theme::fs(10.5))
+                                                            .color(p.muted),
+                                                    );
+                                                } else {
                                                 match it.kind {
                                                     Kind::Import => {
                                                         if it.live {
@@ -5478,6 +5624,7 @@ impl App {
                                                         }
                                                     }
                                                 }
+                                                } // else：这一条正在取消，按钮先收起
                                                 if let Some(d) = &it.dir
                                                     && act_button(
                                                         ui,
@@ -5567,13 +5714,15 @@ impl App {
                                 });
                             }
                         }
-                        let live_n = items.iter().filter(|i| i.live).count();
+                        // v1.62：已经点了取消、线程还在收尾的单独计，不再算"进行中"
+                        let cancelling_n = items.iter().filter(|i| i.cancelling).count();
+                        let live_n = items.iter().filter(|i| i.live && !i.cancelling).count();
                         // v1.42：暂停项既不算"进行中"也不算"已完成"，单独计
                         let paused_n = items.iter().filter(|i| i.paused).count();
                         // v1.41：排队项既不是"进行中"也不是"已完成"，单独算，别让"清除已完成"亮着
                         let done_n = items
                             .iter()
-                            .filter(|i| !i.live && !i.queued && !i.paused)
+                            .filter(|i| !i.live && !i.queued && !i.paused && !i.cancelling)
                             .count();
                         let queued_n = items.iter().filter(|i| i.queued).count();
                         // v1.46：可以重试的（失败了或被打断，且已经不在跑）
@@ -5582,12 +5731,20 @@ impl App {
                             .filter(|i| i.bad && !i.live && !i.paused && !i.queued)
                             .filter_map(|i| i.id)
                             .collect();
-                        if live_n > 0 || done_n > 0 || queued_n > 0 || paused_n > 0 {
+                        if live_n > 0 || done_n > 0 || queued_n > 0 || paused_n > 0 || cancelling_n > 0 {
                             ui.add_space(2.0);
                             ui.separator();
                             // v1.46：按钮从 3 个变成最多 5 个，窄窗口下用换行布局，
                             // 免得最右边的「下载目录」被前一个按钮压住
                             ui.horizontal_wrapped(|ui| {
+                                // v1.62：取消已经在收尾的，明确写出来，别让人以为没点上
+                                if cancelling_n > 0 {
+                                    ui.label(
+                                        egui::RichText::new(format!("取消中 {cancelling_n}…"))
+                                            .size(theme::fs(10.2))
+                                            .color(p.muted),
+                                    );
+                                }
                                 if !retry_ids.is_empty()
                                     && act_button(
                                         ui,
@@ -5728,6 +5885,8 @@ impl App {
                 self.discard_upd(id);
             }
             self.status = "正在取消所有下载与更新…".to_string();
+            // v1.62：立刻重画，让每条马上变成「取消中…」，不用等下一次鼠标事件
+            ctx.request_repaint();
         }
         if cancel_apply {
             if let Some(pr) = self.apply_prog.as_ref() {
@@ -7744,7 +7903,8 @@ impl App {
                 }
                 ui.add_space(8.0);
                 // v1.37：下载中心入口（角标 = 进行中/失败任务数，进行中时按钮浅绿底 + 细进度）
-                let (n_act, n_fin, dl_frac) = self.dl_summary();
+                // v1.62：顶栏角标仍把整包更新算进来（更新时也要能看到下载按钮在转）
+                let (n_act, n_fin, dl_frac) = self.dl_summary(true);
                 let n_bad = self.dl_bad();
                 let dl_tip = if n_act > 0 {
                     format!("下载中心：{n_act} 项进行中，点开看速度、来源与落点")
@@ -12898,7 +13058,7 @@ impl App {
                     false,
                     f32::INFINITY,
                     2,
-                    "https://ghfast.top/{url}",
+                    "https://fastgit.cc/{url}",
                 )
                 .on_hover_text(
                     "只对公开 GitHub 资产生效，按顺序尝试、全失败再回落直连；留空 = 纯直连。带凭据的私有资产不走镜像",
@@ -12913,9 +13073,11 @@ impl App {
                     changed = true;
                 }
                 ui.label(
-                    egui::RichText::new("内置两个国内常用加速前缀，失效时清空即可回到直连")
-                        .small()
-                        .color(weak),
+                    egui::RichText::new(
+                        "内置一组加速前缀（最快的一条排在前面），某个失效时删掉那一行即可；留空仍会走内置",
+                    )
+                    .small()
+                    .color(weak),
                 );
 
                 // FR-13.12（v1.33）附加源：主源优先，附加源只补主源没有的包
@@ -13838,11 +14000,13 @@ impl App {
         let mut resume_all2 = false;
         let mut cancel_all2 = false;
         let mut row_act2: Option<(u64, JobAct)> = None;
-        let job_rows: Vec<(String, u64, f32, bool, bool)> = self
+        // 每行：(包 id, 任务 id, 0..1, 在跑, 已暂停, 正在取消)
+        let job_rows: Vec<(String, u64, f32, bool, bool, bool)> = self
             .upds
             .iter()
             .map(|j| {
                 let sn = j.live.snap();
+                let cancelling = j.done.is_none() && j.live.cancelled();
                 let frac = match &j.done {
                     Some(r) => {
                         if r.is_ok() {
@@ -13863,8 +14027,9 @@ impl App {
                     j.pkg_id.clone(),
                     j.id,
                     frac,
-                    j.done.is_none() && !j.paused,
+                    j.done.is_none() && !j.paused && !cancelling,
                     j.paused,
+                    cancelling,
                 )
             })
             .collect();
@@ -14089,9 +14254,18 @@ impl App {
                                 let job = job_rows.iter().find(|r| r.0 == c.id).cloned();
                                 let active = job
                                     .as_ref()
-                                    .is_some_and(|(_, _, _, live, paused)| *live || *paused);
-                                if matches!(c.kind, updater::Kind::Update) && active {
-                                    let (_, jid, frac, live, paused) = *job.as_ref().unwrap();
+                                    .is_some_and(|(_, _, _, live, paused, _)| *live || *paused);
+                                let cancelling = job
+                                    .as_ref()
+                                    .is_some_and(|(_, _, _, _, _, c)| *c);
+                                if matches!(c.kind, updater::Kind::Update) && cancelling {
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("正在取消…").small().color(weak),
+                                        );
+                                    });
+                                } else if matches!(c.kind, updater::Kind::Update) && active {
+                                    let (_, jid, frac, live, paused, _) = *job.as_ref().unwrap();
                                     ui.horizontal(|ui| {
                                         if paused && ui.small_button("继续").clicked() {
                                             row_act2 = Some((jid, JobAct::Resume));
@@ -14154,9 +14328,16 @@ impl App {
                                     egui::RichText::new(head).size(theme::fs(12.5)).color(color),
                                 )
                                 .id_salt(("chg", &c.id))
-                                .default_open(matches!(c.kind, updater::Kind::Update) && !active)
+                                .default_open(
+                                    matches!(c.kind, updater::Kind::Update)
+                                        && !active
+                                        && !cancelling,
+                                )
                                 .show(ui, |ui| {
-                                    if matches!(c.kind, updater::Kind::Update) && !active {
+                                    if matches!(c.kind, updater::Kind::Update)
+                                        && !active
+                                        && !cancelling
+                                    {
                                         if ui
                                             .add_enabled(
                                                 !apply_running && !running,

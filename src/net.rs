@@ -79,6 +79,10 @@ impl<'a> Halt<'a> {
 /// 停机时 sink 里抛的哨兵错误；`exchange` 会原样把它带回来，由上层换成 `Download.stop`
 const STOP_MARK: &str = "\u{1}udt-stop";
 
+/// v1.62：接收超时上限（毫秒）。见 `exchange` 里的说明——它决定了"点取消"到
+/// 下载线程真正停手之间最坏要等多久。
+const RECV_TICK: u32 = 1_500;
+
 type Handle = *mut c_void;
 
 /// 访问类型：自动取系统代理（Win8.1+）
@@ -291,7 +295,15 @@ pub fn get_prefix(
         }
         Ok(())
     };
-    let (status, hs) = exchange("GET", url, headers, None, timeout_ms, MAX_JSON, &mut sink)?;
+    let (status, hs) = exchange(
+        "GET",
+        url,
+        headers,
+        None,
+        Timing::all(timeout_ms),
+        MAX_JSON,
+        &mut sink,
+    )?;
     drop(sink);
     Ok((status, hs, buf))
 }
@@ -323,12 +335,41 @@ type Sink<'a> = &'a mut dyn FnMut(u32, &[u8]) -> Result<(), String>;
 ///
 /// v1.39：`sink` 多带一个状态码——续传要按 206 / 200 决定"接着写"还是"从头写"，
 /// 而状态码只有在响应头拿到之后才知道，所以必须一起交下去。
+/// 一次请求的两个超时。
+///
+/// v1.62 拆开：`total` 是原来的总超时，`recv` 只管"等下一块数据"。
+/// 下载要把 `recv` 压到 [`RECV_TICK`]，这样读循环每 1.5 s 就会回到上层
+/// 检查停机开关（点"取消"立刻生效）；普通 API 请求两个值相同，行为照旧。
+#[derive(Clone, Copy)]
+struct Timing {
+    total: u32,
+    recv: u32,
+}
+
+impl Timing {
+    /// 普通请求：接收超时 = 总超时。
+    fn all(ms: u32) -> Timing {
+        Timing {
+            total: ms,
+            recv: ms,
+        }
+    }
+
+    /// 边下边写盘：接收超时切成小 tick。
+    fn dl(ms: u32) -> Timing {
+        Timing {
+            total: ms,
+            recv: ms.min(RECV_TICK),
+        }
+    }
+}
+
 fn exchange(
     verb: &str,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<Vec<u8>>,
-    timeout_ms: u32,
+    tm: Timing,
     max_bytes: u64,
     sink: Sink<'_>,
 ) -> Result<(u32, String), String> {
@@ -366,12 +407,19 @@ fn exchange(
         if session.is_null() {
             return Err("WinHttpOpen 失败".to_string());
         }
+        // v1.62：接收超时按 `tm.recv` 单独设（下载给 1.5 s），其余超时照旧。
+        //
+        // 原来四个超时都用同一个值（下载时 12–60 s），于是用户点了"取消"之后，
+        // 线程正阻塞在 `WinHttpReadData` 上时最长要等十几秒才轮到 sink 检查停机开关——
+        // 体感就是"点了没反应，隔几秒才停"。接收超时压到 1.5 s 后，读循环至少每 1.5 s
+        // 返回一次（正常下载有数据时不会触发超时，因为超时计的是"等下一块数据"的空闲时间），
+        // 取消/暂停最迟一个 tick 就生效。
         let _ = WinHttpSetTimeouts(
             session,
-            timeout_ms as i32,
-            timeout_ms as i32,
-            timeout_ms as i32,
-            timeout_ms as i32,
+            tm.total as i32,
+            tm.total as i32,
+            tm.total as i32,
+            tm.recv as i32,
         );
 
         let connect = WinHttpConnect(session, host_w.as_ptr(), t.port, 0);
@@ -571,8 +619,15 @@ fn request(
         body_out.extend_from_slice(c);
         Ok(())
     };
-    let (status, headers_str) =
-        exchange(verb, url, headers, body, timeout_ms, MAX_JSON, &mut sink)?;
+    let (status, headers_str) = exchange(
+        verb,
+        url,
+        headers,
+        body,
+        Timing::all(timeout_ms),
+        MAX_JSON,
+        &mut sink,
+    )?;
     drop(sink);
     Ok(Response {
         status,
@@ -719,7 +774,15 @@ pub fn get_to_file_progress_from(
         progress(bytes);
         Ok(())
     };
-    let r = exchange("GET", url, &hdrs, None, timeout_ms, max_bytes, &mut sink);
+    let r = exchange(
+        "GET",
+        url,
+        &hdrs,
+        None,
+        Timing::dl(timeout_ms),
+        max_bytes,
+        &mut sink,
+    );
     drop(sink);
     let (status, _h) = match r {
         Ok(v) => v,

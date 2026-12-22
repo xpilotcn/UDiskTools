@@ -304,12 +304,14 @@ fn download_candidates(url: &str, mirrors: &[String]) -> Vec<(String, bool)> {
     let mut out: Vec<(String, bool)> = Vec::new();
     if gh_asset && !api_asset {
         // 用户清单在前（他自己加的镜像最可能快），内置镜像在后兜底。
-        // 上限 8 个：全挂时最坏耗时 = 8 × 12 s，再多就该直接报错让人看日志了。
+        // 上限 10 个：全挂时最坏耗时 ≈ 10 × 12 s。
+        // v1.62：原来上限 8——用户清单里攒了几条旧镜像（比如早已失效的 ghfast.top）时，
+        // 会把内置里最快的 fastgit.cc 挤出去，于是"配了镜像反而更慢"。放宽到 10 就够了。
         for m in mirrors
             .iter()
             .map(|m| m.as_str())
             .chain(BUILTIN_MIRRORS.iter().copied())
-            .take(8)
+            .take(10)
         {
             let m = m.trim();
             if m.is_empty() {
@@ -337,15 +339,21 @@ fn download_candidates(url: &str, mirrors: &[String]) -> Vec<(String, bool)> {
 /// 光改默认值救不了存量配置。这里做成"代码内置恒定集合"，与用户清单合并去重，
 /// 于是换台电脑、别人拷走这份 exe 也能直接吃满镜像；用户想只用某几条，
 /// 把设置里的列表清空即可（内置这组仍会兜底，见 `download_candidates`）。
+///
+/// v1.62：按本机实测（2026-12-23 凌晨，Release 资产下载）重排——
+/// fastgit.cc 613 KB/s 最快放第一；直连 GitHub 只有 32 KB/s 且 20 s 超时，
+/// 所以"先试镜像、最后才回落原地址"这个次序是对的。
+/// `ghfast.top` 已彻底失效（DNS 解析失败）、`ghproxy.net` 只剩 11 KB/s，两个都剔掉，
+/// 免得每次下载先白等两轮超时。
 pub const BUILTIN_MIRRORS: &[&str] = &[
-    "https://ghfast.top/{url}",
+    "https://fastgit.cc/{url}",
+    "https://github.ednovas.xyz/{url}",
+    "https://xsadwsd.kdns.fr/{url}",
+    "https://gh-proxy.org/{url}",
+    "https://tvv.tw/{url}",
     "https://gh-proxy.com/{url}",
-    "https://ghproxy.net/{url}",
     "https://ghproxy.cc/{url}",
     "https://gh.llkk.cc/{url}",
-    "https://hub.gitmirror.com/{url}",
-    "https://github.moeyy.xyz/{url}",
-    "https://ghs.5201314.xyz/{url}",
 ];
 
 /// 下载资产到 `dest`（流式落盘）。`max_bytes` 防呆（默认 512 MB）。
@@ -554,6 +562,12 @@ pub fn download_progress(
                 errs.push(format!("{tag}HTTP {}", d.status));
             }
             Err(e) => {
+                // v1.62：用户点了取消 / 暂停时，读循环可能因为"接收超时 1.5 s"先返回一个
+                // 错误——这属于"该停下了"，不是"这一路不通"，**不能**再去试下一个镜像
+                // （否则点了取消还会接着连下一个源，看起来像没生效）。
+                if let Some(s) = halt.stop() {
+                    return stop_outcome(dest, s, progress);
+                }
                 // 超时 / 断连：保留已写下的分片，下一个候选（或下次启动）接着写
                 start = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
                 errs.push(format!("{tag}{e}"));
@@ -810,14 +824,14 @@ mod tests {
             c.iter()
                 .any(|(u, m)| *m && u == &format!("https://mirror.example/{pub_url}"))
         );
-        // v1.25 起内置镜像兜底：用户没配也能提速（老用户的 settings.json 里只有两条旧默认）
-        assert!(c.iter().any(|(u, m)| *m && u.contains("gh-proxy.com")));
+        // v1.62：内置镜像按实测重排，最快的 fastgit.cc 排第一
+        assert!(c.iter().any(|(u, m)| *m && u.contains("fastgit.cc")));
         // 最后一项必须是原始地址、且标记为非镜像
         assert_eq!(c.last().unwrap().0, pub_url);
         assert!(!c.last().unwrap().1);
         // 镜像数量有上限（每个最坏 12 s），不能无限堆
         let nmirror = c.iter().filter(|(_, m)| *m).count();
-        assert!(nmirror <= 8, "镜像候选 {nmirror} 个，超过上限");
+        assert!(nmirror <= 10, "镜像候选 {nmirror} 个，超过上限");
         // 不能有重复 URL
         let mut seen = std::collections::HashSet::new();
         for (u, _) in &c {

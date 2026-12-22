@@ -228,11 +228,20 @@ fn default_trash_days() -> u32 {
     30
 }
 
-/// 默认两个国内常用的 GitHub 加速前缀（用户可清空，清空即纯直连）
+/// v1.62：v1.61 及更早版本的**出厂默认**镜像清单。
+///
+/// 只在"用户完全没动过、值恰好还是这两条"时用来做一次静默升级（见 `load`），
+/// 所以必须逐字一致——不要跟着 `default_mirrors()` 一起改。
+const OLD_DEFAULT_MIRRORS: [&str; 2] = ["https://ghfast.top/{url}", "https://gh-proxy.com/{url}"];
+
+/// 默认的 GitHub 加速前缀（用户可清空，清空即纯直连）。
+///
+/// v1.62：换成实测最快的一批——`fastgit.cc` 613 KB/s。老配置里若是这两条旧默认，
+/// `load` 会静默迁移过来；用户自己改过的不动。`fetch::BUILTIN_MIRRORS` 另外兜底。
 fn default_mirrors() -> Vec<String> {
     vec![
-        "https://ghfast.top/{url}".to_string(),
-        "https://gh-proxy.com/{url}".to_string(),
+        "https://fastgit.cc/{url}".to_string(),
+        "https://gh-proxy.org/{url}".to_string(),
     ]
 }
 
@@ -369,6 +378,20 @@ impl Settings {
                 if !matches!(s.icon_size, 64 | 48 | 32) {
                     s.icon_size = 48;
                 }
+                // v1.62：老版本把当时的两条旧默认值原样写进了 settings.json，
+                // 而 `ghfast.top` 已经彻底失效（DNS 解析失败）、`gh-proxy.com` 只剩 60 KB/s。
+                // 只要用户没动过（值恰好等于旧默认），就静默换成新的默认；
+                // 用户自己加过/删过一条的，一律不动。
+                if s.mirrors.len() == OLD_DEFAULT_MIRRORS.len()
+                    && s.mirrors
+                        .iter()
+                        .map(|m| m.trim())
+                        .eq(OLD_DEFAULT_MIRRORS.iter().copied())
+                {
+                    s.mirrors = default_mirrors();
+                    // 顺手写回磁盘：不然界面上还显示旧的那两条，用户会以为没生效
+                    let _ = s.save(root);
+                }
                 s
             }
             Err(e) => {
@@ -388,5 +411,41 @@ impl Settings {
         std::fs::write(&tmp, bytes).map_err(|e| format!("写 settings.json.tmp 失败：{e}"))?;
         std::fs::rename(&tmp, &target).map_err(|e| format!("替换 settings.json 失败：{e}"))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("udt-settings-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("data")).expect("建临时目录");
+        d
+    }
+
+    #[test]
+    fn old_default_mirrors_migrate_once() {
+        // v1.62：老版本的出厂默认（ghfast.top 已失效）要静默换成新默认
+        let root = tmp_root("mig");
+        let old = format!(
+            r#"{{"mirrors":["{}","{}"]}}"#,
+            OLD_DEFAULT_MIRRORS[0], OLD_DEFAULT_MIRRORS[1]
+        );
+        std::fs::write(root.join("data").join("settings.json"), old).expect("写旧配置");
+        let s = Settings::load(&root);
+        assert_eq!(s.mirrors, default_mirrors());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn custom_mirrors_are_left_alone() {
+        let root = tmp_root("keep");
+        let custom = r#"{"mirrors":["https://my.example/{url}"]}"#;
+        std::fs::write(root.join("data").join("settings.json"), custom).expect("写自定义配置");
+        let s = Settings::load(&root);
+        assert_eq!(s.mirrors, vec!["https://my.example/{url}".to_string()]);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
