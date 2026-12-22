@@ -190,6 +190,7 @@ fn main() -> eframe::Result {
         println!(
             "  --pull-list       从默认源（GitHub 上的 appsource.json）拉清单并只登记，不下载文件"
         );
+        println!("  --probe-source U  只验证 U 能不能当软件源（不写配置、不写缓存）");
         println!(
             "  --gh-assets URL   只列上游 release 的全部资产，按平台/形态归类并标出「← 默认」"
         );
@@ -272,6 +273,8 @@ fn main() -> eframe::Result {
     let mut import_list: Option<String> = None;
     // v1.52 迁移：从云端（默认源）拉清单并只登记
     let mut pull_list = false;
+    // v1.54：`--probe-source URL` 只校验软件源格式
+    let mut probe_source: Option<String> = None;
     // v1.30：只列 release 的全部资产（平台 / 形态 / 默认项），不下载
     let mut gh_assets: Option<String> = None;
     // v1.30：下载指定资产品种到 apps/<cat>/<pkg>[_平台]/
@@ -318,6 +321,11 @@ fn main() -> eframe::Result {
             "--pull-list" => {
                 pull_list = true;
                 i += 1;
+            }
+            // v1.54：只验证一个软件源地址，不写任何文件（设置里「验证并保存」同一条代码路径）
+            "--probe-source" => {
+                probe_source = args.get(i + 1).cloned();
+                i += 2;
             }
             "--gh-assets" => {
                 gh_assets = args.get(i + 1).cloned();
@@ -573,6 +581,7 @@ fn main() -> eframe::Result {
             && gh_assets.is_none()
             && gh_variant.is_none()
             && cmp_dir.is_none()
+            && probe_source.is_none()
             && set_token.is_none()
             && !clear_token);
     let _instance = if writes_disk {
@@ -616,8 +625,18 @@ fn main() -> eframe::Result {
         ));
     }
     let prefs = settings::Settings::load(&root);
+    // v1.54：CLI 没给 `--source` 时优先用设置里配的网络源（验证通过才存），
+    // 再退到旧版 `extra.source_url`，最后才是内置默认。GUI 那边同样口径。
     let url = source_url
         .clone()
+        .or_else(|| {
+            let s = prefs.source_url.trim();
+            if s.is_empty() {
+                None
+            } else {
+                Some(s.to_string())
+            }
+        })
         .or_else(|| {
             prefs
                 .extra
@@ -719,6 +738,11 @@ fn main() -> eframe::Result {
     }
     if pull_list {
         let code = run_pull_list(&root, &url);
+        std::process::exit(code);
+    }
+    // v1.54：只校验软件源地址（只读，不写配置、不写缓存）
+    if let Some(u) = probe_source {
+        let code = run_probe_source(&root, &u);
         std::process::exit(code);
     }
     if let Some(dir) = cmp_dir.as_deref() {
@@ -1282,6 +1306,25 @@ fn run_pull_list(root: &std::path::Path, url: &str) -> i32 {
     );
     log::info(format!("命令行拉取清单：+{added} / skip {skipped}"));
     0
+}
+
+/// v1.54：`--probe-source URL` —— 只验证这个地址能不能当软件源。
+///
+/// 与设置里「验证并保存」走同一条 `source::probe`（严格校验 appsource.json 格式），
+/// 但**不写配置、不写缓存**，纯粹自测/排障用。
+fn run_probe_source(root: &std::path::Path, url: &str) -> i32 {
+    let token = cred::load_token(root);
+    println!("[probe] 验证软件源：{url}");
+    match source::probe(url, token.as_deref(), 15_000) {
+        Ok((ncat, npkg)) => {
+            println!("[probe] 合格：{ncat} 个分类 / {npkg} 个包（未保存、未写缓存）");
+            0
+        }
+        Err(e) => {
+            println!("[probe] 不合格：{e}");
+            1
+        }
+    }
 }
 
 fn hsize(b: u64) -> String {

@@ -108,6 +108,38 @@ fn default_true() -> bool {
     true
 }
 
+/// v1.54：软件源取数方式。默认网络（订阅远程 appsource.json）；
+/// 选离线则直接读本地那份 json（U 盘上没有网络、或想锁定某个版本清单时用）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum SourceMode {
+    /// 网络源：拉 URL 上的 appsource.json
+    #[default]
+    Network,
+    /// 离线本地源：读 `source_file` 指的 json
+    Local,
+}
+
+impl SourceMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            SourceMode::Network => "网络源",
+            SourceMode::Local => "离线本地源",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            SourceMode::Network => {
+                "从地址拉 appsource.json（默认用本项目的源，也就是本程序自己的软件清单）"
+            }
+            SourceMode::Local => {
+                "不联网，直接读本地那份 appsource.json（导出备份、别人给的清单都算）"
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
@@ -173,6 +205,16 @@ pub struct Settings {
     /// 默认**不保留**（用户定的默认值）；单个包可用 `extra.keep_old` 覆盖。
     #[serde(default)]
     pub keep_old: bool,
+    /// v1.54 软件源：网络源 / 离线本地源
+    #[serde(default)]
+    pub source_mode: SourceMode,
+    /// v1.54 自定义网络软件源 URL。空 = 用内置默认（本项目仓库里的 appsource.json）。
+    /// 只有「验证并保存」通过才会写进来，见 `App::poll_verify`。
+    #[serde(default)]
+    pub source_url: String,
+    /// v1.54 离线本地源文件：绝对路径，或相对 root 的路径（空 = 没选）
+    #[serde(default)]
+    pub source_file: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -267,6 +309,9 @@ impl Default for Settings {
             tray_on_close: false,
             max_dl: default_max_dl(),
             keep_old: false,
+            source_mode: SourceMode::Network,
+            source_url: String::new(),
+            source_file: String::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -289,6 +334,17 @@ impl Settings {
             512u64 << 20
         } else {
             (self.auto_update_max_mb as u64) << 20
+        }
+    }
+
+    /// v1.54：当前生效的网络软件源地址。没填就用内置默认（本项目的 appsource.json），
+    /// 这样"用户不设置时自动填本项目 URL"只有一个真源，界面与取数不会各说一套。
+    pub fn source_url_effective(&self) -> String {
+        let t = self.source_url.trim();
+        if t.is_empty() {
+            crate::source::DEFAULT_URL.to_string()
+        } else {
+            t.to_string()
         }
     }
 }

@@ -622,6 +622,116 @@ pub fn refresh_multi(
     })
 }
 
+/// v1.54：把一份**本地 json** 当软件源读进来。相对路径按 root 解析。
+///
+/// 容忍 UTF-8 BOM；校验口径与远程源完全一致（`parse_catalog`），
+/// 所以"能当本地源的文件"和"能当网络源的文件"是同一套标准，不会两套说法。
+pub fn read_local_source(root: &Path, file: &str) -> Result<Catalog, String> {
+    let f = file.trim();
+    if f.is_empty() {
+        return Err("没有选择离线源文件".to_string());
+    }
+    let p = {
+        let pb = PathBuf::from(f);
+        if pb.is_absolute() { pb } else { root.join(pb) }
+    };
+    let bytes = std::fs::read(&p).map_err(|e| format!("读不到离线源 {}：{e}", p.display()))?;
+    if bytes.is_empty() {
+        return Err(format!("离线源是空文件：{}", p.display()));
+    }
+    parse_catalog(&bytes)
+}
+
+/// v1.54：软件源统一取数入口——离线模式读本地文件，网络模式走 `refresh_multi`。
+///
+/// 界面（拉取清单 / 检查软件源清单）与 CLI 都从这里过，保证"设置里选了什么"就是
+/// "实际按什么取数"。`local_file` 传 `Some` 即表示离线模式。
+pub fn load_by_mode(
+    root: &Path,
+    local_file: Option<&str>,
+    primary: &str,
+    extras: &[String],
+    token: Option<&str>,
+    timeout_ms: u32,
+) -> Result<Merge, String> {
+    if let Some(f) = local_file {
+        let catalog = read_local_source(root, f)?;
+        let note = format!(
+            "离线本地源：{} 个分类 / {} 个包（{}）",
+            catalog.categories.len(),
+            catalog.packages.len(),
+            f.trim()
+        );
+        return Ok(Merge {
+            catalog,
+            origins: std::collections::HashMap::new(),
+            notes: Vec::new(),
+            note,
+            meta: Meta::default(),
+        });
+    }
+    refresh_multi(root, primary, extras, token, timeout_ms)
+}
+
+/// v1.54：只验证一个地址能不能当软件源——**不写缓存、不改任何文件**。
+///
+/// 设置里「验证并保存」用它：拉一次、按 `parse_catalog` 严格解析，
+/// 成功返回 (分类数, 包数)。失败会说明是人话（不是 JSON / 缺字段 / 分类为空 / 来源链断裂）。
+pub fn probe(url: &str, token: Option<&str>, timeout_ms: u32) -> Result<(usize, usize), String> {
+    let url = {
+        let t = url.trim();
+        if t.is_empty() { DEFAULT_URL } else { t }
+    };
+    let mut candidates: Vec<String> = vec![url.to_string()];
+    if let Some(raw) = raw_fallback(url)
+        && raw != url
+    {
+        candidates.push(raw);
+    }
+
+    let mut last_err = String::from("未知错误");
+    for cand in &candidates {
+        // 验证只试一次：用户点按钮是即时反馈，重试留给真正的拉取
+        match get_source(cand, token, None, timeout_ms) {
+            Ok(r) if (200..300).contains(&r.status) => {
+                let cat = parse_catalog(&r.body)?;
+                return Ok((cat.categories.len(), cat.packages.len()));
+            }
+            Ok(r) => {
+                last_err = format!(
+                    "HTTP {}：{}",
+                    r.status,
+                    http_hint(r.status, token.is_some())
+                );
+            }
+            Err(e) => last_err = format!("{} 连不上（{e}）", host_of(cand)),
+        }
+    }
+    Err(last_err)
+}
+
+/// HTTP 状态码的人话提示（验证按钮与拉取共用口径）
+fn http_hint(status: u32, has_token: bool) -> &'static str {
+    match status {
+        401 | 403 => {
+            if has_token {
+                "凭据无效或权限不足（需要该仓库 Contents: Read）"
+            } else {
+                "该源需要凭据（私有库），请先填写 GitHub PAT"
+            }
+        }
+        404 => {
+            if has_token {
+                "源不存在或路径不对"
+            } else {
+                "源不存在或无权限（私有库在未配置 PAT 时返回 404）"
+            }
+        }
+        429 => "请求太频繁（被限流），稍再试",
+        _ => "服务端返回异常状态",
+    }
+}
+
 /// 严格解析源文件。///
 /// `Catalog` 各字段都带 `#[serde(default)]`，若直接反序列化，任何 JSON 都会被
 /// 静默解析成"空源"（实测踩到：把 GitHub API 的仓库信息当成了 0 包源，还写进了缓存）。
@@ -696,7 +806,9 @@ fn write_cache(root: &Path, body: &[u8], meta: &Meta) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip_doc, merge_catalogs, parse_catalog, pick_readme, raw_fallback};
+    use super::{
+        clip_doc, merge_catalogs, parse_catalog, pick_readme, raw_fallback, read_local_source,
+    };
 
     /// 最小合法源：1 分类 + 1 包 + 1 程序；`upstream` 用来插/不插包级来源
     fn body(upstream: &str, src_type: &str) -> Vec<u8> {
@@ -751,6 +863,35 @@ mod tests {
         assert!(
             raw_fallback("https://raw.githubusercontent.com/a/b/main/appsource.json").is_none()
         );
+    }
+
+    /// v1.54：离线本地源——合法文件能读成 Catalog，相对路径按 root 解析
+    #[test]
+    fn local_source_reads_relative_path() {
+        let root = std::env::temp_dir().join(format!("udt-src-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("appsource.json"), body("", "manual")).unwrap();
+        let c = read_local_source(&root, "appsource.json").unwrap();
+        assert_eq!(c.categories.len(), 1);
+        assert_eq!(c.packages.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v1.54：不能当源的文件要被挡住，且报错是人话（本地/网络同一套校验口径）
+    #[test]
+    fn local_source_rejects_garbage_and_empty() {
+        let root = std::env::temp_dir().join(format!("udt-src-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("bad.json"), b"{ not json").unwrap();
+        let e = read_local_source(&root, "bad.json").unwrap_err();
+        assert!(e.contains("不是合法 JSON"), "{e}");
+        std::fs::write(root.join("empty.json"), b"").unwrap();
+        let e = read_local_source(&root, "empty.json").unwrap_err();
+        assert!(e.contains("空文件"), "{e}");
+        // 没选文件时也要说清楚，而不是悄悄回退成联网
+        let e = read_local_source(&root, "  ").unwrap_err();
+        assert!(e.contains("没有选择"), "{e}");
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     fn cat(cats: &[(&str, &str)], pkgs: &[(&str, &str, &str)]) -> crate::model::Catalog {

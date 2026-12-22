@@ -358,6 +358,14 @@ pub struct App {
     // ---- M3：远程源 / 检查更新
     /// 远程源地址
     source_url: String,
+    /// v1.54：设置里编辑中的网络软件源 URL（必须「验证并保存」通过才写进 `prefs` / 生效值）
+    src_draft: String,
+    /// v1.54：软件源区的提示（`true`=成功绿字 / `false`=失败红字）
+    src_msg: Option<(bool, String)>,
+    /// v1.54：「验证并保存」的后台通道（只探测、不写缓存）
+    verify_rx: Option<std::sync::mpsc::Receiver<Result<(usize, usize), String>>>,
+    /// v1.54：验证通过、待落盘的 URL（`Some` 时 `poll_verify` 会写配置）
+    verify_save: Option<String>,
     /// 后台拉取状态
     upd: UpdState,
     /// 后台线程结果通道
@@ -802,6 +810,8 @@ impl App {
         let prefs_scale = prefs.ui_scale_clamped();
 
         let detail_w = prefs_detail_width(&prefs);
+        // v1.54：软件源草稿初值 = 当前生效值（用户没配过就是本项目 URL，输入框里直接可见）
+        let src_draft = prefs.source_url_effective();
         // FR-06.7：只在正常启动时最小化；截图 / bench / 命令行模式别把窗口藏了
         let minimize_on_start = args.bench == 0 && args.shot.is_none() && prefs.minimize_on_start;
         // v1.45：`--fake-lib N` 造一份"检查完发现 N 个可更新"的结果（截图 / 自测，不联网、不写盘）
@@ -866,7 +876,18 @@ impl App {
             t0: args.t0,
             frames: 0,
             printed: false,
-            source_url: args.source_url,
+            source_url: {
+                let a = args.source_url.trim();
+                if a.is_empty() {
+                    src_draft.clone()
+                } else {
+                    a.to_string()
+                }
+            },
+            src_draft,
+            src_msg: None,
+            verify_rx: None,
+            verify_save: None,
             upd: UpdState::Idle,
             upd_rx: None,
             list_rx: None,
@@ -1487,26 +1508,128 @@ impl App {
         }
         let root = self.root.clone();
         let url = self.source_url.clone();
+        // v1.54：离线模式下改读本地那份 appsource.json（`Some` 即离线）
+        let local = match self.local_source_arg() {
+            Ok(v) => v,
+            Err(why) => {
+                self.status = why;
+                return;
+            }
+        };
         let extras = self.prefs.extra_sources.clone();
         let token = crate::cred::load_token(&root);
         let (tx, rx) = std::sync::mpsc::channel();
         self.list_rx = Some(rx);
-        self.status = "正在从 GitHub 拉取软件包清单…".to_string();
+        self.status = if local.is_some() {
+            "正在读离线本地源…".to_string()
+        } else {
+            "正在从 GitHub 拉取软件包清单…".to_string()
+        };
         crate::log::info(format!("拉取软件包清单：{url}"));
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let out = crate::source::refresh_multi(&root, &url, &extras, token.as_deref(), 15_000)
-                .map(|r| {
-                    let mut note = r.note;
-                    for s in &r.notes {
-                        note.push('；');
-                        note.push_str(s);
-                    }
-                    (r.catalog, note)
-                });
+            let out = crate::source::load_by_mode(
+                &root,
+                local.as_deref(),
+                &url,
+                &extras,
+                token.as_deref(),
+                15_000,
+            )
+            .map(|r| {
+                let mut note = r.note;
+                for s in &r.notes {
+                    note.push('；');
+                    note.push_str(s);
+                }
+                (r.catalog, note)
+            });
             let _ = tx.send(out);
             ctx.request_repaint();
         });
+    }
+
+    /// v1.54：离线本地源模式时返回 `Some(文件)`；网络模式返回 `None`。
+    /// 选了离线却没选文件属于配置没配完，直接给一句人话而不是偷偷回退联网。
+    fn local_source_arg(&self) -> Result<Option<String>, String> {
+        if self.prefs.source_mode != crate::settings::SourceMode::Local {
+            return Ok(None);
+        }
+        let f = self.prefs.source_file.trim();
+        if f.is_empty() {
+            return Err("离线本地源还没选文件：设置 → 软件源里选一份 appsource.json".to_string());
+        }
+        Ok(Some(f.to_string()))
+    }
+
+    /// v1.54：点「验证并保存」——后台探测该地址，**通过才写配置**。
+    /// 放在后台线程里跑：一次 HTTP 可能要几秒，UI 线程不能为此卡住。
+    fn verify_source_url(&mut self, ctx: &egui::Context) {
+        if self.verify_rx.is_some() {
+            return;
+        }
+        let draft = self.src_draft.trim().to_string();
+        // 留空 = 回到内置默认源，不用联网验证，直接存空串
+        if draft.is_empty() {
+            self.prefs.source_url.clear();
+            self.source_url = self.prefs.source_url_effective();
+            self.prefs.save(&self.root).ok();
+            self.src_msg = Some((true, format!("已恢复默认源：{}", self.source_url)));
+            self.src_draft = self.source_url.clone();
+            ctx.request_repaint();
+            return;
+        }
+        let root = self.root.clone();
+        let token = crate::cred::load_token(&root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.verify_rx = Some(rx);
+        self.verify_save = Some(draft.clone());
+        self.src_msg = Some((true, "正在验证…".to_string()));
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let out = crate::source::probe(&draft, token.as_deref(), 15_000);
+            let _ = tx.send(out);
+            ctx2.request_repaint();
+        });
+    }
+
+    /// v1.54：每帧收一次验证结果。通过则把 URL 落进 settings.json 并立刻生效。
+    fn poll_verify(&mut self, ctx: &egui::Context) {
+        let Some(rx) = &self.verify_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok((ncat, npkg))) => {
+                self.verify_rx = None;
+                let url = self.verify_save.take().unwrap_or_default();
+                self.prefs.source_url = url.clone();
+                self.source_url = self.prefs.source_url_effective();
+                let saved = self.prefs.save(&self.root);
+                self.src_msg = Some(match saved {
+                    Ok(()) => (true, format!("通过：{ncat} 个分类 / {npkg} 个包，已保存")),
+                    Err(e) => (false, format!("源地址有效，但写配置失败：{e}")),
+                });
+                self.src_draft = url;
+                crate::log::info(format!("软件源已验证并保存：{}", self.prefs.source_url));
+                ctx.request_repaint();
+            }
+            Ok(Err(e)) => {
+                self.verify_rx = None;
+                self.verify_save = None;
+                // 不合格：一个字都不写，草稿也留在输入框里方便改
+                self.src_msg = Some((false, format!("不合格，未保存：{e}")));
+                crate::log::warn(format!("软件源验证失败：{e}"));
+                ctx.request_repaint();
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.verify_rx = None;
+                self.verify_save = None;
+                self.src_msg = Some((false, "验证线程意外退出，未保存".to_string()));
+            }
+        }
     }
 
     /// 每帧收一次"拉清单"的结果。
@@ -1787,6 +1910,14 @@ impl App {
             return;
         }
         let url = self.source_url.clone();
+        // v1.54：离线模式下"检查软件源清单"直接对本地那份源做 diff
+        let local_src = match self.local_source_arg() {
+            Ok(v) => v,
+            Err(why) => {
+                self.status = why;
+                return;
+            }
+        };
         let extras = self.prefs.extra_sources.clone();
         let local = self.catalog.clone();
         let token = crate::cred::load_token(&root);
@@ -1795,8 +1926,9 @@ impl App {
         self.upd = UpdState::Running(Instant::now());
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let out = match crate::source::refresh_multi(
+            let out = match crate::source::load_by_mode(
                 &root,
+                local_src.as_deref(),
                 &url,
                 &extras,
                 token.as_deref(),
@@ -5798,6 +5930,8 @@ impl eframe::App for App {
         // v1.52 迁移：拉清单 / 补下载两条链路各自收一次结果
         self.poll_list(ui.ctx());
         self.poll_fill(ui.ctx());
+        // v1.54：设置里「验证并保存」软件源地址
+        self.poll_verify(ui.ctx());
         self.poll_apply(ui.ctx());
         self.poll_dls(ui.ctx());
         self.poll_l2();
@@ -10648,6 +10782,182 @@ impl App {
                                 ui.scope(|ui| {
                                     ui.set_width(size.x - 28.0);
                                     ui.add_space(4.0);
+
+                // ---- 软件源（v1.54）
+                // 放在最上面：换源决定"整个软件库从哪儿来"，优先级高于更新策略
+                {
+                    use crate::settings::SourceMode;
+                    let pal_s = theme::pal(ui);
+                    let weak_s = ui.visuals().weak_text_color();
+                    ui.label(egui::RichText::new("软件源").strong().size(theme::fs(13.0)));
+                    ui.add_space(2.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("取数方式");
+                        for m in [SourceMode::Network, SourceMode::Local] {
+                            if ui
+                                .radio(self.prefs.source_mode == m, m.label())
+                                .on_hover_text(m.hint())
+                                .clicked()
+                            {
+                                self.prefs.source_mode = m;
+                                self.src_msg = None;
+                                changed = true;
+                                // 切到离线时，程序目录下若已有现成的 appsource.json 就先填上，
+                                // 省得用户再点一次"选择…"（U 盘里通常就有一份）
+                                if m == SourceMode::Local && self.prefs.source_file.trim().is_empty() {
+                                    let guess = self.root.join("appsource.json");
+                                    if guess.is_file() {
+                                        self.prefs.source_file =
+                                            guess.to_string_lossy().to_string();
+                                    }
+                                }
+                            }
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(self.prefs.source_mode.hint())
+                            .small()
+                            .color(weak_s),
+                    );
+
+                    if self.prefs.source_mode == SourceMode::Network {
+                        ui.add_space(4.0);
+                        ui.label("软件源地址");
+                        let busy = self.verify_rx.is_some();
+                        // 独占一整行：源地址通常很长，挤在按钮旁边只会看到 "https://api.github.com/…"
+                        if ui
+                            .add_enabled(
+                                !busy,
+                                egui::TextEdit::singleline(&mut self.src_draft)
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text(crate::source::DEFAULT_URL),
+                            )
+                            .on_hover_text(
+                                "留空 = 用本项目的软件源清单（本程序自己的 appsource.json）；\n填自己的地址后必须点下面「验证并保存」，不合格不会保存",
+                            )
+                            .changed()
+                        {
+                            self.src_msg = None;
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "默认就是本项目仓库里的 appsource.json，不用填也不用验证；换成自己的地址才需要验证",
+                                )
+                                .small()
+                                .color(weak_s),
+                            )
+                            .wrap(),
+                        );
+                    } else {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label("源文件");
+                            let shown = {
+                                let f = self.prefs.source_file.trim();
+                                if f.is_empty() {
+                                    "（还没选）".to_string()
+                                } else {
+                                    std::path::Path::new(f)
+                                        .file_name()
+                                        .map(|s| s.to_string_lossy().to_string())
+                                        .unwrap_or_else(|| f.to_string())
+                                }
+                            };
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(shown).color(weak_s))
+                                    .truncate(),
+                            )
+                            .on_hover_text(self.prefs.source_file.clone());
+                            if ui
+                                .button("选择…")
+                                .on_hover_text("选一份 appsource.json（或本程序导出过的清单 json）")
+                                .clicked()
+                            {
+                                let dir = self.root.to_string_lossy().to_string();
+                                if let Some(p) = crate::picker::pick_json(Some(&dir)) {
+                                    // 选完立刻按源的严格口径读一遍：不能当源就别存进去
+                                    let p = p.to_string_lossy().to_string();
+                                    match crate::source::read_local_source(&self.root, &p) {
+                                        Ok(cat) => {
+                                            self.prefs.source_file = p;
+                                            self.src_msg = Some((
+                                                true,
+                                                format!(
+                                                    "本地源可用：{} 个分类 / {} 个包",
+                                                    cat.categories.len(),
+                                                    cat.packages.len()
+                                                ),
+                                            ));
+                                            changed = true;
+                                        }
+                                        Err(e) => {
+                                            self.src_msg =
+                                                Some((false, format!("这个文件不能当源：{e}")));
+                                        }
+                                    }
+                                }
+                            }
+                        });
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "离线时「拉取清单」「检查软件源清单」都只读这份文件，不联网；没选文件时不会悄悄回退成联网",
+                                )
+                                .small()
+                                .color(weak_s),
+                            )
+                            .wrap(),
+                        );
+                    }
+
+                    // 导出：当前清单本身就能当源（格式与 appsource.json 完全一致）
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        // 网络源的「验证并保存」跟鞋在这一行，两种模式都只有一个动作行，视觉更整
+                        if self.prefs.source_mode == SourceMode::Network {
+                            let busy = self.verify_rx.is_some();
+                            if ui
+                                .add_enabled(
+                                    !busy,
+                                    egui::Button::new(if busy {
+                                        "验证中…"
+                                    } else {
+                                        "验证并保存"
+                                    }),
+                                )
+                                .on_hover_text(
+                                    "拉一次这个地址，按软件源格式严格校验；通过才写进配置并立刻生效",
+                                )
+                                .clicked()
+                            {
+                                self.verify_source_url(ui.ctx());
+                            }
+                        }
+                        if ui
+                            .button("导出当前清单为软件源…")
+                            .on_hover_text(
+                                "写到程序目录 export\\ 下，格式与 appsource.json 完全一致：可直接分享给别人当源，也能当离线源/备份",
+                            )
+                            .clicked()
+                        {
+                            self.export_catalog();
+                            self.src_msg = Some((
+                                true,
+                                "已导出到 export\\ 目录（与 appsource.json 同构），可当软件源分享"
+                                    .to_string(),
+                            ));
+                        }
+                    });
+
+                    if let Some((ok, msg)) = self.src_msg.clone() {
+                        let col = if ok { pal_s.accent_dark } else { pal_s.warn };
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(msg).small().color(col)).wrap(),
+                        );
+                    }
+                }
+                ui.separator();
 
                 let weak = ui.visuals().weak_text_color();
                 // ---- 更新（Q2 / FR-08.10 / FR-13.3）
