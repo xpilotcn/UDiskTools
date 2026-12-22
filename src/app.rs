@@ -5882,12 +5882,14 @@ impl App {
                 }
                 None => "单击选中查看说明，双击启动（布局参考图吧工具箱）".to_string(),
             };
+            // v1.52：这行提示原来用 `.small()` + 弱灰，11 号都不到的灰字贴在查询框下面，
+            // 既看不清也不像"引导"。字号提到 12.5 基准（跟着界面字号缩放），
+            // 浅色主题下改用品牌绿（accent_dark，白底约 5.4:1）——它是引导语，不是禁用态；
+            // 深色主题维持弱灰，绿色在深底上会跳得太亮。
             ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(hint)
-                        .small()
-                        .color(ui.visuals().weak_text_color()),
-                );
+                let p = theme::pal(ui);
+                let col = if p.dark { p.muted } else { p.accent_dark };
+                ui.label(egui::RichText::new(hint).size(theme::fs(12.5)).color(col));
             });
         }
 
