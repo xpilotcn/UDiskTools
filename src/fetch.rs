@@ -612,6 +612,163 @@ pub fn probe_report(url: &str, mirrors: &[String]) -> Vec<ProbeRow> {
         .collect()
 }
 
+// ---- v1.64：首块赛跑 --------------------------------------------------------
+/// 同时赛跑的股数。测速已经把最好的排前面，两路足够拉开差距，三路只是多花流量。
+const RACE_LANES: usize = 2;
+/// 首块大小：凑够这么多才算"这一路是真的下得动"，而不是慢慢挤牙膏。
+const RACE_BYTES: u64 = 256 * 1024;
+/// 赛跑总预算：到点还没人凑够，就取已落盘最多的那路接着下。
+const RACE_BUDGET_MS: u64 = 3_000;
+/// 小于这个体积不赛跑：16 MB 以下多半十几秒就下完，多一层赛跑（最坏 3 s）
+/// 反而扎眼；大包才摊得开这点开销。
+const RACE_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// 没有明确赢家时挑哪一路：取已落盘最多的；全是 0 就放弃。
+fn pick_lane(sizes: &[u64], winner: isize) -> Option<usize> {
+    if winner >= 0
+        && let Some(&n) = sizes.get(winner as usize)
+        && n > 0
+    {
+        return Some(winner as usize);
+    }
+    let mut best: Option<(usize, u64)> = None;
+    for (i, &n) in sizes.iter().enumerate() {
+        if n > 0 && best.is_none_or(|(_, m)| n > m) {
+            best = Some((i, n));
+        }
+    }
+    best.map(|(i, _)| i)
+}
+
+/// v1.64 首块赛跑：前两路候选同时下首批 [`RACE_BYTES`]，谁先凑够谁接着下。
+///
+/// 为什么还要这一步——测速只读 32 KB，测的是"握手 + 首字节"；有些镜像握手飞快、
+/// 真下起来却挤牙膏（限速、拥塞）。赛跑用"真的写进 256 KB 磁盘"当判据，
+/// 把这种情况挑出来。赢家的临时文件直接改名成 `dest`，主流程按已有长度续传。
+///
+/// 返回 `Some((赢家索引, 已落盘字节))`；`None` = 没跑成（取消、两路都没写出东西）。
+fn race_first_block(
+    cands: &[(String, bool)],
+    headers: &[(&str, &str)],
+    dest: &Path,
+    max_bytes: u64,
+    timeout_ms: u32,
+    halt: Halt<'_>,
+    progress: &mut dyn FnMut(u64, &str),
+) -> Option<(usize, u64)> {
+    let lanes = cands.len().min(RACE_LANES);
+    if lanes < 2 {
+        return None;
+    }
+    let dir = dest.parent()?.to_path_buf();
+    // 临时文件放 dest 同目录：最后 rename 不跨卷，才可能是一次原子改名
+    let base = dest
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".to_string());
+    let tmps: Vec<PathBuf> = (0..lanes)
+        .map(|i| dir.join(format!(".race{i}-{base}")))
+        .collect();
+    for t in &tmps {
+        let _ = std::fs::remove_file(t);
+    }
+    let stop_all = std::sync::atomic::AtomicBool::new(false);
+    let winner = std::sync::atomic::AtomicIsize::new(-1);
+    let cleanup = |skip: Option<usize>| {
+        for (i, t) in tmps.iter().enumerate() {
+            if Some(i) != skip {
+                let _ = std::fs::remove_file(t);
+            }
+        }
+    };
+
+    std::thread::scope(|s| {
+        for i in 0..lanes {
+            let url = cands[i].0.as_str();
+            let mirrored = cands[i].1;
+            let tmp = tmps[i].clone();
+            let stop_all = &stop_all;
+            let winner = &winner;
+            // 镜像超时照样压到 12 s（跟主循环一致）
+            let tmo = if mirrored {
+                timeout_ms.min(12_000)
+            } else {
+                timeout_ms
+            };
+            s.spawn(move || {
+                let mut cb = |n: u64| {
+                    if n >= RACE_BYTES
+                        && winner
+                            .compare_exchange(
+                                -1,
+                                i as isize,
+                                std::sync::atomic::Ordering::SeqCst,
+                                std::sync::atomic::Ordering::SeqCst,
+                            )
+                            .is_ok()
+                    {
+                        // 抢到了：让所有股在下一个读块前停手（含自己）
+                        stop_all.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                };
+                let _ = net::get_to_file_progress_from(
+                    url,
+                    headers,
+                    &tmp,
+                    max_bytes,
+                    tmo,
+                    halt.with_switch(stop_all),
+                    0,
+                    &mut cb,
+                );
+            });
+        }
+        // 主线程：`progress` 是 `&mut`，只能在这一条线程上喂进度，所以这里轮询
+        // 各股临时文件的大小，把最大值报上去（用户看到的是"越跑越多"，不是死等）
+        let t0 = Instant::now();
+        loop {
+            let got = tmps
+                .iter()
+                .map(|t| std::fs::metadata(t).map(|m| m.len()).unwrap_or(0))
+                .max()
+                .unwrap_or(0);
+            progress(got, "首块赛跑，抢最快的那条…");
+            if winner.load(std::sync::atomic::Ordering::SeqCst) >= 0
+                || halt.stop().is_some()
+                || t0.elapsed().as_millis() >= RACE_BUDGET_MS as u128
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        stop_all.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    // scope 退出 = 所有股都已收手，这时动这些文件才安全
+
+    if halt.stop().is_some() {
+        cleanup(None);
+        return None;
+    }
+    let sizes: Vec<u64> = tmps
+        .iter()
+        .map(|t| std::fs::metadata(t).map(|m| m.len()).unwrap_or(0))
+        .collect();
+    let pick = pick_lane(&sizes, winner.load(std::sync::atomic::Ordering::SeqCst))?;
+    let got = sizes[pick];
+    // 赢家的分片变成正式分片
+    let _ = std::fs::remove_file(dest);
+    if std::fs::rename(&tmps[pick], dest).is_err() {
+        // 改名失败（被占用等）：退化成复制，再删临时件
+        if std::fs::copy(&tmps[pick], dest).is_err() {
+            cleanup(None);
+            return None;
+        }
+        let _ = std::fs::remove_file(&tmps[pick]);
+    }
+    cleanup(Some(pick));
+    Some((pick, got))
+}
+
 // 与 net 层同理：这些参数共同描述"这一次下载"，平铺比打包更好读。
 #[allow(clippy::too_many_arguments)]
 pub fn download_progress(
@@ -684,6 +841,29 @@ pub fn download_progress(
     let total = cands.len();
 
     let mut start = have;
+    // v1.64：首块赛跑——只有"从零开始"才有意义（已有分片的直接按测速顺序续传，
+    // 再赛跑等于把已下的那截丢掉重下）。门槛：至少 2 路、包不小于 4 MB。
+    if have == 0
+        && cands.len() >= 2
+        && (asset.size == 0 || asset.size >= RACE_MIN_BYTES)
+        && let Some((idx, got)) = race_first_block(
+            &cands, &headers, dest, max_bytes, timeout_ms, halt, progress,
+        )
+    {
+        if let Some(s) = halt.stop() {
+            return stop_outcome(dest, s, progress);
+        }
+        crate::log::info(format!(
+            "首块赛跑（{}）：{} 抢到（已落盘 {:.0} KB），由它继续",
+            asset.name,
+            short_host(&cands[idx].0, cands[idx].1),
+            got as f64 / 1024.0
+        ));
+        // 赢家挪到第一位；其余保持原序，原始地址仍在最后
+        let w = cands.remove(idx);
+        cands.insert(0, w);
+        start = got;
+    }
     let mut errs: Vec<String> = Vec::new();
     // v1.45：速度看门狗。同一路连续 `SPEED_WINDOW` 秒都跑不到 `SLOW_BPS`，
     // 就让下载层停手（`Stop::Switch`）、保留分片，换下一个候选带 Range 接着下。
@@ -1097,6 +1277,20 @@ mod tests {
         assert_eq!(rank_by_probe(cands.clone(), &[]), cands);
     }
 
+    /// v1.64：赛跑赢家优先；没有赢家就取已落盘最多的那路；全 0 放弃。
+    #[test]
+    fn pick_lane_prefers_winner_then_largest() {
+        // 赢家胜出，哪怕另一路更多（另一路只会在赢家定下来之前多跑几块）
+        assert_eq!(pick_lane(&[300 * 1024, 400 * 1024], 0), Some(0));
+        // 超时收网：赢家位是 -1，取最大的
+        assert_eq!(pick_lane(&[64 * 1024, 200 * 1024], -1), Some(1));
+        assert_eq!(pick_lane(&[200 * 1024, 64 * 1024], -1), Some(0));
+        // 两路都没写出东西：放弃，回退普通流程
+        assert_eq!(pick_lane(&[0, 0], -1), None);
+        // 赢家下标越界（理论上不会）也不能 panic
+        assert_eq!(pick_lane(&[7, 9], 5), Some(1));
+    }
+
     /// v1.63：镜像测速缓存的读写与覆盖（TTL 过期要等 60 s，不在这里测）。
     #[test]
     fn speed_cache_remembers_and_overwrites() {
@@ -1106,6 +1300,43 @@ mod tests {
         cache_put("镜像 cache-test.example", 0.0);
         assert_eq!(cache_get("镜像 cache-test.example"), Some(0.0));
         assert_eq!(cache_get("镜像 cache-test-never.example"), None);
+    }
+
+    /// v1.64 真机验证：只下前 256 KB，确认赛跑能抢到一条、改名落位、临时件清干净。
+    #[test]
+    #[ignore = "真机网络：只读几百 KB 验证首块赛跑"]
+    fn race_first_block_real() {
+        let url = "https://github.com/Koimsurai/Arke/releases/download/v0.14.2/Arke.exe";
+        let cands = download_candidates(url, &[]);
+        assert!(cands.len() >= 2, "应该有镜像候选");
+        let d = tmp_dir("race");
+        let dest = d.join("out.bin");
+        let headers = [("Accept", "application/octet-stream")];
+        let r = race_first_block(
+            &cands,
+            &headers,
+            &dest,
+            512 * 1024 * 1024,
+            12_000,
+            Halt::none(),
+            &mut |_, _| {},
+        );
+        let (idx, got) = r.expect("赛跑应该抢到一条");
+        assert!(got >= RACE_BYTES, "赢家至少落 256 KB，实际 {got}");
+        assert!(idx < cands.len());
+        assert_eq!(
+            std::fs::metadata(&dest).map(|m| m.len()).unwrap_or(0),
+            got,
+            "赢家临时件应已改名成正式分片"
+        );
+        let left: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".race"))
+            .collect();
+        assert!(left.is_empty(), "临时文件没清干净：{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     fn tmp_dir(tag: &str) -> PathBuf {
