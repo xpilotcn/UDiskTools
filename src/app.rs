@@ -8350,14 +8350,7 @@ impl App {
                     self.prefs.dark = !dark;
                     prefs_changed = true;
                 }
-                if glyph_button(
-                    ui,
-                    p,
-                    Glyph::Settings,
-                    "更新方式、检查间隔、主题与视图默认值",
-                )
-                .clicked()
-                {
+                if glyph_button(ui, p, Glyph::Settings, "打开配置").clicked() {
                     self.show_settings = true;
                 }
                 if glyph_button(ui, p, Glyph::Refresh, "重新读取本地清单").clicked() {
@@ -15220,14 +15213,17 @@ fn glyph_button_tinted(
             ));
         }
         Glyph::Settings => {
-            // v1.81：按用户给的参考图改成**一条闭合的齿轮轮廓**——齿顶平台 + 斜坡 +
-            // 圆弧齿根，中间一个轴孔。之前"细圆环 + 8 根短线"看着像圆盘上插了几根刺，
-            // 不是齿轮该有的连续外形。轮廓按极坐标采样成闭合折线，纯几何绘制，
-            // 不依赖字体里有没有 ⚙，放到任何缩放比都还是这个齿形。
-            let teeth = 8usize;
+            // v1.82：按用户给的参考图重画——**6 颗圆顶齿、齿间内凹圆弧、中心大轴孔**，
+            // 整体是一条闭合轮廓。之前"细圆环 + 8 根短线"看着像圆盘上插了几根刺，
+            // 不是齿轮该有的连续外形；v1.81 的 8 齿方顶则太"碎"，缩到 32 px 像花边。
+            // 轮廓按极坐标采样成闭合折线，纯几何绘制，不依赖字体里有没有 ⚙。
+            let teeth = 6usize;
             let tau = std::f32::consts::TAU;
-            let ro = r * 0.98; // 齿顶半径
-            let ri = r * 0.76; // 齿根半径
+            // 比例对着参考图量：齿深约 25%、轴孔约 31% 外径、描线约 7% 外径。
+            // 外径取到 1.12r（直径约 18 px）是为了让 1.4 px 的线仍看得出齿形，
+            // 线再细会发虚、再粗就把齿间的凹槽填平了。
+            let ro = r * 1.12; // 齿顶半径
+            let ri = r * 0.84; // 齿根半径
             let samples = teeth * 32;
             let mut pts = Vec::with_capacity(samples);
             for k in 0..samples {
@@ -15235,21 +15231,21 @@ fn glyph_button_tinted(
                 let in_tooth = (phase * teeth as f32).fract(); // 一个齿周期内的位置
                 // 0 = 齿中心（顶），1 = 齿间（根）；两侧对称
                 let t = (in_tooth - 0.5).abs() * 2.0;
-                let rad = if t < 0.44 {
-                    ro // 齿顶平台（宽平台，像参考图那样的短方齿）
-                } else if t < 0.62 {
+                let rad = if t < 0.18 {
+                    ro // 齿顶是一小段圆弧平台，两侧再圆滑下来（参考图的齿顶就是圆的）
+                } else if t < 0.56 {
                     // 齿侧用 smoothstep 过渡，拐角自然圆一下，不会出现硬折角
-                    let u = (t - 0.44) / 0.18;
+                    let u = (t - 0.18) / 0.38;
                     let k = u * u * (3.0 - 2.0 * u);
                     ro + (ri - ro) * k
                 } else {
-                    ri // 齿根圆弧
+                    ri // 齿根圆弧：留够宽度，齿间凹槽才看得出是齿轮
                 };
                 let ang = phase * tau - std::f32::consts::FRAC_PI_2; // 从正上方起笔
                 pts.push(egui::pos2(ctr.x + rad * ang.cos(), ctr.y + rad * ang.sin()));
             }
-            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.7 * z, c)));
-            painter.circle_stroke(ctr, r * 0.30, Stroke::new(1.7 * z, c));
+            painter.add(egui::Shape::closed_line(pts, Stroke::new(1.4 * z, c)));
+            painter.circle_stroke(ctr, r * 0.31, Stroke::new(1.4 * z, c));
         }
         Glyph::Plus => {
             painter.line_segment(
