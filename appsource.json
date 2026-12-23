@@ -1,18 +1,18 @@
 {
   "schema_version": 2,
-  "updated_at": "2026-12-22T17:02:00+08:00",
+  "updated_at": "2026-12-23T14:18:47+08:00",
   "categories": [
     {
       "id": "cat_system",
       "name": "系统工具",
       "dir": "01-system",
-      "order": 10
+      "order": 0
     },
     {
       "id": "cat_optimize",
       "name": "Windows 优化",
       "dir": "02-optimize",
-      "order": 15
+      "order": 10
     },
     {
       "id": "cat_hardware",
@@ -58,25 +58,31 @@
     },
     {
       "id": "cat_security",
-      "name": "安全维护",
+      "name": "AI 工具",
       "dir": "10-security",
       "order": 90
+    },
+    {
+      "id": "cat_item",
+      "name": "投资财经",
+      "dir": "12-item",
+      "order": 100
     },
     {
       "id": "cat_other",
       "name": "其他",
       "dir": "11-other",
-      "order": 100
+      "order": 110
     }
   ],
   "packages": [
     {
       "id": "arke",
       "name": "Arke",
-      "category_id": "cat_optimize",
+      "category_id": "cat_file",
       "description": "Rust + GPUI 写的现代 Windows 文件管理器：十万文件目录不卡顿、全盘秒搜、空格预览、多标签",
-      "version": "0.14.1",
-      "dir": "apps/02-optimize/arke",
+      "version": "0.14.2",
+      "dir": "apps/04-file/arke",
       "favorite": true,
       "tags": [
         "文件管理",
@@ -109,6 +115,7 @@
       "added_at": "2026-12-20T22:20:00+08:00",
       "backup_keep": 1,
       "icon": "icons/arke.png",
+      "keep_old": false,
       "last_launched_at": "2026-12-22T10:07:30+08:00",
       "package_source": {
         "asset_exclude": [
@@ -124,9 +131,9 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 60819456,
+      "size_bytes": 61384192,
       "update_policy": "inherit",
-      "updated_at": "2026-12-21T13:38:46+08:00"
+      "updated_at": "2026-12-23T00:14:43+08:00"
     },
     {
       "id": "argus",
@@ -168,7 +175,7 @@
       "added_at": "2026-12-20T22:20:00+08:00",
       "backup_keep": 1,
       "icon": "icons/argus.png",
-      "last_launched_at": "2026-12-21T23:27:01+08:00",
+      "last_launched_at": "2026-12-23T11:14:09+08:00",
       "package_source": {
         "asset_exclude": [
           "*-setup.exe",
@@ -192,7 +199,7 @@
       "name": "LightC",
       "category_id": "cat_optimize",
       "description": "轻量 C 盘清理与空间分析：垃圾清理、社交软件专清、系统瘦身、大目录与全盘变化分析",
-      "version": "2.20.0",
+      "version": "2.20.1",
       "dir": "apps/02-optimize/lightc",
       "favorite": true,
       "tags": [
@@ -232,16 +239,16 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 23630428,
+      "size_bytes": 23660032,
       "update_policy": "inherit",
-      "updated_at": "2026-12-21T13:45:07+08:00"
+      "updated_at": "2026-12-23T12:15:30+08:00"
     },
     {
       "id": "tools3000",
       "name": "Tools3000",
       "category_id": "cat_optimize",
       "description": "English · 简体中文说明 · Upgrade / 升级方式",
-      "version": "1.7.14",
+      "version": "1.7.17",
       "dir": "apps/02-optimize/tools3000",
       "favorite": false,
       "tags": [
@@ -280,9 +287,9 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 55344128,
+      "size_bytes": 56003072,
       "update_policy": "inherit",
-      "updated_at": "2026-12-22T09:28:21+08:00"
+      "updated_at": "2026-12-23T13:35:55+08:00"
     },
     {
       "id": "geek",
@@ -315,11 +322,14 @@
       "added_at": "2026-12-21T18:30:00+08:00",
       "backup_keep": 1,
       "direct_probe": {
-        "at": "2026-12-21T18:46:21+08:00",
+        "at": "2026-12-23T14:17:55+08:00",
         "etag": "\"6b1ac5ca-4a4120\"",
-        "fp": "etag:\"6b1ac5ca-4a4120\"",
+        "fp": "v2:len:4866336:h:-:t:-",
+        "head": "",
         "last_modified": "Thu, 10 Dec 2026 15:31:22 GMT",
-        "len": 4866336
+        "len": 4866336,
+        "tail": "",
+        "version": ""
       },
       "last_launched_at": "2026-12-22T13:09:03+08:00",
       "package_source": {
@@ -339,7 +349,7 @@
       "name": "RustyFiles",
       "category_id": "cat_optimize",
       "description": "Rust + GPUI 写的双栏文件管理器：标签页、双窗格、压缩包当目录浏览、空格快速预览，宣称「永不卡死」；Windows 便携版，另有 macOS 版（更新走 GitHub Release）",
-      "version": "1.3.2",
+      "version": "1.3.3",
       "dir": "apps/02-optimize/rustyfiles",
       "favorite": false,
       "tags": [
@@ -381,9 +391,9 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 252573431,
+      "size_bytes": 102454272,
       "update_policy": "inherit",
-      "updated_at": "2026-12-21T18:35:09+08:00"
+      "updated_at": "2026-12-23T09:53:29+08:00"
     },
     {
       "id": "qingjian",
@@ -436,7 +446,7 @@
       "name": "MyDouyin",
       "category_id": "cat_media",
       "description": "macOS 需要 13 Ventura 及以上（Apple Silicon 选 arm64.dmg，Intel 选 amd64.dmg；macOS 12 Monterey 及更早版本暂不支持）。",
-      "version": "0.3.32",
+      "version": "0.3.33",
       "dir": "apps/06-media/mydouyin",
       "favorite": false,
       "tags": [
@@ -475,16 +485,16 @@
         "type": "github",
         "update_strategy": "whole"
       },
-      "size_bytes": 17901221,
+      "size_bytes": 18110939,
       "update_policy": "inherit",
-      "updated_at": "2026-12-22T09:28:19+08:00"
+      "updated_at": "2026-12-23T09:23:54+08:00"
     },
     {
       "id": "deskbox",
       "name": "DeskBox",
       "category_id": "cat_office",
       "description": "从 Tianyu199509/DeskBox 导入（v1.6.4）",
-      "version": "1.6.4",
+      "version": "1.6.5",
       "dir": "apps/09-office/deskbox",
       "favorite": false,
       "tags": [
@@ -522,8 +532,9 @@
         "type": "github",
         "update_strategy": "whole"
       },
+      "size_bytes": 41862896,
       "update_policy": "inherit",
-      "updated_at": "2026-12-22T10:52:02+08:00"
+      "updated_at": "2026-12-23T14:18:44+08:00"
     },
     {
       "id": "hongguo-player",
@@ -726,6 +737,146 @@
       },
       "size_bytes": 320548014,
       "update_policy": "inherit"
+    },
+    {
+      "id": "rustdesk",
+      "name": "rustdesk",
+      "category_id": "cat_system",
+      "description": "从 rustdesk/rustdesk 导入（1.5.5）",
+      "version": "1.5.5",
+      "dir": "apps/01-system/rustdesk",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "rustdesk-1-5-5-x86-64",
+          "name": "rustdesk-1.5.5-x86_64",
+          "exe": "rustdesk-1.5.5-x86_64.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：rustdesk/rustdesk 的 1.5.5，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "rustdesk-1.5.5-x86_64.exe",
+            "download_page": "https://github.com/rustdesk/rustdesk/releases",
+            "repo": "rustdesk/rustdesk",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-23T10:18:15+08:00",
+      "last_launched_at": "2026-12-23T10:21:04+08:00",
+      "note": "从 rustdesk/rustdesk 一键导入（1.5.5）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "rustdesk-1.5.5-x86_64.exe",
+        "homepage": "https://github.com/rustdesk/rustdesk",
+        "repo": "rustdesk/rustdesk",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "size_bytes": 53264768,
+      "update_policy": "inherit",
+      "updated_at": "2026-12-23T10:18:15+08:00"
+    },
+    {
+      "id": "dsh-go",
+      "name": "dsh-Go",
+      "category_id": "cat_security",
+      "description": "手机与平板安装：",
+      "version": "2.3.0",
+      "dir": "apps/10-security/dsh-go",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "dsh-go-windows-x64-2-3-0-setup",
+          "name": "dsh-go-windows-x64-2.3.0-setup",
+          "exe": "dsh-go-windows-x64-2.3.0-setup.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：ccch1mneyyy/dsh-Go 的 v2.3.0，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "dsh-go-windows-x64-2.3.0-setup.exe",
+            "download_page": "https://github.com/ccch1mneyyy/dsh-Go/releases",
+            "repo": "ccch1mneyyy/dsh-Go",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-23T11:12:49+08:00",
+      "note": "从 ccch1mneyyy/dsh-Go 一键导入（v2.3.0）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "dsh-go-windows-x64-2.3.0-setup.exe",
+        "homepage": "https://github.com/ccch1mneyyy/dsh-Go",
+        "repo": "ccch1mneyyy/dsh-Go",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-23T11:12:49+08:00"
+    },
+    {
+      "id": "daily-stock-analysis",
+      "name": "Daily Stock Analysis",
+      "category_id": "cat_item",
+      "description": "@2422725977, @CJstate, @SeveNOlogy7, @ZhuLinsen, @abhnxvj, @auradu, @jahaur1, @unrealinux, @wood1978, @xinyi-hou, @xxg-o…",
+      "version": "3.37.0",
+      "dir": "apps/12-item/daily-stock-analysis",
+      "favorite": false,
+      "tags": [
+        "GitHub 导入"
+      ],
+      "programs": [
+        {
+          "id": "daily-stock-analysis",
+          "name": "Daily Stock Analysis",
+          "exe": "win-unpacked/Daily Stock Analysis.exe",
+          "default": true,
+          "run_as_admin": false,
+          "note": "GitHub 一键导入：ZhuLinsen/daily_stock_analysis 的 v3.37.0，程序为包内体积最大的 exe（自动挑选）",
+          "source": {
+            "asset_include": "daily-stock-analysis-windows-noinstall-v3.37.0.zip",
+            "download_page": "https://github.com/ZhuLinsen/daily_stock_analysis/releases",
+            "repo": "ZhuLinsen/daily_stock_analysis",
+            "type": "github"
+          }
+        }
+      ],
+      "added_at": "2026-12-23T11:40:32+08:00",
+      "note": "从 ZhuLinsen/daily_stock_analysis 一键导入（v3.37.0）",
+      "package_source": {
+        "asset_exclude": [
+          "*-setup.exe",
+          "*arm64*",
+          "*.json",
+          "*.txt",
+          "*.sig"
+        ],
+        "asset_include": "daily-stock-analysis-windows-noinstall-v3.37.0.zip",
+        "homepage": "https://github.com/ZhuLinsen/daily_stock_analysis",
+        "repo": "ZhuLinsen/daily_stock_analysis",
+        "type": "github",
+        "update_strategy": "whole"
+      },
+      "update_policy": "inherit",
+      "updated_at": "2026-12-23T11:40:32+08:00"
     }
   ],
   "source_name": "我的软件源"

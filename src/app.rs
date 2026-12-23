@@ -2795,6 +2795,11 @@ impl App {
                         ok += 1;
                         if matches!(o.status, crate::install::OutStat::Updated) {
                             updated_ids.push(id.clone());
+                            // v1.83：整批更新也顺手把简介刷成上游的，和单包队列同一条口径；
+                            // 失败静默，不影响本次更新结论。
+                            if sync_desc_after_update(&root, &mut cat, id) {
+                                crate::log::info(format!("更新后简介已同步：{id}"));
+                            }
                         }
                         // FR-08.16：成功一次就把失败标记清掉
                         if let Some(p) = cat.packages.iter_mut().find(|p| &p.id == id) {
@@ -4506,8 +4511,14 @@ impl App {
             lib.reported = true;
             // v1.83：右键单包检测更新拿到新版后，只把这一个包接进软件库更新队列
             if let Some(id) = self.pending_check.take() {
-                let row = lib.rows.iter().find(|r| r.pkg_id == id).cloned();
-                if let Some(row) = row {
+                let name = self
+                    .catalog
+                    .packages
+                    .iter()
+                    .find(|p| p.id == id)
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| id.clone());
+                if let Some(row) = lib.rows.iter().find(|r| r.pkg_id == id).cloned() {
                     self.status = format!("软件库更新：「{}」有新版本 v{}", row.name, row.to);
                     crate::log::info(format!(
                         "单包检测更新可升级：{} {} → {}",
@@ -4516,6 +4527,21 @@ impl App {
                     self.queue_update(row.pkg_id, row.to, ctx);
                     return;
                 }
+                // 不是新版：按归类给一条明确的单包结论，底部弹反馈条，避免用户以为没反应
+                let verdict =
+                    if let Some((_, to, _)) = lib.noasset.iter().find(|(n, _, _)| *n == name) {
+                        format!("「{name}」上游最新 {to} 没有可装的 Windows 包")
+                    } else if let Some((_, e)) = lib.failed.iter().find(|(n, _)| *n == name) {
+                        format!("「{name}」检查更新失败：{e}")
+                    } else if lib.skipped.contains(&name) {
+                        format!("「{name}」没有可检测的上游来源（孤本 / 手工导入）")
+                    } else {
+                        format!("「{name}」已是最新版本，无需更新")
+                    };
+                self.status = verdict.clone();
+                self.toast = Some((verdict, Instant::now()));
+                crate::log::info(format!("单包检测更新结论：{name}"));
+                return;
             }
             self.pending_check = None;
             lib.rows.sort_by(|a, b| a.name.cmp(&b.name));
