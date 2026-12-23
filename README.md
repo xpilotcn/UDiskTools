@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-8.02%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-8.03%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **带上 U 盘，双击 `UDiskTools.exe` 和一份你收集多年的软件清单（可选），就能在任何一台新 PC 上还原你积攒多年的一整套 Windows 工具。**
@@ -34,6 +34,7 @@ UDiskTools 是一个 Rust 开发的高效的 U盘便携软件集合管理器：�
 
 点「软件库更新」，多线程同时去查每个软件的上游最新版本，列出「本地版本 → 上游版本」的差异；有上游来源的才查，孤本自动跳过。
 
+- 卡片右键「检测更新」：只针对当前这一个包查上游，有新版就只更新它，不牵动其它包
 - 逐项更新或一次全部更新，都进同一个下载队列
 - 下载前**并行测速择优**：前 4 条镜像同时各读一小段，谁快先用谁（总预算 1.6 秒；同一批下载从第二个包起复用 60 秒内的结果）
 - 大包再加一道**首块赛跑**：前两路各写 256 KB，谁先写完由谁接着下（≥ 16 MB 才启用，最坏多花 3 秒）

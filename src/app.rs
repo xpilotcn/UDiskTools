@@ -529,6 +529,9 @@ pub struct App {
     /// v1.56：自检／下载的后台通道
     selfup_rx: Option<std::sync::mpsc::Receiver<Result<crate::selfup::Info, String>>>,
     selfup_dl_rx: Option<std::sync::mpsc::Receiver<Result<PathBuf, String>>>,
+    /// v1.83：右键「检测更新」锁定的单个包 id。后台检查回来后只对这一个包动手，
+    /// 不波及清单里的其它包；一次性字段，取走即清。
+    pending_check: Option<String>,
 }
 
 /// v1.56：程序自更新的界面状态。
@@ -1280,6 +1283,7 @@ impl App {
             selfup: None,
             selfup_rx: None,
             selfup_dl_rx: None,
+            pending_check: None,
         };
         app.rebuild();
         // 截图/自测专用：预置一段假进度，用来目检进度条与按钮排版（不碰磁盘）
@@ -2422,6 +2426,88 @@ impl App {
         }
     }
 
+    /// v1.83：右键菜单「检测更新」——语义只覆盖当前这一个包。
+    ///
+    /// * 已有本轮比对结果：直接按结果判断；有更新就只把这一个包排进更新队列。
+    /// * 还没有结果（或上一轮失败）：记下待检查的包 id，复用全局检查链路拉一次源；
+    ///   结果回来后在 `poll_update` 里只对这一个包动手，不触发全部包更新。
+    fn check_one_update(&mut self, ctx: &egui::Context, idx: usize) {
+        if self.readonly {
+            self.status = "只读模式：不能更新软件包".to_string();
+            return;
+        }
+        let Some(pkg) = self.catalog.packages.get(idx) else {
+            return;
+        };
+        let id = pkg.id.clone();
+        let name = pkg.name.clone();
+        if matches!(self.apply, ApplyState::Running { .. }) {
+            self.status = "正在应用更新，暂不能发起新的更新检查".to_string();
+            return;
+        }
+        if self.lib_row_state(&id).is_some() {
+            self.status = format!("「{name}」已经在更新队列里了");
+            return;
+        }
+        // 先把比对结果摘出来，避免借 self.upd 不可变引用时又借 &mut self
+        let plan = match &self.upd {
+            UpdState::Done { plan, .. } => Some(plan.clone()),
+            _ => None,
+        };
+        match plan {
+            Some(plan) => self.apply_one_check(ctx, &id, &name, &plan),
+            // 还没拉过源 / 正在拉 / 上次失败：记下目标，走全局检查链路
+            None => {
+                self.pending_check = Some(id);
+                self.start_update_check(ctx);
+            }
+        }
+    }
+
+    /// 按本轮比对结果处理这一个包：有更新就只更新它，否则把结论写进状态栏。
+    fn apply_one_check(&mut self, ctx: &egui::Context, id: &str, name: &str, plan: &Plan) {
+        let Some(change) = plan.changes.iter().find(|c| c.id == id).cloned() else {
+            self.status = format!("「{name}」没有可检测的上游来源（孤本 / 手工导入）");
+            return;
+        };
+        self.apply_one_change(ctx, id, &change);
+    }
+
+    fn apply_one_change(&mut self, ctx: &egui::Context, id: &str, change: &updater::PkgChange) {
+        match one_check_outcome(change) {
+            Some(status) => self.status = status,
+            None => {
+                // 与更新面板同一条队列路径：单包任务，带字节进度 / 暂停 / 取消
+                self.queue_update(id.to_string(), change.remote_version.clone(), ctx);
+            }
+        }
+    }
+}
+
+/// v1.83：单包检查结论。
+///
+/// 返回 `None` = 有更新、需要动手；返回 `Some(文案)` = 无需更新，文案直接进状态栏。
+/// 抽成纯函数方便单测，消息口径与更新面板保持一致。
+fn one_check_outcome(change: &updater::PkgChange) -> Option<String> {
+    match change.kind {
+        updater::Kind::Update => None,
+        updater::Kind::Same => Some(format!(
+            "「{}」已是最新版本（本地 v{}）",
+            change.name, change.local_version
+        )),
+        updater::Kind::LocalNewer => Some(format!(
+            "「{}」本地 v{} 比上游新，未回退",
+            change.name, change.local_version
+        )),
+        updater::Kind::LocalOnly => Some(format!(
+            "「{}」没有可检测的上游来源（孤本 / 手工导入）",
+            change.name
+        )),
+        updater::Kind::New => Some(format!("「{}」是源里新增的条目，本地已有记录", change.name)),
+    }
+}
+
+impl App {
     fn start_update_check(&mut self, ctx: &egui::Context) {
         if matches!(self.upd, UpdState::Running(_)) {
             return;
@@ -6711,6 +6797,8 @@ impl App {
                     && !self.auto_ran
                     && !targets.is_empty()
                     && self.shot.is_none();
+                // v1.83：右键「检测更新」锁定的单包，先摘出来，等状态落定后只对它动手
+                let pending = self.pending_check.take();
                 self.upd = UpdState::Done { plan, note, remote };
                 self.upd_rx = None;
                 if silent {
@@ -6718,6 +6806,29 @@ impl App {
                     let limit = self.prefs.auto_update_limit_bytes();
                     self.status = format!("自动静默更新：{} 个包…", targets.len());
                     self.start_apply(ctx, targets, limit, false);
+                }
+                if let Some(id) = pending {
+                    let name = self
+                        .catalog
+                        .packages
+                        .iter()
+                        .find(|p| p.id == id)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| id.clone());
+                    // 先摘出这一个包的比对条目，避免借 self.upd 时又借 &mut self
+                    let change = match &self.upd {
+                        UpdState::Done { plan, .. } => {
+                            plan.changes.iter().find(|c| c.id == id).cloned()
+                        }
+                        _ => None,
+                    };
+                    match change {
+                        Some(change) => self.apply_one_change(ctx, &id, &change),
+                        None => {
+                            self.status =
+                                format!("「{name}」没有可检测的上游来源（孤本 / 手工导入）")
+                        }
+                    }
                 }
                 // 无论成功与否，下一轮从这一刻重新计时
                 self.schedule_next_check(ctx);
@@ -6734,6 +6845,8 @@ impl App {
                 };
                 self.upd = UpdState::Failed(e);
                 self.upd_rx = None;
+                // v1.83：检查失败就丢掉锁定的单包，别等下一轮成功时误更新它
+                self.pending_check = None;
                 self.schedule_next_check(ctx);
             }
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
@@ -9574,6 +9687,11 @@ impl App {
             Some(WallAction::ToggleFav(pos)) => {
                 if let Some(&idx) = self.visible.get(pos) {
                     self.toggle_fav(idx);
+                }
+            }
+            Some(WallAction::CheckUpdate(pos)) => {
+                if let Some(&idx) = self.visible.get(pos) {
+                    self.check_one_update(ui.ctx(), idx);
                 }
             }
             Some(WallAction::MoveTo(pos, cat)) => {
@@ -16871,6 +16989,8 @@ enum WallAction {
     ImportList,
     /// v1.56：把这个包挪到另一个分类（包下标, 目标分类 id）
     MoveTo(usize, String),
+    /// v1.83：右键只检查并更新当前这一个包，不触发全部包更新
+    CheckUpdate(usize),
 }
 
 /// FR-05.6：空状态引导卡要按"为什么空"给不同的下一步
@@ -16944,6 +17064,15 @@ fn card_menu(
     let cur = policy_of(pkg);
     resp.context_menu(|ui| {
         if ui
+            .button("检测更新")
+            .on_hover_text("仅检查并更新这一个软件包，不影响其它包")
+            .clicked()
+        {
+            *action = Some(WallAction::CheckUpdate(pos));
+            ui.close();
+        }
+        ui.separator();
+        if ui
             .button(if pkg.favorite {
                 "取消收藏"
             } else {
@@ -16954,7 +17083,6 @@ fn card_menu(
             *action = Some(WallAction::ToggleFav(pos));
             ui.close();
         }
-        ui.separator();
         if ui.button("打开所在目录").clicked() {
             *action = Some(WallAction::OpenDir(pos));
             ui.close();
@@ -18579,6 +18707,29 @@ mod tests {
         // 暂停着不算干完：窗口要留着让人点「继续」
         assert_eq!(autoclose_step(2, 0, true, true), (1, false));
         assert_eq!(autoclose_step(0, 0, true, true), (1, false));
+    }
+
+    #[test]
+    fn one_check_outcome_proceeds_only_for_update_kind() {
+        // v1.83：右键「检测更新」只有 `Update` 结论才排进更新队列，其余都只给状态栏文案
+        let mk = |kind: updater::Kind| updater::PkgChange {
+            kind,
+            id: "geek".into(),
+            name: "Geek".into(),
+            local_version: "1.0".into(),
+            remote_version: "2.0".into(),
+            programs: Vec::new(),
+        };
+        assert!(one_check_outcome(&mk(updater::Kind::Update)).is_none());
+
+        let same = one_check_outcome(&mk(updater::Kind::Same)).unwrap();
+        assert!(same.contains("已是最新"), "{same}");
+        let newer = one_check_outcome(&mk(updater::Kind::LocalNewer)).unwrap();
+        assert!(newer.contains("比上游新"), "{newer}");
+        let local = one_check_outcome(&mk(updater::Kind::LocalOnly)).unwrap();
+        assert!(local.contains("没有可检测的上游来源"), "{local}");
+        let fresh = one_check_outcome(&mk(updater::Kind::New)).unwrap();
+        assert!(fresh.contains("源里新增"), "{fresh}");
     }
 
     /// v1.75：检查阶段核对资产用的规则，口径必须与 `install.rs` 分组建任务时一致
