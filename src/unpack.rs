@@ -18,6 +18,20 @@ pub fn is_archive(p: &Path) -> bool {
     )
 }
 
+/// 单文件载荷：本身就能"双击跑起来"的东西，落地后**既不该也不许**当压缩包解开。
+///
+/// `.exe` 是可执行程序；`.msi` 是 Windows Installer 安装包（内部虽是 CAB，
+/// 但那是安装器自己的事，拿 zip 解只会得到一堆认不出的东西）。两者都靠
+/// ShellExecute 打开，对用户就是"点一下就装/装完就能用"。
+///
+/// v1.84：以前只认 `.exe`，`.msi` 落到"当压缩包复制成临时名"的分支，
+/// 接着找主程序必然找不到，报成「里没有找到 exe（解压后可能只有 dll/资源）」。
+pub fn is_single_file_payload(name: &str) -> bool {
+    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let lower = base.to_ascii_lowercase();
+    lower.ends_with(".exe") || lower.ends_with(".msi")
+}
+
 /// 找 7z.exe：先看 U 盘自带的 `tools\7z.exe`（便携优先），再看 PATH，最后看安装目录。
 pub fn find_7z(root: &Path) -> Option<PathBuf> {
     let local = [
@@ -166,6 +180,23 @@ mod tests {
         assert!(is_archive(Path::new("A.ZIP")));
         assert!(!is_archive(Path::new("a.exe")));
         assert!(!is_archive(Path::new("a.7z.txt")));
+    }
+
+    #[test]
+    fn single_file_payload_detect() {
+        // 安装/可执行文件：落地即用，不解压
+        assert!(is_single_file_payload("a.exe"));
+        assert!(is_single_file_payload("A.EXE"));
+        assert!(is_single_file_payload(
+            "artcraft-launcher-0.21.1-windows-x64.msi"
+        ));
+        assert!(is_single_file_payload("Setup.MSI"));
+        assert!(is_single_file_payload(r"dir\setup.msi"));
+        // 压缩包与其它东西照旧不支持
+        assert!(!is_single_file_payload("a.zip"));
+        assert!(!is_single_file_payload("a.7z"));
+        assert!(!is_single_file_payload("a.msi.txt"));
+        assert!(!is_single_file_payload("msi"));
     }
 
     #[test]

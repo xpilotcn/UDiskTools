@@ -1576,10 +1576,12 @@ fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         if p.is_dir() {
             subdirs.push(p);
         } else if p
-            .extension()
-            .map(|x| x.eq_ignore_ascii_case("exe"))
+            .file_name()
+            .map(|n| crate::unpack::is_single_file_payload(&n.to_string_lossy()))
             .unwrap_or(false)
         {
+            // v1.84：`.msi` 和 `.exe` 一样是"点一下就装/跑"的载荷，
+            // 更新时也得能被 `locate_exe` 认出来，否则 msi 包永远替换不进去
             out.push(p);
         }
     }

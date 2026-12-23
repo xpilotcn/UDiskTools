@@ -299,7 +299,7 @@ pub fn fetch(url: &str, root: &Path, _mirrors: &[String], live: &Live) -> Result
 
     live.set(Phase::Unpack, probe.len, probe.len, format!("解压 {fname}"));
     let lower = fname.to_ascii_lowercase();
-    let res = if lower.ends_with(".exe") {
+    let res = if crate::unpack::is_single_file_payload(&fname) {
         std::fs::create_dir_all(&stage)
             .map_err(|e| format!("创建解压目录失败：{e}"))
             .and_then(|()| {
@@ -322,13 +322,13 @@ pub fn fetch(url: &str, root: &Path, _mirrors: &[String], live: &Live) -> Result
     } else if lower.ends_with(".zip") {
         crate::fetch::unpack(&bin, &stage)
     } else {
-        // .msi / .appx / .tar.gz 之类：这套流程挑不出"双击就能跑的主程序"，
+        // .appx / .tar.gz 之类：这套流程挑不出"双击就能跑的主程序"，
         // 与其猜错，不如直接说清楚该怎么做
         let _ = std::fs::remove_file(&bin);
         let _ = std::fs::remove_dir_all(&stage);
         live.set_phase(Phase::Failed);
         return Err(format!(
-            "暂不支持 {ext} 这类安装包（只认 .zip / .7z / 单文件 .exe）。\
+            "暂不支持 {ext} 这类包（只认 .zip / .7z / 单文件 .exe / .msi）。\
              可以手动下载后解压，再用「从本地目录新建」登记。"
         ));
     };

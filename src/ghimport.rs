@@ -735,10 +735,11 @@ pub fn run_with(
     }
 
     live.set(Phase::Unpack, total, total, format!("解压 {}", asset.name));
-    // 三种载荷分开处理：单 exe 直接按原名落盘（不能当压缩包"复制"成 .bin，
-    // 那样后面找 exe 会什么都找不到）；.7z 要外部 7z.exe；zip 走内置解码。
+    // 三种载荷分开处理：单文件（.exe 可执行 / .msi 安装包）直接按原名落盘（不能当
+    // 压缩包"复制"成临时名，那样后面找主程序会什么都找不到）；.7z 要外部 7z.exe；
+    // zip 走内置解码。
     let lower = asset.name.to_ascii_lowercase();
-    let res = if lower.ends_with(".exe") {
+    let res = if crate::unpack::is_single_file_payload(&asset.name) {
         std::fs::create_dir_all(&stage)
             .map_err(|e| format!("创建解压目录失败：{e}"))
             .and_then(|()| {
@@ -929,10 +930,17 @@ pub fn add_imported(
     prog_extra.insert("source".to_string(), src);
     prog_extra.insert(
         "note".to_string(),
-        serde_json::json!(format!(
-            "GitHub 一键导入：{} 的 {}，程序为包内体积最大的 exe（自动挑选）",
-            imp.repo, imp.tag
-        )),
+        serde_json::json!(if crate::unpack::is_single_file_payload(&imp.asset) {
+            format!(
+                "GitHub 一键导入：{} 的 {}，程序即下载到的那个文件本身",
+                imp.repo, imp.tag
+            )
+        } else {
+            format!(
+                "GitHub 一键导入：{} 的 {}，程序为包内体积最大的 exe（自动挑选）",
+                imp.repo, imp.tag
+            )
+        }),
     );
     let programs = vec![model::Program {
         id: model::slug(&stem),
