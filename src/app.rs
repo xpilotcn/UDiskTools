@@ -11958,8 +11958,8 @@ impl App {
             } else {
                 pkg.version.clone()
             },
-            // FR-05.2b：版本后面紧跟更新时间，别让人再去列表里找那一列
-            match fmt_updated(&pkg) {
+            // FR-05.2b：版本后面紧跟更新时间，别让人再去列表里找那一列（只要年月日）
+            match fmt_day(updated_of(&pkg)) {
                 s if s == "—" => String::new(),
                 s => format!(" · 更新于 {s}"),
             }
@@ -17730,6 +17730,19 @@ fn fmt_updated(p: &Package) -> String {
     fmt_stamp(updated_of(p))
 }
 
+/// v1.71：详情页只用年月日——`2026-12-23T09:53:29+08:00` → `2026-12-23`。
+///
+/// 详情里那行 meta 是横向排的（分类 · 程序数 · 版本 · 更新于 … · ★），
+/// 带上时分秒会把尾巴挤到换行；更新时间到"天"就够判断新旧了。
+fn fmt_day(s: &str) -> String {
+    if s.is_empty() {
+        return "—".to_string();
+    }
+    s.get(0..10)
+        .map(str::to_string)
+        .unwrap_or_else(|| s.to_string())
+}
+
 /// 卡片代表程序的来源类型（github / bundle / none / url …）
 fn pkg_source(p: &Package) -> String {
     let t = p
@@ -18228,6 +18241,10 @@ mod tests {
         // 空串按"没有"处理，退回 added_at
         p.extra.insert("updated_at".into(), serde_json::json!(""));
         assert_eq!(fmt_updated(&p), "12-20 22:20");
+        // 详情页只要年月日
+        assert_eq!(fmt_day("2026-12-23T09:53:29+08:00"), "2026-12-23");
+        assert_eq!(fmt_day(""), "—");
+        assert_eq!(fmt_day("2026-12-23"), "2026-12-23");
     }
 
     /// v1.66 回归：总进度只统计当前这一批。
