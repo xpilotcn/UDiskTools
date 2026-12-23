@@ -56,16 +56,19 @@ pub enum Sort {
     Size,
     /// FR-05.2a：最近启动时间（没启动过的排最后）
     Launched,
+    /// FR-05.2b：最近一次导入 / 更新落盘的时间
+    Updated,
 }
 
 impl Sort {
     #[allow(dead_code)]
-    pub const ALL: [Sort; 5] = [
+    pub const ALL: [Sort; 6] = [
         Sort::Name,
         Sort::Version,
         Sort::Programs,
         Sort::Size,
         Sort::Launched,
+        Sort::Updated,
     ];
 
     #[allow(dead_code)]
@@ -76,6 +79,7 @@ impl Sort {
             Sort::Programs => "程序数",
             Sort::Size => "大小",
             Sort::Launched => "最近启动",
+            Sort::Updated => "更新时间",
         }
     }
 }

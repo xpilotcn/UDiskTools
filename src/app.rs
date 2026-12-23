@@ -6706,6 +6706,16 @@ impl App {
                         _ => ka.cmp(kb),
                     }
                 }
+                // 没时间的排最后，和"最近启动"一个口径
+                Sort::Updated => {
+                    let (ka, kb) = (updated_of(pa), updated_of(pb));
+                    match (ka.is_empty(), kb.is_empty()) {
+                        (true, true) => std::cmp::Ordering::Equal,
+                        (true, false) => std::cmp::Ordering::Less,
+                        (false, true) => std::cmp::Ordering::Greater,
+                        _ => ka.cmp(kb),
+                    }
+                }
             };
             if self.prefs.sort_desc {
                 ord.reverse()
@@ -11940,13 +11950,18 @@ impl App {
             }
         };
         let meta = format!(
-            "{} · {} 个程序 · {}",
+            "{} · {} 个程序 · {}{}",
             cat_name,
             pkg.programs.len(),
             if pkg.version.is_empty() {
                 "未标版本".to_string()
             } else {
                 pkg.version.clone()
+            },
+            // FR-05.2b：版本后面紧跟更新时间，别让人再去列表里找那一列
+            match fmt_updated(&pkg) {
+                s if s == "—" => String::new(),
+                s => format!(" · 更新于 {s}"),
             }
         );
         let meta_lbl = ui.label(
@@ -16819,21 +16834,23 @@ fn prefs_detail_width(prefs: &Settings) -> f32 {
 }
 
 /// 详细列表的数据列（名称列宽按窗口自适应，不计入这里）
-const DETAIL_COLS: [(&str, f32); 6] = [
+const DETAIL_COLS: [(&str, f32); 7] = [
     ("版本", 82.0),
     ("分类", 94.0),
     ("程序", 52.0),
     ("大小", 88.0),
     ("来源", 78.0),
+    ("更新时间", 92.0),
     ("最近启动", 92.0),
 ];
 /// 各列是否可点排序：分类/来源不是可比值，只做展示
-const DETAIL_SORT: [Option<Sort>; 6] = [
+const DETAIL_SORT: [Option<Sort>; 7] = [
     Some(Sort::Version),
     None,
     Some(Sort::Programs),
     Some(Sort::Size),
     None,
+    Some(Sort::Updated),
     Some(Sort::Launched),
 ];
 const ROW_PAD_L: f32 = 8.0;
@@ -17199,6 +17216,7 @@ fn draw_wall(
                             pkg.programs.len().to_string(),
                             fmt_size(pkg_size(pkg)),
                             pkg_source(pkg),
+                            fmt_updated(pkg),
                             fmt_launched(pkg),
                         ];
                         let resp = list_row(
@@ -17681,8 +17699,7 @@ fn launched_of(p: &Package) -> &str {
 }
 
 /// 详细列表里的短格式：`2026-12-20T23:14:05+08:00` → `12-20 23:14`
-fn fmt_launched(p: &Package) -> String {
-    let s = launched_of(p);
+fn fmt_stamp(s: &str) -> String {
     if s.is_empty() {
         return "—".to_string();
     }
@@ -17690,6 +17707,27 @@ fn fmt_launched(p: &Package) -> String {
         (Some(d), Some(t)) => format!("{d} {t}"),
         _ => s.to_string(),
     }
+}
+
+fn fmt_launched(p: &Package) -> String {
+    fmt_stamp(launched_of(p))
+}
+
+/// FR-05.2b：最近一次"导入 / 更新落盘"的时间。
+///
+/// 优先 `updated_at`（每次导入、整包更新、变体落盘都会刷新）；老条目没有这个
+/// 字段，退回 `added_at`——那本来就是它进库的时刻，比显示「—」有用。
+fn updated_of(p: &Package) -> &str {
+    p.extra
+        .get("updated_at")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| p.extra.get("added_at").and_then(|v| v.as_str()))
+        .unwrap_or("")
+}
+
+fn fmt_updated(p: &Package) -> String {
+    fmt_stamp(updated_of(p))
 }
 
 /// 卡片代表程序的来源类型（github / bundle / none / url …）
@@ -18168,6 +18206,28 @@ mod tests {
         // 暂停着不算干完：窗口要留着让人点「继续」
         assert_eq!(autoclose_step(2, 0, true, true), (1, false));
         assert_eq!(autoclose_step(0, 0, true, true), (1, false));
+    }
+
+    #[test]
+    fn updated_stamp_prefers_updated_then_added() {
+        let mut p = Package::default();
+        // 两个时间都没有 → 短横
+        assert_eq!(fmt_updated(&p), "—");
+        // 老条目只有 added_at → 用导入时刻，别显示空
+        p.extra.insert(
+            "added_at".into(),
+            serde_json::json!("2026-12-20T22:20:00+08:00"),
+        );
+        assert_eq!(fmt_updated(&p), "12-20 22:20");
+        // 有 updated_at 就用它
+        p.extra.insert(
+            "updated_at".into(),
+            serde_json::json!("2026-12-23T09:53:29+08:00"),
+        );
+        assert_eq!(fmt_updated(&p), "12-23 09:53");
+        // 空串按"没有"处理，退回 added_at
+        p.extra.insert("updated_at".into(), serde_json::json!(""));
+        assert_eq!(fmt_updated(&p), "12-20 22:20");
     }
 
     /// v1.66 回归：总进度只统计当前这一批。
