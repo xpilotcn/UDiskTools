@@ -2,7 +2,7 @@
 
 [![Release](https://img.shields.io/github/v/release/xpilotcn/UDiskTools?label=release&color=1FBF5B)](../../releases)
 ![Platform](https://img.shields.io/badge/platform-Windows%20x86__64-1FBF5B)
-![Size](https://img.shields.io/badge/size-7.96%20MB-1FBF5B)
+![Size](https://img.shields.io/badge/size-7.97%20MB-1FBF5B)
 ![Deps](https://img.shields.io/badge/runtime-none-1FBF5B)
 
 **带上 U 盘，双击 `UDiskTools.exe` 和一份你收集多年的软件清单（可选），就能在任何一台新 PC 上还原你积攒多年的一整套 Windows 工具。**

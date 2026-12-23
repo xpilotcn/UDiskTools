@@ -169,6 +169,9 @@ fn main() -> eframe::Result {
         println!("  --clear-token     删除已保存的凭据后退出");
         println!("  --check-update    不开窗口：拉源 + 比对，结果打到 stdout 后退出");
         println!(
+            "  --check-lib       不开窗口：对本地每个包查一次上游最新版（只读），排查 GitHub 限流用"
+        );
+        println!(
             "  --self-check      不开窗口：查本程序在 GitHub 上的最新版本，结果打到 stdout 后退出"
         );
         println!("  --apply-update    不开窗口：按比对结果下载并替换（只覆盖 github/bundle 程序）");
@@ -283,6 +286,8 @@ fn main() -> eframe::Result {
     let mut fake_apply = 0usize;
     let mut fake_upd = 0usize;
     let mut show_lib = false;
+    // v1.67：只跑一次"软件库版本检查"并打印每包结果（只读、真联网，排查限流用）
+    let mut check_lib = false;
     let mut fake_queue = 0usize;
     let mut fake_fail = 0usize;
     let mut fake_lib = 0usize;
@@ -511,6 +516,10 @@ fn main() -> eframe::Result {
             }
             "--show-lib" => {
                 show_lib = true;
+                i += 1;
+            }
+            "--check-lib" => {
+                check_lib = true;
                 i += 1;
             }
             "--fake-queue" => {
@@ -870,6 +879,10 @@ fn main() -> eframe::Result {
     if check_update {
         let code = run_check_update(&root, &url, json_out);
         std::process::exit(code);
+    }
+    // v1.67：软件库版本检查（只读、真联网）；用来核对 GitHub 限流是否已绕开
+    if check_lib {
+        std::process::exit(run_check_lib(&root, json_out));
     }
     if apply_update {
         let code = run_apply_update(&root, &url, only_pkg.as_deref(), force, max_mb);
@@ -1813,6 +1826,117 @@ fn run_self_check() -> i32 {
             eprintln!("查询失败：{e}");
             2
         }
+    }
+}
+
+/// v1.67：只跑一次软件库版本检查（只读、真联网），逐包打印"走哪条通道 / 结果"。
+///
+/// 为什么要单独做这个入口：GitHub 匿名 REST API 只有 60 次/小时，在界面上点两下
+/// 「重新检查」就整面板 403；而那种问题只能在 GUI 里用眼睛看，既没法脚本化复现，
+/// 也没法做回归。这里的判定逻辑（[`fetch::latest_tag_any`]）和界面里用的**是同一份**。
+fn run_check_lib(root: &std::path::Path, json_out: bool) -> i32 {
+    let cat = model::Catalog::load(root).0;
+    let token = cred::load_token(root);
+    println!(
+        "凭据：{}",
+        match &token {
+            Some(t) => format!("已加载（{}），优先 REST API", cred::mask(t)),
+            None => "未配置，优先网页通道（不吃 API 配额）".to_string(),
+        }
+    );
+    println!("本地 {} 包", cat.packages.len());
+
+    let mut ok = 0usize;
+    let mut up = 0usize;
+    let mut failed = 0usize;
+    let mut skipped = 0usize;
+    let mut out: Vec<serde_json::Value> = Vec::new();
+    let t0 = std::time::Instant::now();
+
+    for pkg in &cat.packages {
+        let repos = app::App::pkg_repos(pkg);
+        if repos.is_empty() {
+            skipped += 1;
+            println!(
+                "  -  {:<26} {:<10} —            无上游来源（孤版按 URL 大小判断）",
+                pkg.name, pkg.version
+            );
+            out.push(serde_json::json!({
+                "name": pkg.name, "local": pkg.version, "state": "skip", "note": "无上游来源"
+            }));
+            continue;
+        }
+        let mut best: Option<(String, String)> = None;
+        let mut chan = String::new();
+        let mut err = String::new();
+        for r in &repos {
+            match fetch::latest_tag_any(r, token.as_deref(), 15_000) {
+                Ok((v, c)) => {
+                    let better = match &best {
+                        Some((bv, _)) => model::cmp_version(&v, bv) == std::cmp::Ordering::Greater,
+                        None => true,
+                    };
+                    if better {
+                        best = Some((v, r.clone()));
+                        chan = c.to_string();
+                    }
+                }
+                Err(e) => err = e,
+            }
+        }
+        match best {
+            Some((v, r)) => {
+                ok += 1;
+                let newer = !pkg.version.is_empty() && model::cmp_version(&v, &pkg.version).is_gt();
+                if newer {
+                    up += 1;
+                }
+                println!(
+                    "  ✓  {:<26} {:<10} → {:<12} {:<4} {}{}",
+                    pkg.name,
+                    pkg.version,
+                    v,
+                    chan,
+                    r,
+                    if newer { "  有新版" } else { "  最新" }
+                );
+                out.push(serde_json::json!({
+                    "name": pkg.name, "local": pkg.version, "remote": v,
+                    "repo": r, "channel": chan, "newer": newer, "state": "ok"
+                }));
+            }
+            None => {
+                failed += 1;
+                println!(
+                    "  ✗  {:<26} {:<10} —            {err}",
+                    pkg.name, pkg.version
+                );
+                out.push(serde_json::json!({
+                    "name": pkg.name, "local": pkg.version, "state": "fail", "error": err
+                }));
+            }
+        }
+    }
+
+    let secs = t0.elapsed().as_secs_f32();
+    println!(
+        "\n汇总：{ok} 个查到（{up} 个有新版）/ {failed} 个失败 / {skipped} 个无上游来源，耗时 {secs:.1}s"
+    );
+    if json_out {
+        match serde_json::to_string_pretty(&out) {
+            Ok(s) => println!("{s}"),
+            Err(e) => println!("JSON 序列化失败：{e}"),
+        }
+    }
+    log::info(format!(
+        "CLI 软件库检查：{ok} ok / {failed} failed / {skipped} skipped，{secs:.1}s"
+    ));
+    if failed == 0 && (ok > 0 || skipped > 0) {
+        0
+    } else if ok == 0 && skipped == 0 {
+        1
+    } else {
+        2
     }
 }
 

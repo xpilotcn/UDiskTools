@@ -3881,7 +3881,7 @@ impl App {
     /// v1.45：一个包的上游 GitHub 仓库（包级 `package_source.repo` + 各 github 程序的 `source.repo`）。
     ///
     /// 没有 GitHub 来源的孤版返回空——软件库更新不去猜它的版本，直接跳过。
-    fn pkg_repos(pkg: &crate::model::Package) -> Vec<String> {
+    pub(crate) fn pkg_repos(pkg: &crate::model::Package) -> Vec<String> {
         fn push(out: &mut Vec<String>, r: &str) {
             let r = r.trim();
             if r.split('/').count() == 2 && !out.iter().any(|x| x.eq_ignore_ascii_case(r)) {
@@ -3950,13 +3950,12 @@ impl App {
                     let mut best: Option<(String, String)> = None;
                     let mut err: Option<String> = None;
                     for r in &repos {
-                        match crate::fetch::latest(r, token.as_deref(), 20_000) {
-                            Ok(rel) => {
-                                let v = if rel.version.is_empty() {
-                                    rel.tag.clone()
-                                } else {
-                                    rel.version.clone()
-                                };
+                        // v1.67：查询统一走 `latest_tag_any`——匿名（没配 PAT）优先
+                        // **网页通道**（`releases/latest` 302 到 tag 页，零 API 配额）；
+                        // 配了 PAT 才优先 REST API，另一条通道做兜底。
+                        // 以前一律走 API，匿名 60 次/小时，点两下「重新检查」就整面板 403。
+                        match crate::fetch::latest_tag_any(r, token.as_deref(), 20_000) {
+                            Ok((v, _)) => {
                                 let better = match &best {
                                     Some((bv, _)) => {
                                         cmp_version(&v, bv) == std::cmp::Ordering::Greater

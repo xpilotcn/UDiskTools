@@ -113,10 +113,209 @@ pub fn latest(repo: &str, token: Option<&str>, timeout_ms: u32) -> Result<Releas
     match resp.status {
         200 => parse_release(&resp.body, repo),
         404 => Err(format!("{repo} 没有发布 release（或仓库不存在/无权限）")),
-        403 => Err(format!(
-            "{repo} 查询被拒（HTTP 403，多为 GitHub API 限流：匿名 60 次/小时，配置 PAT 可提到 5000）"
+        403 | 429 => Err(format!(
+            "{repo} 查询被拒（HTTP {}，API 限流{}）",
+            resp.status,
+            rate_wait(&resp)
         )),
         s => Err(format!("{repo} 查询失败：HTTP {s}")),
+    }
+}
+
+/// v1.67：查"最新版本号"的统一入口——先挑**不吃配额**的那条通道，另一条兜底。
+///
+/// - 配了 PAT：先 REST API（5000 次/小时够用，资产清单更完整），失败降级网页。
+/// - 没配 PAT：先网页通道（零配额），失败再试一次 API。
+///
+/// 返回 `(版本, 通道)`，通道是 `"api"` / `"web"`，给诊断输出标明走的是哪条。
+pub fn latest_tag_any(
+    repo: &str,
+    token: Option<&str>,
+    timeout_ms: u32,
+) -> Result<(String, &'static str), String> {
+    if token.is_some() {
+        match latest(repo, token, timeout_ms) {
+            Ok(rel) => Ok((version_of(rel), "api")),
+            Err(e) => latest_tag_web(repo, timeout_ms)
+                .map(|t| (normalize_version(&t), "web"))
+                .map_err(|e2| format!("{e}；网页通道也不行：{e2}")),
+        }
+    } else {
+        match latest_tag_web(repo, timeout_ms) {
+            Ok(t) => Ok((normalize_version(&t), "web")),
+            Err(e) => latest(repo, token, timeout_ms)
+                .map(|rel| (version_of(rel), "api"))
+                .map_err(|e2| format!("{e}；API 也不行：{e2}")),
+        }
+    }
+}
+
+/// release 里用来比版本的串：tag 里没数字时退回 tag 本身。
+fn version_of(rel: Release) -> String {
+    if rel.version.is_empty() {
+        rel.tag
+    } else {
+        rel.version
+    }
+}
+
+/// 把 403/429 翻译成人话：究竟是**配额用完**，还是**请求太频繁被风控**。
+///
+/// GitHub 的 403 有两种来源，靠 `X-RateLimit-Remaining` 区分：
+/// - 剩 0 → 真的把这小时额度用完了，只有等 `X-RateLimit-Reset`；
+/// - 还剩很多 → 是 secondary rate limit（短时间并发太多），看 `Retry-After` 秒级重试即可。
+///
+/// 之前一律说"这一小时 60 次已用完"，而实测 remaining 还是 60，会把人带偏。
+fn rate_wait(resp: &net::Response) -> String {
+    let limit = resp
+        .header("X-RateLimit-Limit")
+        .unwrap_or_else(|| "60".to_string());
+    let remaining = resp
+        .header("X-RateLimit-Remaining")
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if let Some(r) = remaining
+        && r > 0
+    {
+        let wait = resp
+            .header("Retry-After")
+            .and_then(|s| s.trim().parse::<u64>().ok());
+        return match wait {
+            Some(s) => {
+                format!("：请求太频繁被临时拒绝（额度还剩 {r} 次），约 {s} 秒后再点一次检查")
+            }
+            None => format!("：请求太频繁被临时拒绝（额度还剩 {r} 次），稍后再试"),
+        };
+    }
+    if let Some(wait) = resp
+        .header("X-RateLimit-Reset")
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|t| {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            t.saturating_sub(now)
+        })
+        && wait > 0
+    {
+        return format!(
+            "：这一小时 {limit} 次已用完，约 {} 分钟后恢复；配置 PAT 可提到 5000 次/小时",
+            wait.div_ceil(60)
+        );
+    }
+    format!("：每小时 {limit} 次已用完；配置 PAT 可提到 5000 次/小时")
+}
+
+/// v1.67：走 **github.com 网页** 取最新 release 的 tag——这条不吃 API 配额。
+///
+/// 匿名 REST API 只有 60 次/小时，一次软件库检查（12 个包）就能吃掉两成，
+/// 点两下「重新检查」就见底，接着整面板全是「HTTP 403」。而
+/// `https://github.com/{repo}/releases/latest` 会自动 302 到
+/// `/releases/tag/<tag>`，重定向目标本身就是答案：**零 API 配额**，也够判断版本。
+///
+/// 只用于「查版本」这种轻量场景；真要用资产清单（下载 / 导入）仍走
+/// [`latest`]，那边有 PAT 时配额足够。
+pub fn latest_tag_web(repo: &str, timeout_ms: u32) -> Result<String, String> {
+    let repo = repo.trim();
+    if repo.split('/').count() != 2 {
+        return Err(format!("仓库名格式应为 owner/name，实际是「{repo}」"));
+    }
+    let url = format!("https://github.com/{repo}/releases/latest");
+    let headers: Vec<(&str, &str)> = vec![
+        ("Accept", "text/html,application/xhtml+xml"),
+        // 二次元：有的 CDN 对没有 Accept-Language 的请求给英文页，解析不影响，但保持一致更好
+        ("Accept-Language", "en-US,en;q=0.9"),
+    ];
+    let resp = net::get(&url, &headers, timeout_ms)?;
+    match resp.status {
+        200 => {
+            // `exchange` 把自动跟随重定向后的地址塞成了伪头（v1.61 为直链判定加的）
+            let landed = resp.header("X-UDT-Final-Url").unwrap_or_default();
+            if let Some(tag) = tag_from_url(&landed).or_else(|| tag_from_body(&resp.body)) {
+                return Ok(tag);
+            }
+            Err(format!(
+                "{repo} 的 release 页里没找到 tag（多半是这个仓库没有任何 release）"
+            ))
+        }
+        404 => Err(format!("{repo} 没有发布 release（或仓库不存在/已转私有）")),
+        403 | 429 => Err(format!(
+            "{repo} 网页通道也被限流（HTTP {}），稍后再试",
+            resp.status
+        )),
+        s => Err(format!("{repo} 网页通道查询失败：HTTP {s}")),
+    }
+}
+
+/// 从 `…/releases/tag/<tag>` 里抠 tag（含 `%XX` 解码）。
+fn tag_from_url(u: &str) -> Option<String> {
+    const MARK: &str = "/releases/tag/";
+    let i = u.find(MARK)?;
+    let rest = &u[i + MARK.len()..];
+    let tag = rest.split(['?', '#']).next().unwrap_or("").trim();
+    let tag = pct_decode(tag);
+    if tag.is_empty() || tag.contains('/') {
+        None
+    } else {
+        Some(tag)
+    }
+}
+
+/// 网页通道的兜底：页面里第一条 `/releases/tag/<tag>`，或 `<title>Release v1.2.3 · owner/repo</title>`。
+///
+/// 注意这里不能直接复用 [`tag_from_url`]：body 是一整篇 HTML，
+/// tag 后面紧跟的是 `"` / `<` 之类的标记而不是 URL 的结尾。
+fn tag_from_body(body: &[u8]) -> Option<String> {
+    let s = String::from_utf8_lossy(body);
+    const MARK: &str = "/releases/tag/";
+    if let Some(i) = s.find(MARK) {
+        let rest = &s[i + MARK.len()..];
+        let end = rest
+            .find(['"', '\'', '<', '>', ' ', '?', '#'])
+            .unwrap_or(rest.len());
+        let tag = pct_decode(&rest[..end]);
+        if !tag.is_empty() && !tag.contains('/') {
+            return Some(tag);
+        }
+    }
+    let i = s.find("<title>")? + "<title>".len();
+    let j = i + s[i..].find("</title>")?;
+    let title = s[i..j].trim();
+    let t = title.strip_prefix("Release ")?;
+    let t = t.split('·').next().unwrap_or("").trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// `%E4%B8%AD` → 中文；非法的 `%` 原样留着。
+fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(h), Some(l)) = (hexv(b[i + 1]), hexv(b[i + 2]))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn hexv(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -1353,6 +1552,52 @@ fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v1.67：网页通道从重定向目标里抠 tag（这是绕开匿名 API 配额的关键路径）
+    #[test]
+    fn tag_from_url_reads_release_tag() {
+        assert_eq!(
+            tag_from_url("https://github.com/Ray-lea/Argus/releases/tag/v0.9.2").as_deref(),
+            Some("v0.9.2")
+        );
+        // 带查询串 / 锚点
+        assert_eq!(
+            tag_from_url("https://github.com/o/r/releases/tag/v1.0.0?foo=1#readme").as_deref(),
+            Some("v1.0.0")
+        );
+        // tag 里的 %XX 解码（`+` 在 tag 里是合法字符，不能被当成空格）
+        assert_eq!(
+            tag_from_url("https://github.com/o/r/releases/tag/v1.0.0-beta%2B1").as_deref(),
+            Some("v1.0.0-beta+1")
+        );
+        // 不是 release 页
+        assert_eq!(tag_from_url("https://github.com/o/r/releases"), None);
+        assert_eq!(tag_from_url("https://github.com/o/r"), None);
+    }
+
+    /// v1.67：拿不到最终 URL 时退到 `<title>Release v1.2.3 · o/r</title>`
+    #[test]
+    fn tag_from_body_falls_back_to_title() {
+        let body =
+            "<html><head><title>Release v2.3.4 \u{00b7} o/r \u{00b7} GitHub</title></head></html>";
+        assert_eq!(tag_from_body(body.as_bytes()).as_deref(), Some("v2.3.4"));
+        // 页面里第一条 /releases/tag/ 优先
+        let body2 = "<a href=\"/o/r/releases/tag/v9.9.9\">x</a>";
+        assert_eq!(tag_from_body(body2.as_bytes()).as_deref(), Some("v9.9.9"));
+        // 普通仓库页（没 tag）不能瞎猜
+        assert_eq!(tag_from_body(b"<title>o/r: something</title>"), None);
+    }
+
+    /// v1.67：真网跑一遍网页通道（`cargo test web_latest_live -- --ignored`）。
+    /// 平时忽略，避免离线环境/CI 卡住。
+    #[test]
+    #[ignore]
+    fn web_latest_live() {
+        let t = latest_tag_web("Ray-lea/Argus", 15_000).expect("网页通道应能拿到 tag");
+        assert!(!t.is_empty() && t != "latest", "tag={t}");
+        let t2 = latest_tag_web("Koimsurai/Arke", 15_000).expect("第二个仓库也应成功");
+        assert!(!t2.is_empty() && t2 != "latest", "tag={t2}");
+    }
 
     #[test]
     fn wildcard() {
