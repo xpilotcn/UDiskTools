@@ -73,6 +73,14 @@ fn url_file_name(url: &str) -> String {
     }
 }
 
+/// v1.75：资产名看起来像不像 Windows 包（只用来给报错补一句人话解释）
+fn looks_windows(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    ["win", "windows", "x64", "amd64", "x86_64", ".exe", ".msi"]
+        .iter()
+        .any(|k| n.contains(k))
+}
+
 fn excludes_of(v: &serde_json::Value) -> Vec<String> {
     v.get("asset_exclude")
         .and_then(|x| x.as_array())
@@ -408,12 +416,25 @@ fn run_groups(
                     }
                 ));
                 let Some(asset) = fetch::pick(&rel, &g.include, &g.excludes) else {
+                    // v1.75：报错得让人一眼看懂——列出真实资产名，并区分
+                    // "上游这版压根没发 Windows 包"（等上游）与"发了但对不上规则"（改规则）
+                    let mut names: Vec<&str> =
+                        rel.assets.iter().map(|a| a.name.as_str()).take(6).collect();
+                    if rel.assets.len() > names.len() {
+                        names.push("…");
+                    }
+                    let has_win = rel.assets.iter().any(|a| looks_windows(&a.name));
                     return Err(format!(
-                        "{} 的 release {} 里没有匹配 `{}` 的资产（共 {} 个）",
+                        "{} 的 release {} 里没有匹配 `{}` 的资产：{}{}",
                         g.repo,
                         rel.tag,
                         g.include,
-                        rel.assets.len()
+                        names.join(" / "),
+                        if has_win {
+                            "（有 Windows 包但规则对不上，在「编辑」里改资产规则后重试）"
+                        } else {
+                            "（这个版本没有 Windows 包，多半只发了手机端或源码，等上游补齐再更新）"
+                        }
                     ));
                 };
                 (
@@ -803,5 +824,19 @@ mod tests {
         prune_backups(&root, Some(&keep2), true);
         assert_eq!(std::fs::read_dir(&v).unwrap().count(), 2);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v1.75：报错里的"有没有 Windows 包"判断——决定给用户哪句提示
+    #[test]
+    fn looks_windows_recognizes_desktop_assets() {
+        // 真·Windows 资产
+        assert!(looks_windows("dsh-go-windows-x64-2.3.0-setup.exe"));
+        assert!(looks_windows("App_1.2.3_x64.zip"));
+        assert!(looks_windows("tool-amd64.msi"));
+        // dsh-Go v2.3.2 那种只有手机端的 release：都判成"没有 Windows 包"
+        assert!(!looks_windows("dsh-go-2.3.2-arm64.apk"));
+        assert!(!looks_windows("dsh-go-2.3.2-from-2.3.0-arm64.dshdelta"));
+        assert!(!looks_windows("SHA256SUMS"));
+        assert!(!looks_windows("update.json"));
     }
 }

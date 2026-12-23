@@ -304,19 +304,27 @@ pub fn card(p: Palette) -> egui::Frame {
         .inner_margin(egui::Margin::symmetric(14, 12))
 }
 
-/// 主按钮：绿色实心胶囊。用于"开始扫描"这类主动作。
+/// 主按钮（v1.74 起统一为"重要按钮"）：品牌绿实底 + 白字 + 8 px 矩形圆角。
+///
+/// 全软件的按钮只留三档，别再加第四种长相：
+///   · 重要（本函数 `primary`）——绿实底白字，例如顶栏「软件库更新」、空态「新建软件包…」；
+///   · 普通（`secondary`）——浅绿底 + 深绿字；
+///   · 链接（`ActKind::Link`，见 app.rs 的 `act_button`）——无底淡绿字，悬停加深。
+/// 圆角一律 8 px（原来是 16 px 胶囊，用户反馈"圆角形状"要与卡片/输入框统一）。
 pub fn primary<'a>(text: impl Into<egui::WidgetText>, p: Palette) -> egui::Button<'a> {
     egui::Button::new(text.into().color(Color32::WHITE))
         .fill(p.accent)
-        .corner_radius(CornerRadius::same(16))
+        .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 30.0))
 }
 
-/// 次按钮：白底细边胶囊。
-pub fn ghost<'a>(text: impl Into<egui::WidgetText>, p: Palette) -> egui::Button<'a> {
-    egui::Button::new(text)
-        .fill(p.card)
-        .stroke(egui::Stroke::new(1.0, p.line))
-        .corner_radius(CornerRadius::same(16))
+/// 普通按钮：浅绿底 + 深绿字 + 8 px 矩形圆角（v1.74 由"白底细边"改来）。
+///
+/// 之前次级按钮一律白底 + 灰边，整块面板上按钮和输入框长得一样，主次全靠猜；
+/// 现在普通动作统一浅绿，重要动作用 `primary` 深绿，一眼能分出层级。
+pub fn secondary<'a>(text: impl Into<egui::WidgetText>, p: Palette) -> egui::Button<'a> {
+    egui::Button::new(text.into().color(p.accent_dark))
+        .fill(p.accent_weak)
+        .corner_radius(CornerRadius::same(8))
         .min_size(egui::vec2(0.0, 30.0))
 }

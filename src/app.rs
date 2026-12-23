@@ -744,11 +744,30 @@ enum Pend {
     Upd { pkg_id: String, to: String },
 }
 
-/// v1.45：软件库更新的回传消息：(pkg_id, 包名, Ok(Some((新版本, 仓库))) = 有新版 / Ok(None) = 已最新 / Err = 查不动)
-type LibMsg = (String, String, Result<Option<(String, String)>, String>);
+/// v1.45：软件库更新的回传消息；v1.75 起用枚举——除了"有新版 / 已最新 / 查不动"，
+/// 还要能表达"上游这版根本没有 Windows 资产"（dsh-Go v2.3.2 只发了 arm64 apk 那类情况）。
+type LibMsg = (String, String, LibRes);
+
+/// 一条包的上游检查结果
+enum LibRes {
+    /// 有新版且资产能对上：`(新版本, 仓库)`
+    Newer { to: String, repo: String },
+    /// 已是上游最新
+    Latest,
+    /// 上游发了新 tag，但 release 里没有能装的 Windows 资产（不列进可更新，免得点了必失败）
+    NoAsset { to: String, repo: String },
+    /// 查询失败
+    Failed(String),
+}
 
 /// 一次扫描里待查的一项：(pkg_id, 包名, 本地版本, 上游仓库)
-type LibTask = (String, String, String, Vec<String>);
+///
+/// v1.75：多带一组"资产规则" `(仓库, include, excludes)`——查 tag 之外还要确认
+/// 这个版本真有能装的 Windows 包；规则取自程序/包级来源，与 `install.rs` 的取法一致。
+type LibTask = (String, String, String, Vec<String>, Vec<AssetRule>);
+
+/// 资产规则：(仓库, asset_include, asset_excludes)
+pub(crate) type AssetRule = (String, String, Vec<String>);
 
 /// v1.45：软件库更新的一次扫描（逐包查上游 GitHub 最新 release）。
 struct LibScan {
@@ -760,6 +779,8 @@ struct LibScan {
     rows: Vec<LibRow>,
     /// 没有上游来源的孤版（不检查）
     skipped: Vec<String>,
+    /// v1.75：上游有新 tag 但这版没有 Windows 资产——单独记一处，面板里点开能看是哪些包
+    noasset: Vec<(String, String, String)>,
     failed: Vec<(String, String)>,
     t0: Instant,
     /// 收尾（排序 + 写状态栏 + 写日志）只做一次：rx 断连后每帧都会读到 Disconnected
@@ -773,6 +794,102 @@ struct LibRow {
     cur: String,
     to: String,
     repo: String,
+}
+
+/// v1.75：取一个包的"资产规则"——`(仓库, asset_include, asset_excludes)`。
+///
+/// 口径与 `install.rs` 分组时一致：bundle 程序的资产跟**包级** `package_source` 走，
+/// github 程序跟**程序级** `source` 走；include 空则当 `*`，excludes 空则不排除。
+pub(crate) fn pkg_asset_rules(pkg: &crate::model::Package) -> Vec<AssetRule> {
+    fn rule(src: &serde_json::Value) -> Option<AssetRule> {
+        let repo = src.get("repo").and_then(|v| v.as_str())?.trim().to_string();
+        if repo.split('/').count() != 2 {
+            return None;
+        }
+        let inc = src
+            .get("asset_include")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let inc = if inc.trim().is_empty() {
+            "*".to_string()
+        } else {
+            inc
+        };
+        let exc = src
+            .get("asset_exclude")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|x| x.as_str())
+                    .map(|s| s.to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some((repo, inc, exc))
+    }
+
+    let mut out: Vec<AssetRule> = Vec::new();
+    let pkg_src = pkg
+        .extra
+        .get("package_source")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    // 包级来源：只有 bundle 程序（或无程序）才用到它
+    let has_bundle = pkg.programs.is_empty()
+        || pkg.programs.iter().any(|p| {
+            p.extra
+                .get("source")
+                .and_then(|v| v.get("type"))
+                .and_then(|v| v.as_str())
+                == Some("bundle")
+        });
+    if has_bundle && let Some(r) = rule(&pkg_src) {
+        out.push(r);
+    }
+    for p in &pkg.programs {
+        let src = p
+            .extra
+            .get("source")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        if src.get("type").and_then(|v| v.as_str()) == Some("github")
+            && let Some(r) = rule(&src)
+        {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// v1.75：核对"这个 tag 真的有能装的 Windows 资产"，避免面板里给出必失败的「更新」按钮。
+///
+/// 返回 `Ok(true)` = 有资产可装（或这包没配资产规则，无从核）；`Ok(false)` = 该 release
+/// 里按规则一个都挑不出来；`Err` = 核不动（限流 / 网络），调用方按"放行"处理。
+pub(crate) fn verify_assets(
+    repo: &str,
+    tag: &str,
+    rules: &[AssetRule],
+    token: Option<&str>,
+) -> Result<bool, String> {
+    // 只认这个仓库自己的规则；一条都没有就无从判断，直接放行
+    let mine: Vec<&AssetRule> = rules
+        .iter()
+        .filter(|r| r.0.eq_ignore_ascii_case(repo))
+        .collect();
+    if mine.is_empty() {
+        return Ok(true);
+    }
+    let rel = crate::fetch::latest(repo, token, 20_000)?;
+    // 网页通道给的 tag 与 API 的 latest 不一致（比如 latest 被指到别的分支）→ 不判，放行
+    let same = crate::fetch::normalize_version(&rel.tag) == crate::fetch::normalize_version(tag)
+        || crate::fetch::normalize_version(&rel.version) == crate::fetch::normalize_version(tag);
+    if !same {
+        return Ok(true);
+    }
+    Ok(mine
+        .iter()
+        .any(|(_, inc, exc)| crate::fetch::pick(&rel, inc, exc).is_some()))
 }
 
 /// FR-08.8：后台更新线程与界面共享的进度。///
@@ -1042,6 +1159,7 @@ impl App {
                 done: total,
                 rows,
                 skipped: vec!["（示例）没有上游来源的孤版".to_string()],
+                noasset: Vec::new(),
                 failed: Vec::new(),
                 t0: Instant::now(),
                 reported: true,
@@ -2617,10 +2735,14 @@ impl App {
         }
     }
 
-    /// v1.25 一键导入：每帧收 worker 结果，落地登记，并维护测速。
+    /// v1.76：worker 线程没回传结果时的提示文案。
     ///
-    /// worker 只负责"下载 + 解压到 staging"，**清单只在这里改**：
-    /// `catalog.json` 是单文件，两个线程各写各的必然互相覆盖。
+    /// 以前只有一句「后台任务意外结束（线程已退出）」，日志里连刷几条也看不出
+    /// 是哪个包出了问题；现在把仓库地址写进去，并指向日志目录。
+    fn disconnected_msg(repo: &str) -> String {
+        format!("后台任务意外结束：{repo} 没有回传结果（详见 data/logs）")
+    }
+
     /// v1.25 一键导入：每帧收 worker 结果，落地登记，并维护测速。
     ///
     /// worker 只负责"下载 + 解压到 staging"，**清单只在这里改**：
@@ -2660,7 +2782,7 @@ impl App {
                 Ok(r) => ready.push((i, r)),
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    ready.push((i, Err("后台任务意外结束（线程已退出）".to_string())))
+                    ready.push((i, Err(Self::disconnected_msg(&j.repo))))
                 }
             }
         }
@@ -2718,11 +2840,11 @@ impl App {
                     if is_direct {
                         self.status = format!("第三方包拉取失败：{}", first_line(e));
                         self.toast = Some((format!("拉取失败：{}", first_line(e)), Instant::now()));
-                        crate::log::warn(format!("网络孤版拉取失败：{e}"));
+                        crate::log::warn(format!("网络孤版拉取失败：{title}：{e}"));
                     } else {
                         self.status = format!("GitHub 导入失败：{}", first_line(e));
                         self.toast = Some((format!("导入失败：{}", first_line(e)), Instant::now()));
-                        crate::log::warn(format!("GitHub 一键导入失败：{e}"));
+                        crate::log::warn(format!("GitHub 一键导入失败：{title}：{e}"));
                     }
                 }
             }
@@ -2901,6 +3023,13 @@ impl App {
             if j.done.is_some() {
                 continue;
             }
+            // v1.75：暂停中的任务线程**已经退出**（`install` 收到 PAUSED 就收尾），
+            // 再 `try_recv` 只会拿到 Disconnected，被下面判成"更新线程异常退出"——
+            // 结果就是"点了暂停 → 立刻变成更新失败"，还会顺手把续传记录清掉。
+            // `poll_dls` 早就跳过 paused 的，这里补上同一道。
+            if j.paused {
+                continue;
+            }
             let sn = j.live.snap();
             let now = Instant::now();
             let dt = now.duration_since(j.prev.0).as_secs_f64();
@@ -2941,8 +3070,10 @@ impl App {
             }
             // v1.62：用户自己点的取消也是 Err("已取消")，别当"更新失败"报红——
             // 改标成"已取消"，顺手把这一包的分片目录清掉（和「取消并清理」同一个效果）
-            let cancelled =
-                self.upds[i].live.cancelled() && matches!(&got, Err(e) if e.contains("已取消"));
+            // v1.75：判据只看错误串。以前还要求 `live.cancelled()` 为真，但「全部取消」
+            // 里线程可能先自己收尾（halt 已置位、错误已回传），标志位晚一步才被读到，
+            // 于是"用户主动取消"照样写成一行 [WARN] 更新失败。
+            let cancelled = matches!(&got, Err(e) if e.contains("已取消"));
             if cancelled {
                 let name = self.upds[i].name.clone();
                 let pkg_id = self.upds[i].pkg_id.clone();
@@ -4045,7 +4176,14 @@ impl App {
                 skipped.push(p.name.clone());
                 continue;
             }
-            tasks.push((p.id.clone(), p.name.clone(), p.version.clone(), repos));
+            let rules = pkg_asset_rules(p);
+            tasks.push((
+                p.id.clone(),
+                p.name.clone(),
+                p.version.clone(),
+                repos,
+                rules,
+            ));
         }
         let total = tasks.len();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -4059,7 +4197,7 @@ impl App {
             let token = token.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                for (pkg_id, name, cur, repos) in ch {
+                for (pkg_id, name, cur, repos, rules) in ch {
                     let mut best: Option<(String, String)> = None;
                     let mut err: Option<String> = None;
                     for r in &repos {
@@ -4088,12 +4226,22 @@ impl App {
                             if !cur.is_empty()
                                 && cmp_version(&v, &cur) == std::cmp::Ordering::Greater
                             {
-                                Ok(Some((v, r)))
+                                // v1.75：只比 tag 会误报——上游（dsh-Go v2.3.2）有时发的新版本
+                                // 根本没有 Windows 资产，只有 arm64 apk。这种"可更新"一点就必失败，
+                                // 所以在检查阶段先用 REST 拉一次完整资产清单核对，对不上就单独列出来。
+                                match verify_assets(&r, &v, &rules, token.as_deref()) {
+                                    Ok(true) => LibRes::Newer { to: v, repo: r },
+                                    Ok(false) => LibRes::NoAsset { to: v, repo: r },
+                                    // 核不动（限流/网络）就放行，保持以前的行为，下载时再报准确原因
+                                    Err(_) => LibRes::Newer { to: v, repo: r },
+                                }
                             } else {
-                                Ok(None)
+                                LibRes::Latest
                             }
                         }
-                        None => Err(err.unwrap_or_else(|| "上游没有可用 release".to_string())),
+                        None => LibRes::Failed(
+                            err.unwrap_or_else(|| "上游没有可用 release".to_string()),
+                        ),
                     };
                     let _ = tx.send((pkg_id, name, out));
                 }
@@ -4107,6 +4255,7 @@ impl App {
             done: 0,
             rows: Vec::new(),
             skipped,
+            noasset: Vec::new(),
             failed: Vec::new(),
             t0: Instant::now(),
             reported: false,
@@ -4136,7 +4285,7 @@ impl App {
         for (pkg_id, name, res) in got {
             lib.done += 1;
             match res {
-                Ok(Some((to, repo))) => {
+                LibRes::Newer { to, repo } => {
                     if !lib.rows.iter().any(|r| r.pkg_id == pkg_id) {
                         let cur = self
                             .catalog
@@ -4154,31 +4303,50 @@ impl App {
                         });
                     }
                 }
-                Ok(None) => {}
-                Err(e) => lib.failed.push((name, e)),
+                LibRes::Latest => {}
+                LibRes::NoAsset { to, repo } => {
+                    if !lib.noasset.iter().any(|(n, _, _)| *n == name) {
+                        lib.noasset.push((name, to, repo));
+                    }
+                }
+                LibRes::Failed(e) => lib.failed.push((name, e)),
             }
         }
         if closed && lib.done >= lib.total && !lib.reported {
             lib.reported = true;
             lib.rows.sort_by(|a, b| a.name.cmp(&b.name));
+            lib.noasset.sort_by(|a, b| a.0.cmp(&b.0));
             let n = lib.rows.len();
             let f = lib.failed.len();
+            let na = lib.noasset.len();
             self.status = if n == 0 {
-                format!(
-                    "软件库更新：{} 个包都是最新（{} 个无上游来源、{f} 个查询失败）",
-                    lib.total,
-                    lib.skipped.len()
-                )
+                if na > 0 {
+                    format!(
+                        "软件库更新：{} 个包没有可装的新版（{na} 个上游只发了非 Windows 包、{} 个无上游来源、{f} 个查询失败）",
+                        lib.total,
+                        lib.skipped.len()
+                    )
+                } else {
+                    format!(
+                        "软件库更新：{} 个包都是最新（{} 个无上游来源、{f} 个查询失败）",
+                        lib.total,
+                        lib.skipped.len()
+                    )
+                }
             } else {
                 format!("软件库更新：{n} 个包有新版本（{f} 个查询失败）")
             };
             crate::log::info(format!(
-                "软件库更新检查完成：{} 个待更新 / {} 个已最新 / {} 个无上游 / {f} 个失败，用时 {:.1}s",
+                "软件库更新检查完成：{} 个待更新 / {} 个已最新 / {} 个无上游 / {} 个上游这版无 Windows 资产 / {f} 个失败，用时 {:.1}s",
                 n,
-                lib.total.saturating_sub(n),
+                lib.total.saturating_sub(n).saturating_sub(na),
                 lib.skipped.len(),
+                na,
                 lib.t0.elapsed().as_secs_f32()
             ));
+            for (nm, to, repo) in &lib.noasset {
+                crate::log::info(format!("跳过（上游 {repo} 的 {to} 无 Windows 资产）：{nm}"));
+            }
             ctx.request_repaint();
         } else if lib.done < lib.total {
             ctx.request_repaint_after(std::time::Duration::from_millis(200));
@@ -4331,9 +4499,16 @@ impl App {
                         ui.separator();
 
                         let scanning = self.lib.as_ref().is_some_and(|l| l.done < l.total);
-                        let (total, done, n_rows, n_skip, n_fail) = match &self.lib {
-                            Some(l) => (l.total, l.done, l.rows.len(), l.skipped.len(), l.failed.len()),
-                            None => (0, 0, 0, 0, 0),
+                        let (total, done, n_rows, n_skip, n_none, n_fail) = match &self.lib {
+                            Some(l) => (
+                                l.total,
+                                l.done,
+                                l.rows.len(),
+                                l.skipped.len(),
+                                l.noasset.len(),
+                                l.failed.len(),
+                            ),
+                            None => (0, 0, 0, 0, 0, 0),
                         };
 
                         // ---- 工具行：扫描进度 + 全部更新 / 重新检查
@@ -4603,7 +4778,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Close),
                                                                 "取消",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "放弃这个包的更新并清掉已下的分片",
                                                             )
                                                             .clicked()
@@ -4616,7 +4791,7 @@ impl App {
                                                                     p,
                                                                     Some(Icon::Play),
                                                                     "继续",
-                                                                    ActKind::Subtle,
+                                                                    ActKind::Link,
                                                                     "从已下的部分接着下（断点续传）",
                                                                 )
                                                                 .clicked()
@@ -4629,7 +4804,7 @@ impl App {
                                                                     p,
                                                                     Some(Icon::Pause),
                                                                     "暂停",
-                                                                    ActKind::Subtle,
+                                                                    ActKind::Link,
                                                                     "停在当前数据块，已下的部分保留，随时可以继续",
                                                                 )
                                                                 .clicked()
@@ -4701,6 +4876,33 @@ impl App {
                                         .size(theme::fs(9.5))
                                         .color(p.muted),
                                     );
+                                }
+                                if n_none > 0 {
+                                    ui.add_space(4.0);
+                                    egui::CollapsingHeader::new(
+                                        egui::RichText::new(format!(
+                                            "{n_none} 个包上游这版没有 Windows 包（点开看是哪些）"
+                                        ))
+                                        .size(theme::fs(9.5))
+                                        .color(p.text2),
+                                    )
+                                    .id_salt("lib_noasset")
+                                    .show(ui, |ui| {
+                                        for (name, to, repo) in self
+                                            .lib
+                                            .as_ref()
+                                            .map(|l| l.noasset.clone())
+                                            .unwrap_or_default()
+                                        {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "{name}：上游 {repo} 的 {to} 只发了非 Windows 资产（比如手机端 APK），等上游补上 Windows 包再更新"
+                                                ))
+                                                .size(theme::fs(9.5))
+                                                .color(p.muted),
+                                            );
+                                        }
+                                    });
                                 }
                                 if n_fail > 0 {
                                     ui.add_space(4.0);
@@ -5365,7 +5567,7 @@ impl App {
                                         p,
                                         Some(Icon::Folder),
                                         "",
-                                        ActKind::Subtle,
+                                        ActKind::Link,
                                         "打开下载目录（下载与解压的临时区）",
                                     )
                                     .clicked()
@@ -5527,7 +5729,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Pause),
                                                                 "暂停",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "停在当前数据块，已下的部分保留，随时可以继续",
                                                             )
                                                             .clicked()
@@ -5539,7 +5741,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Close),
                                                                 "取消下载",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "取消后已下载的临时文件会被清掉",
                                                             )
                                                             .clicked()
@@ -5552,7 +5754,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Play),
                                                                 "继续",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "从已下的部分接着下（断点续传）",
                                                             )
                                                             .clicked()
@@ -5564,7 +5766,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Close),
                                                                 "取消并清理",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "删掉已下的分片与续传记录",
                                                             )
                                                             .clicked()
@@ -5594,7 +5796,7 @@ impl App {
                                                                 p,
                                                                 None,
                                                                 "移除记录",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "只从列表移除，不影响已导入的包",
                                                             )
                                                             .clicked()
@@ -5613,7 +5815,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Pause),
                                                                 "暂停",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "停在当前数据块，已下的部分保留，随时可以继续",
                                                             )
                                                             .clicked()
@@ -5625,7 +5827,7 @@ impl App {
                                                                 p,
                                                                 None,
                                                                 "取消下载",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "取消后已下载的部分会被删掉",
                                                             )
                                                             .clicked()
@@ -5638,7 +5840,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Play),
                                                                 "继续",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "从已下的部分接着下（断点续传）",
                                                             )
                                                             .clicked()
@@ -5650,7 +5852,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Close),
                                                                 "取消并清理",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "删掉已下的分片，旧版备份送回原位",
                                                             )
                                                             .clicked()
@@ -5679,7 +5881,7 @@ impl App {
                                                                 p,
                                                                 None,
                                                                 "移除记录",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "只从列表移除，已保存的文件不动",
                                                             )
                                                             .clicked()
@@ -5699,7 +5901,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Pause),
                                                                 "暂停",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "停在当前数据块，已下的部分保留，随时可以继续",
                                                             )
                                                             .clicked()
@@ -5715,7 +5917,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Play),
                                                                 "继续",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "从已下的部分接着下（断点续传）",
                                                             )
                                                             .clicked()
@@ -5731,7 +5933,7 @@ impl App {
                                                                 p,
                                                                 Some(Icon::Close),
                                                                 "取消更新",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "放弃这个包的更新并清掉已下的分片；已替换的文件不回滚，清单保持旧版本",
                                                             )
                                                             .clicked()
@@ -5764,7 +5966,7 @@ impl App {
                                                                 p,
                                                                 None,
                                                                 "移除记录",
-                                                                ActKind::Subtle,
+                                                                ActKind::Link,
                                                                 "只从列表移除，不动已更新的文件",
                                                             )
                                                             .clicked()
@@ -5790,7 +5992,7 @@ impl App {
                                                                 Icon::Pause
                                                             }),
                                                             if paused { "继续" } else { "暂停" },
-                                                            ActKind::Subtle,
+                                                            ActKind::Link,
                                                             "当前包做完后停在包边界，不会留下半个文件",
                                                         )
                                                         .clicked()
@@ -5802,7 +6004,7 @@ impl App {
                                                             p,
                                                             None,
                                                             "取消更新",
-                                                            ActKind::Subtle,
+                                                            ActKind::Link,
                                                             "已完成的包保留，未开始的包跳过",
                                                         )
                                                         .clicked()
@@ -5817,7 +6019,7 @@ impl App {
                                                             p,
                                                             Some(Icon::Close),
                                                             "移出队列",
-                                                            ActKind::Subtle,
+                                                            ActKind::Link,
                                                             "只是不下了，什么都没下载",
                                                         )
                                                         .clicked()
@@ -5833,7 +6035,7 @@ impl App {
                                                         p,
                                                         Some(Icon::Folder),
                                                         "打开目录",
-                                                        ActKind::Subtle,
+                                                        ActKind::Link,
                                                         &d.display().to_string(),
                                                     )
                                                     .clicked()
@@ -5893,7 +6095,7 @@ impl App {
                                             p,
                                             Some(Icon::Play),
                                             &format!("继续全部更新（{b_paused}）"),
-                                            ActKind::Subtle,
+                                            ActKind::Link,
                                             "所有暂停中的更新一起接着下（断点续传）",
                                         )
                                         .clicked()
@@ -5906,7 +6108,7 @@ impl App {
                                             p,
                                             Some(Icon::Pause),
                                             "暂停全部更新",
-                                            ActKind::Subtle,
+                                            ActKind::Link,
                                             "正在下的全部停在当前数据块，已下的部分保留",
                                         )
                                         .clicked()
@@ -5966,7 +6168,7 @@ impl App {
                                         p,
                                         None,
                                         &format!("全部取消（{}）", live_n + paused_n),
-                                        ActKind::Subtle,
+                                        ActKind::Link,
                                         "取消所有正在进行的下载与更新（暂停中的一并清掉）",
                                     )
                                     .clicked()
@@ -5980,7 +6182,7 @@ impl App {
                                         p,
                                         None,
                                         &format!("清除已完成（{done_n}）"),
-                                        ActKind::Subtle,
+                                        ActKind::Link,
                                         "把结束态的任务从列表里清掉",
                                     )
                                     .clicked()
@@ -5993,7 +6195,7 @@ impl App {
                                         p,
                                         None,
                                         &format!("清空队列（{queued_n}）"),
-                                        ActKind::Subtle,
+                                        ActKind::Link,
                                         "还没开始的任务全部撤掉，正在下的那条不受影响",
                                     )
                                     .clicked()
@@ -6405,7 +6607,7 @@ impl App {
                             {
                                 confirm = true;
                             }
-                            if act_button(ui, p, None, "取消", ActKind::Ghost, "先不下载").clicked()
+                            if act_button(ui, p, None, "取消", ActKind::Tonal, "先不下载").clicked()
                             {
                                 cancel = true;
                             }
@@ -9246,7 +9448,7 @@ impl App {
                                 .color(egui::Color32::WHITE),
                         )
                         .fill(p.accent)
-                        .corner_radius(CornerRadius::same(7))
+                        .corner_radius(CornerRadius::same(8))
                         .min_size(egui::vec2(88.0 * s, 26.0));
                         if ui.add(btn).clicked() {
                             go = true;
@@ -9963,28 +10165,30 @@ impl App {
                         ui.separator();
                         ui.horizontal(|ui| {
                             let entered = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if ui
-                                .add_sized(
-                                    [64.0 * s.max(1.0), row_h],
-                                    egui::Button::new(
-                                        egui::RichText::new("确定").size(theme::fs(12.0)),
-                                    ),
-                                )
-                                .clicked()
+                            if act_button_sized(
+                                ui,
+                                p,
+                                "确定",
+                                ActKind::Primary,
+                                "保存分类",
+                                64.0 * s.max(1.0),
+                                row_h,
+                            )
+                            .clicked()
                                 || entered
                             {
                                 ok = true;
                             }
-                            if ui
-                                .add_sized(
-                                    [64.0 * s.max(1.0), row_h],
-                                    egui::Button::new(
-                                        egui::RichText::new("取消")
-                                            .size(theme::fs(12.0))
-                                            .color(p.muted),
-                                    ),
-                                )
-                                .clicked()
+                            if act_button_sized(
+                                ui,
+                                p,
+                                "取消",
+                                ActKind::Tonal,
+                                "",
+                                64.0 * s.max(1.0),
+                                row_h,
+                            )
+                            .clicked()
                             {
                                 cancel = true;
                             }
@@ -10177,7 +10381,9 @@ impl App {
                             .scroll_bar_visibility(
                                 egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
                             )
-                            .auto_shrink([false, false])
+                            // v1.74：纵向 auto_shrink 打开——表单短（比如新建时「程序」还是 0 条）时
+                            // 弹窗跟着内容收高，不再拖着一大块空白到底部
+                            .auto_shrink([false, true])
                             .show(ui, |ui| {
                         let row_h = 26.0 * s;
 
@@ -10214,18 +10420,16 @@ impl App {
                                         });
                                         let enter = r.lost_focus()
                                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                        let go = ui
-                                            .add_sized(
-                                                [btn_w, row_h],
-                                                egui::Button::new(
-                                                    egui::RichText::new("拉取并新建")
-                                                        .size(theme::fs(11.5)),
-                                                ),
-                                            )
-                                            .on_hover_text(
-                                                "后台下载最新版并解压到包里，完成后自动登记；进度在底部状态栏",
-                                            )
-                                            .clicked()
+                                        let go = act_button_sized(
+                                            ui,
+                                            p,
+                                            "拉取并新建",
+                                            ActKind::Primary,
+                                            "后台下载最新版并解压到包里，完成后自动登记；进度在底部状态栏",
+                                            btn_w,
+                                            row_h,
+                                        )
+                                        .clicked()
                                             || enter;
                                         if go {
                                             gh_go = true;
@@ -10468,7 +10672,8 @@ impl App {
                                 let n_progs = ed.programs.len();
                                 egui::ScrollArea::vertical()
                                     .max_height(248.0 * s)
-                                    .auto_shrink([false, false])
+                                    // v1.74：程序列表也按内容收高——0 条时不再留 248 px 的空洞
+                                    .auto_shrink([false, true])
                                     .id_salt("editor_progs")
                                     .show(ui, |ui| {
                                         // 给右侧滚动条留位，别压住「移除此程序」
@@ -10509,12 +10714,16 @@ impl App {
                                                 egui::TextEdit::singleline(b)
                                                     .hint_text("相对包目录，如 Arke.exe")
                                             });
-                                            if ui
-                                                .add_sized(
-                                                    [bw, 24.0 * s],
-                                                    egui::Button::new(small("浏览…")),
-                                                )
-                                                .clicked()
+                                            if act_button_sized(
+                                                ui,
+                                                p,
+                                                "浏览…",
+                                                ActKind::Tonal,
+                                                "挑本机 exe",
+                                                bw,
+                                                24.0 * s,
+                                            )
+                                            .clicked()
                                                 && let Some(path) = crate::picker::pick_exe()
                                             {
                                                 d.exe = path.display().to_string();
@@ -10630,12 +10839,16 @@ impl App {
                                                 .hint_text("留空则建空包，稍后拖入 exe")
                                         });
                                         ui.add_space(4.0);
-                                        if ui
-                                            .add_sized([bw, row_h], egui::Button::new("浏览…"))
-                                            .on_hover_text(
-                                                "从资源管理器挑一个 exe（也可以直接拖到窗口上）",
-                                            )
-                                            .clicked()
+                                        if act_button_sized(
+                                            ui,
+                                            p,
+                                            "浏览…",
+                                            ActKind::Tonal,
+                                            "从资源管理器挑一个 exe（也可以直接拖到窗口上）",
+                                            bw,
+                                            row_h,
+                                        )
+                                        .clicked()
                                             && let Some(path) = crate::picker::pick_exe()
                                         {
                                             ed.exe = path.display().to_string();
@@ -10664,19 +10877,34 @@ impl App {
                         ui.add_space(8.0);
                         ui.separator();
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    theme::primary("保存", p)
-                                        .min_size(egui::vec2(84.0 * s, 30.0 * s)),
-                                )
-                                .clicked()
+                            if act_button_sized(
+                                ui,
+                                p,
+                                "保存",
+                                ActKind::Primary,
+                                if ed.id.is_none() {
+                                    "只登记本地包，不下载"
+                                } else {
+                                    "保存这个包的改动"
+                                },
+                                84.0 * s,
+                                30.0 * s,
+                            )
+                            .clicked()
                             {
                                 save = true;
                             }
                             ui.add_space(6.0);
-                            if ui
-                                .add_sized([70.0 * s, 30.0 * s], egui::Button::new("取消"))
-                                .clicked()
+                            if act_button_sized(
+                                ui,
+                                p,
+                                "取消",
+                                ActKind::Tonal,
+                                "不做修改",
+                                70.0 * s,
+                                30.0 * s,
+                            )
+                            .clicked()
                             {
                                 cancel = true;
                             }
@@ -11991,7 +12219,7 @@ impl App {
                 p,
                 Some(Icon::Folder),
                 "打开目录",
-                ActKind::Ghost,
+                ActKind::Tonal,
                 "在资源管理器打开这个包的目录",
             )
             .clicked()
@@ -12003,7 +12231,7 @@ impl App {
                 p,
                 Some(Icon::Target),
                 "定位程序",
-                ActKind::Ghost,
+                ActKind::Tonal,
                 "在资源管理器里选中默认 exe",
             )
             .clicked()
@@ -12016,7 +12244,7 @@ impl App {
                     p,
                     Some(Icon::Link),
                     "来源页",
-                    ActKind::Ghost,
+                    ActKind::Tonal,
                     "用默认浏览器打开这个包的 GitHub 仓库",
                 )
                 .clicked()
@@ -12029,7 +12257,7 @@ impl App {
                     p,
                     Some(Icon::Chevron),
                     &format!("看 {} 个程序", pkg.programs.len()),
-                    ActKind::Subtle,
+                    ActKind::Link,
                     "跳到下面的程序列表",
                 )
                 .clicked()
@@ -12104,7 +12332,7 @@ impl App {
                             p,
                             Some(Icon::Refresh),
                             "刷新",
-                            ActKind::Subtle,
+                            ActKind::Link,
                             "重新从上游拉取（忽略本地那份）",
                         )
                         .clicked()
@@ -12131,7 +12359,7 @@ impl App {
                             p,
                             Some(Icon::Doc),
                             "展开完整说明",
-                            ActKind::Tonal,
+                            ActKind::Link,
                             "联网且网速快：直接从 GitHub 拉最新的 README（优先中文版）；\
                              断网或网速慢：立刻用本地那份。\
                              拉到的说明存在 <软件目录>\\_udisk-readme.md，之后拔盘也有。",
@@ -12165,7 +12393,7 @@ impl App {
                                 p,
                                 Some(Icon::Doc),
                                 "展开完整说明",
-                                ActKind::Tonal,
+                                ActKind::Link,
                                 "正文还在内存里，不用再联网拉一次",
                             )
                             .clicked()
@@ -12207,7 +12435,7 @@ impl App {
                                     p,
                                     Some(Icon::Chevron),
                                     &format!("继续查看（还有 {} 行）", total - shown),
-                                    ActKind::Subtle,
+                                    ActKind::Link,
                                     "这份说明已完整存在本地，继续加载不会再联网",
                                 )
                                 .clicked()
@@ -12219,7 +12447,7 @@ impl App {
                                 p,
                                 Some(Icon::Chevron),
                                 "收起（只看开头）",
-                                ActKind::Subtle,
+                                ActKind::Link,
                                 "折回前 300 行，并跳回说明开头",
                             )
                             .clicked()
@@ -12240,7 +12468,7 @@ impl App {
                             p,
                             Some(Icon::Refresh),
                             "重试",
-                            ActKind::Ghost,
+                            ActKind::Tonal,
                             "再拉一次",
                         )
                         .clicked()
@@ -12260,7 +12488,7 @@ impl App {
                             p,
                             Some(Icon::Link),
                             "用系统程序打开",
-                            ActKind::Subtle,
+                            ActKind::Link,
                             "用记事本等默认程序打开 _udisk.md",
                         )
                         .clicked()
@@ -12348,7 +12576,7 @@ impl App {
                                 p,
                                 Some(Icon::Refresh),
                                 "刷新",
-                                ActKind::Subtle,
+                                ActKind::Link,
                                 "忽略会话缓存，重新读取上游 release 资产清单",
                             )
                             .clicked()
@@ -12389,7 +12617,7 @@ impl App {
                                 p,
                                 Some(Icon::Refresh),
                                 "获取版本列表",
-                                ActKind::Ghost,
+                                ActKind::Tonal,
                                 "只查上游 release 的资产清单，不下任何文件（需要联网）",
                             )
                             .clicked()
@@ -12430,7 +12658,7 @@ impl App {
                                     p,
                                     Some(Icon::Refresh),
                                     "重新读取",
-                                    ActKind::Ghost,
+                                    ActKind::Tonal,
                                     "放弃这次请求，重新拉一次上游资产清单",
                                 )
                                 .clicked()
@@ -12447,7 +12675,7 @@ impl App {
                                 p,
                                 Some(Icon::Refresh),
                                 "重试",
-                                ActKind::Ghost,
+                                ActKind::Tonal,
                                 "再读一次上游资产清单",
                             )
                             .clicked()
@@ -13092,31 +13320,33 @@ impl App {
                         // 网络源的「验证并保存」跟鞋在这一行，两种模式都只有一个动作行，视觉更整
                         if self.prefs.source_mode == SourceMode::Network {
                             let busy = self.verify_rx.is_some();
-                            if ui
-                                .add_enabled(
-                                    !busy,
-                                    egui::Button::new(if busy {
-                                        "验证中…"
-                                    } else {
-                                        "验证并保存"
-                                    }),
-                                )
-                                .on_hover_text(
-                                    "拉一次这个地址，按软件源格式严格校验；通过才写进配置并立刻生效",
-                                )
-                                .clicked()
+                            if act_button(
+                                ui,
+                                p,
+                                None,
+                                if busy { "验证中…" } else { "验证并保存" },
+                                ActKind::Tonal,
+                                "拉一次这个地址，按软件源格式严格校验；通过才写进配置并立刻生效",
+                            )
+                            .clicked()
+                                && !busy
                             {
                                 self.verify_source_url(ui.ctx());
                             }
                         }
-                        if ui
-                            .button("导入清单…")
-                            .on_hover_text(if self.prefs.source_mode == SourceMode::Local {
+                        if act_button(
+                            ui,
+                            p,
+                            None,
+                            "导入清单…",
+                            ActKind::Tonal,
+                            if self.prefs.source_mode == SourceMode::Local {
                                 "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动；离线模式下这份文件同时会放到程序目录，成为离线源"
                             } else {
                                 "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动（也可以把 json 直接拖进窗口）"
-                            })
-                            .clicked()
+                            },
+                        )
+                        .clicked()
                         {
                             let dir = self.root.to_string_lossy().to_string();
                             if let Some(p) = crate::picker::pick_json(Some(&dir)) {
@@ -13128,12 +13358,15 @@ impl App {
                                 self.import_list_file(&p);
                             }
                         }
-                        if ui
-                            .button("导出当前清单为软件源…")
-                            .on_hover_text(
-                                "把当前清单写成 appsource.json，覆盖程序目录里那份（和 UDiskTools.exe 同目录）：格式与远端软件源完全一致，可以直接分享给别人，也能当离线源或备份",
-                            )
-                            .clicked()
+                        if act_button(
+                            ui,
+                            p,
+                            None,
+                            "导出当前清单为软件源…",
+                            ActKind::Tonal,
+                            "把当前清单写成 appsource.json，覆盖程序目录里那份（和 UDiskTools.exe 同目录）：格式与远端软件源完全一致，可以直接分享给别人，也能当离线源或备份",
+                        )
+                        .clicked()
                         {
                             self.export_catalog();
                             self.src_msg = Some((
@@ -13521,56 +13754,60 @@ impl App {
                 theme::section_sep(ui, theme::pal(ui));
 
                 // ---- 展开模式（FR-05.24）
-                if toggle_chip(
-                    ui,
-                    self.prefs.expand_programs,
-                    "展开模式",
-                    false,
-                    "开启后「大图标」视图把包里的每个程序平铺成独立图标，双击直接启动那个程序",
-                )
-                .clicked()
-                {
-                    self.prefs.expand_programs = !self.prefs.expand_programs;
-                    changed = true;
-                }
-                if toggle_chip(
-                    ui,
-                    self.prefs.minimize_on_start,
-                    "启动后最小化",
-                    false,
-                    "勾上后本程序启动即收进任务栏，方便它自己再去启动别的工具（不常驻托盘，点任务栏图标恢复）",
-                )
-                .clicked()
-                {
-                    self.prefs.minimize_on_start = !self.prefs.minimize_on_start;
-                    changed = true;
-                }
-                // v1.34 托盘常驻
-                if toggle_chip(
-                    ui,
-                    self.prefs.tray_icon,
-                    "显示托盘图标",
-                    false,
-                    "通知区显示一个图标：左键点它把窗口叫回来，右键出「显示 / 隐藏 / 退出」菜单",
-                )
-                .clicked()
-                {
-                    self.prefs.tray_icon = !self.prefs.tray_icon;
-                    changed = true;
-                    apply_tray = true;
-                }
-                if toggle_chip(
-                    ui,
-                    self.prefs.tray_on_close,
-                    "关闭时收进托盘",
-                    false,
-                    "勾上后点窗口的 × 不退出，只隐藏；真正退出要在托盘图标右键菜单里选「退出」（或先取消本项）",
-                )
-                .clicked()
-                {
-                    self.prefs.tray_on_close = !self.prefs.tray_on_close;
-                    changed = true;
-                }
+                // v1.74：这四颗勾选原来一条一行竖着堆，面板不宽的情况下白占四行高度。
+                // 改成一行横排、窄了自动换行——两两并排时观感最像"一组开关"。
+                ui.horizontal_wrapped(|ui| {
+                    if toggle_chip(
+                        ui,
+                        self.prefs.expand_programs,
+                        "展开模式",
+                        false,
+                        "开启后「大图标」视图把包里的每个程序平铺成独立图标，双击直接启动那个程序",
+                    )
+                    .clicked()
+                    {
+                        self.prefs.expand_programs = !self.prefs.expand_programs;
+                        changed = true;
+                    }
+                    if toggle_chip(
+                        ui,
+                        self.prefs.minimize_on_start,
+                        "启动后最小化",
+                        false,
+                        "勾上后本程序启动即收进任务栏，方便它自己再去启动别的工具（不常驻托盘，点任务栏图标恢复）",
+                    )
+                    .clicked()
+                    {
+                        self.prefs.minimize_on_start = !self.prefs.minimize_on_start;
+                        changed = true;
+                    }
+                    // v1.34 托盘常驻
+                    if toggle_chip(
+                        ui,
+                        self.prefs.tray_icon,
+                        "显示托盘图标",
+                        false,
+                        "通知区显示一个图标：左键点它把窗口叫回来，右键出「显示 / 隐藏 / 退出」菜单",
+                    )
+                    .clicked()
+                    {
+                        self.prefs.tray_icon = !self.prefs.tray_icon;
+                        changed = true;
+                        apply_tray = true;
+                    }
+                    if toggle_chip(
+                        ui,
+                        self.prefs.tray_on_close,
+                        "关闭时收进托盘",
+                        false,
+                        "勾上后点窗口的 × 不退出，只隐藏；真正退出要在托盘图标右键菜单里选「退出」（或先取消本项）",
+                    )
+                    .clicked()
+                    {
+                        self.prefs.tray_on_close = !self.prefs.tray_on_close;
+                        changed = true;
+                    }
+                });
 
                 theme::section_sep(ui, theme::pal(ui));
 
@@ -13638,7 +13875,7 @@ impl App {
                             } else {
                                 "检查新版本"
                             },
-                            ActKind::Tonal,
+                            ActKind::Primary,
                             "查本项目在 GitHub 上的最新发布，和本机版本比对。只查询，不改任何文件",
                         )
                         .clicked()
@@ -13652,7 +13889,7 @@ impl App {
                                 pal,
                                 None,
                                 "看发布页",
-                                ActKind::Ghost,
+                                ActKind::Link,
                                 "在浏览器打开这次发布的更新说明",
                             )
                             .clicked()
@@ -13807,7 +14044,7 @@ impl App {
                         theme::pal(ui),
                         None,
                         "扫描损坏文件",
-                        ActKind::Ghost,
+                        ActKind::Tonal,
                         "逐包重算校验值，列出被改动或缺失的文件。单个包也可以右键「重算校验值」单独检查",
                     )
                     .clicked()
@@ -13819,7 +14056,7 @@ impl App {
                         theme::pal(ui),
                         None,
                         "与另一块 U 盘对比",
-                        ActKind::Ghost,
+                        ActKind::Tonal,
                         "选另一块 U 盘的根目录，列出仅本地有 / 仅对方有 / 版本不同的包。只读，两边都不改动",
                     )
                     .clicked()
@@ -14269,7 +14506,7 @@ impl App {
                     if ui
                         .add_enabled(
                             !running,
-                            theme::ghost("重新检查", theme::pal(ui))
+                            theme::secondary("重新检查", theme::pal(ui))
                                 .min_size(egui::vec2(0.0, 26.0)),
                         )
                         .clicked()
@@ -14482,16 +14719,42 @@ impl App {
                                 } else if matches!(c.kind, updater::Kind::Update) && active {
                                     let (_, jid, frac, live, paused, _) = *job.as_ref().unwrap();
                                     ui.horizontal(|ui| {
-                                        if paused && ui.small_button("继续").clicked() {
+                                        let p2 = theme::pal(ui);
+                                        if paused
+                                            && act_button(
+                                                ui,
+                                                p2,
+                                                Some(Icon::Play),
+                                                "继续",
+                                                ActKind::Link,
+                                                "从已下的部分接着下（断点续传）",
+                                            )
+                                            .clicked()
+                                        {
                                             row_act2 = Some((jid, JobAct::Resume));
                                         }
-                                        if live && ui.small_button("暂停").clicked() {
+                                        if live
+                                            && act_button(
+                                                ui,
+                                                p2,
+                                                Some(Icon::Pause),
+                                                "暂停",
+                                                ActKind::Link,
+                                                "停在当前数据块，已下的部分保留，随时可以继续",
+                                            )
+                                            .clicked()
+                                        {
                                             row_act2 = Some((jid, JobAct::Pause));
                                         }
-                                        if ui
-                                            .small_button("取消")
-                                            .on_hover_text("放弃这一包，清掉已下的分片")
-                                            .clicked()
+                                        if act_button(
+                                            ui,
+                                            p2,
+                                            Some(Icon::Close),
+                                            "取消",
+                                            ActKind::Link,
+                                            "放弃这一包，清掉已下的分片",
+                                        )
+                                        .clicked()
                                         {
                                             row_act2 = Some((jid, JobAct::Cancel));
                                         }
@@ -14553,12 +14816,14 @@ impl App {
                                         && !active
                                         && !cancelling
                                     {
-                                        if ui
-                                            .add_enabled(
-                                                !apply_running && !running,
-                                                egui::Button::new("更新此包").small(),
-                                            )
-                                            .on_hover_text(
+                                        if !apply_running
+                                            && !running
+                                            && act_button(
+                                                ui,
+                                                theme::pal(ui),
+                                                Some(Icon::Download),
+                                                "更新此包",
+                                                ActKind::Tonal,
                                                 "排进下载队列：下完接着把程序文件换掉，旧版进 .versions",
                                             )
                                             .clicked()
@@ -14613,38 +14878,56 @@ impl App {
                         let batch_running = self.batch_live();
                         let batch_paused = self.batch_paused_n();
                         if batch_paused > 0
-                            && ui
-                                .button(format!("全部继续（{batch_paused}）"))
-                                .on_hover_text("所有暂停中的更新一起接着下（断点续传）")
-                                .clicked()
+                            && act_button(
+                                ui,
+                                theme::pal(ui),
+                                Some(Icon::Play),
+                                &format!("全部继续（{batch_paused}）"),
+                                ActKind::Tonal,
+                                "所有暂停中的更新一起接着下（断点续传）",
+                            )
+                            .clicked()
                         {
                             resume_all2 = true;
                         }
                         if batch_running
-                            && ui
-                                .button("全部暂停")
-                                .on_hover_text("正在下的全部停在当前数据块，已下的部分保留")
-                                .clicked()
+                            && act_button(
+                                ui,
+                                theme::pal(ui),
+                                Some(Icon::Pause),
+                                "全部暂停",
+                                ActKind::Tonal,
+                                "正在下的全部停在当前数据块，已下的部分保留",
+                            )
+                            .clicked()
                         {
                             pause_all2 = true;
                         }
                         if (batch_running || batch_paused > 0)
-                            && ui
-                                .button("全部取消")
-                                .on_hover_text("放弃这一批的全部更新，清掉已下的分片（已替换的包不回滚）")
-                                .clicked()
+                            && act_button(
+                                ui,
+                                theme::pal(ui),
+                                Some(Icon::Close),
+                                "全部取消",
+                                ActKind::Link,
+                                "放弃这一批的全部更新，清掉已下的分片（已替换的包不回滚）",
+                            )
+                            .clicked()
                         {
                             cancel_all2 = true;
                         }
                         if !batch_running
                             && batch_paused == 0
-                            && ui
-                                .add_enabled(
-                                    n > 0 && !apply_running && !running,
-                                    egui::Button::new(format!("全部更新（{n}）")),
-                                )
-                                .on_hover_text("每一包各起一条更新任务，按「同时下载数量」并发")
-                                .clicked()
+                            && (n > 0 && !apply_running && !running)
+                            && act_button(
+                                ui,
+                                theme::pal(ui),
+                                Some(Icon::Download),
+                                &format!("全部更新（{n}）"),
+                                ActKind::Primary,
+                                "每一包各起一条更新任务，按「同时下载数量」并发",
+                            )
+                            .clicked()
                         {
                             apply_all = true;
                         }
@@ -14723,17 +15006,28 @@ impl App {
                             .hint_text("ghp_…（仅本机 DPAPI 加密保存，不回显）")
                             .desired_width(300.0)
                     });
-                    if ui
-                        .add_enabled(
-                            !self.token_input.trim().is_empty(),
-                            egui::Button::new("保存"),
+                    if (!self.token_input.trim().is_empty())
+                        && act_button(
+                            ui,
+                            theme::pal(ui),
+                            None,
+                            "保存",
+                            ActKind::Primary,
+                            "用 DPAPI 加密存到 data/credentials.bin",
                         )
                         .clicked()
                     {
                         save_token = true;
                     }
-                    if ui
-                        .add_enabled(has_token, egui::Button::new("清除"))
+                    if has_token
+                        && act_button(
+                            ui,
+                            theme::pal(ui),
+                            None,
+                            "清除",
+                            ActKind::Tonal,
+                            "删掉本机保存的凭据",
+                        )
                         .clicked()
                     {
                         clear_token = true;
@@ -15052,6 +15346,8 @@ fn plus_chip(ui: &mut egui::Ui, p: theme::Palette, tip: &str) -> egui::Response 
 /// 编辑器里「+ 浏览 exe / + 手填一行 / 扫描目录」原来是 `frame(false)` 纯文字，
 /// 字号 10.5 混在一堆灰说明里，根本看不出能点。给一层 `inner` 底 + 6 px 圆角，
 /// 热区固定不低于 22 px（随界面缩放），既保持"轻"又不至于点不中。
+/// 行内小按钮（「+ 浏览 exe」「+ 手填一行」「扫描目录」这类）：v1.74 起统一浅绿底 + 深绿字，
+/// 与普通按钮一个长相，不再用灰底小方块（那样和输入框的边框分不清谁是可点的）。
 fn link_chip(
     ui: &mut egui::Ui,
     p: theme::Palette,
@@ -15059,10 +15355,10 @@ fn link_chip(
     tip: &str,
 ) -> egui::Response {
     ui.add(
-        egui::Button::new(text)
-            .fill(p.inner)
-            .corner_radius(CornerRadius::same(6))
-            .min_size(egui::vec2(0.0, 22.0 * theme::scale())),
+        egui::Button::new(text.color(p.accent_dark))
+            .fill(p.accent_weak)
+            .corner_radius(CornerRadius::same(8))
+            .min_size(egui::vec2(0.0, 24.0 * theme::scale())),
     )
     .on_hover_text(tip)
 }
@@ -15318,13 +15614,24 @@ fn mix(a: Color32, b: Color32, t: f32) -> Color32 {
     )
 }
 
-/// 按钮层级
+/// 按钮层级（v1.74 起只有三档，且圆角统一 8 px）
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ActKind {
+    /// 重要按钮：品牌绿实底 + 白字（顶栏「软件库更新」、空态「新建软件包…」）
     Primary,
+    /// 普通按钮：浅绿底 + 深绿字（保存 / 取消 / 浏览 / 扫描 / 对比 …）
     Tonal,
-    Ghost,
-    Subtle,
+    /// 链接型按钮：无底淡绿字，悬停加深一档（「展开完整说明」、下载中心的行内动作）
+    Link,
+}
+
+/// 链接型按钮悬停时的字色：浅色主题往深绿压一档，深色主题往白提一档——都只是"略微加深"。
+fn link_hot(p: theme::Palette) -> Color32 {
+    if p.dark {
+        mix(p.accent, Color32::WHITE, 0.30)
+    } else {
+        p.accent_dark
+    }
 }
 
 /// 带图标的动作按钮：图标 + 文字一体绘制，按 `ActKind` 分视觉层级
@@ -15463,12 +15770,38 @@ fn act_button(
     kind: ActKind,
     tip: &str,
 ) -> egui::Response {
+    act_button_in(ui, p, icon, label, kind, tip, 0.0, 26.0 * theme::scale())
+}
+
+/// 固定尺寸版：弹窗底部那一排「取消 / 保存」要对齐成一样宽，用这个。
+fn act_button_sized(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    label: &str,
+    kind: ActKind,
+    tip: &str,
+    w: f32,
+    h: f32,
+) -> egui::Response {
+    act_button_in(ui, p, None, label, kind, tip, w, h)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn act_button_in(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    icon: Option<Icon>,
+    label: &str,
+    kind: ActKind,
+    tip: &str,
+    min_w: f32,
+    h: f32,
+) -> egui::Response {
     let s = theme::scale();
     let fg0 = match kind {
         ActKind::Primary => Color32::WHITE,
         ActKind::Tonal => p.accent_dark,
-        ActKind::Ghost => p.text2,
-        ActKind::Subtle => p.muted,
+        ActKind::Link => p.accent,
     };
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
@@ -15482,47 +15815,35 @@ fn act_button(
     } else {
         0.0
     };
-    let pad = if kind == ActKind::Subtle {
+    let pad = if kind == ActKind::Link {
         7.0 * s
     } else {
         11.0 * s
     };
     let (rect, resp) = ui.allocate_exact_size(
-        egui::vec2(galley.size().x + icon_w + pad * 2.0, 26.0 * s),
+        egui::vec2(
+            (galley.size().x + icon_w + pad * 2.0).max(min_w),
+            h.max(22.0 * s),
+        ),
         Sense::click(),
     );
     if ui.is_rect_visible(rect) {
         let (mut bg, mut fg, stroke) = match kind {
             ActKind::Primary => (p.accent, Color32::WHITE, Stroke::NONE),
             ActKind::Tonal => (p.accent_weak, p.accent_dark, Stroke::NONE),
-            ActKind::Ghost => (p.card, p.text2, Stroke::new(1.0, p.line)),
-            ActKind::Subtle => (Color32::TRANSPARENT, p.muted, Stroke::NONE),
+            ActKind::Link => (Color32::TRANSPARENT, p.accent, Stroke::NONE),
         };
         if resp.is_pointer_button_down_on() {
             match kind {
                 ActKind::Primary => bg = mix(p.accent_dark, Color32::BLACK, 0.12),
                 ActKind::Tonal => bg = mix(p.accent_weak, p.accent, 0.30),
-                ActKind::Ghost => {
-                    bg = p.hover;
-                    fg = p.text;
-                }
-                ActKind::Subtle => {
-                    bg = p.line;
-                    fg = p.text;
-                }
+                ActKind::Link => fg = link_hot(p),
             }
         } else if resp.hovered() {
             match kind {
                 ActKind::Primary => bg = p.accent_dark,
                 ActKind::Tonal => bg = mix(p.accent_weak, p.accent, 0.18),
-                ActKind::Ghost => {
-                    bg = p.hover;
-                    fg = p.text;
-                }
-                ActKind::Subtle => {
-                    bg = p.hover;
-                    fg = p.text2;
-                }
+                ActKind::Link => fg = link_hot(p),
             }
         }
         let radius = CornerRadius::same((8.0 * s) as u8);
@@ -15533,7 +15854,9 @@ fn act_button(
             ui.painter()
                 .rect_stroke(rect, radius, stroke, egui::StrokeKind::Inside);
         }
-        let mut x = rect.left() + pad;
+        // 内容整体居中（固定尺寸的按钮里字不会偏左）
+        let content_w = galley.size().x + icon_w;
+        let mut x = rect.left() + ((rect.width() - content_w) * 0.5).max(pad * 0.5);
         if let Some(ic) = icon {
             paint_glyph(
                 ui.painter(),
@@ -16947,22 +17270,31 @@ fn empty_state(ui: &mut egui::Ui, hint: EmptyHint, action: &mut Option<WallActio
         };
         let total = labels.len() as f32 * bw + (labels.len() as f32 - 1.0) * 8.0 * s;
         let mut x = rect.center().x - total * 0.5;
+        // v1.73：只有一个动作时它就是这个页面的主操作（分类为空 →「新建软件包…」），
+        // 多个动作并存时仍只让「拉取清单 / 清空搜索」当主按钮，保持层级。
+        let solo = labels.len() == 1;
         for (label, act) in labels {
             let r = Rect::from_min_size(egui::pos2(x, by), egui::vec2(bw, bh));
             let id = ui.scope_id().with(("empty_act", label));
             let resp = ui.interact(r, id, Sense::click());
             // v1.52：空库时"拉取清单"才是主推动作（一次把整库搬回来），
             // 新建单个包退成次级——空清单上最常见的意图是"恢复"，不是"加一个新的"。
-            let primary = matches!(act, WallAction::PullList | WallAction::ClearSearch);
+            let primary = matches!(act, WallAction::PullList | WallAction::ClearSearch)
+                || (solo && matches!(act, WallAction::NewPkg));
+            // v1.74：次级也走浅绿底 + 深绿字（与普通按钮同一套），白底灰字不再出现
             ui.painter().rect_filled(
                 r,
                 8.0,
                 if resp.hovered() {
-                    if primary { p.accent_dark } else { p.hover }
+                    if primary {
+                        p.accent_dark
+                    } else {
+                        mix(p.accent_weak, p.accent, 0.18)
+                    }
                 } else if primary {
                     p.accent
                 } else {
-                    p.inner
+                    p.accent_weak
                 },
             );
             ui.painter().text(
@@ -16970,7 +17302,11 @@ fn empty_state(ui: &mut egui::Ui, hint: EmptyHint, action: &mut Option<WallActio
                 Align2::CENTER_CENTER,
                 label,
                 FontId::proportional(theme::fs(11.5)),
-                if primary { Color32::WHITE } else { p.text },
+                if primary {
+                    Color32::WHITE
+                } else {
+                    p.accent_dark
+                },
             );
             if resp.clicked() {
                 *action = Some(act);
@@ -18198,6 +18534,15 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_msg_names_the_repo() {
+        // v1.76：日志里连刷几条"后台任务意外结束"时，必须能看出是哪个包
+        let m = App::disconnected_msg("ray-lea/argus");
+        assert!(m.contains("ray-lea/argus"), "要带仓库地址：{m}");
+        assert!(m.contains("没有回传结果"), "要说清是什么情况：{m}");
+        assert!(m.contains("data/logs"), "要指向日志：{m}");
+    }
+
+    #[test]
     fn autoclose_step_fires_only_on_finish_edge() {
         // 有活干：记下有活，先不关
         assert_eq!(autoclose_step(0, 3, false, true), (3, false));
@@ -18212,6 +18557,46 @@ mod tests {
         // 暂停着不算干完：窗口要留着让人点「继续」
         assert_eq!(autoclose_step(2, 0, true, true), (1, false));
         assert_eq!(autoclose_step(0, 0, true, true), (1, false));
+    }
+
+    /// v1.75：检查阶段核对资产用的规则，口径必须与 `install.rs` 分组建任务时一致
+    #[test]
+    fn pkg_asset_rules_follow_bundle_and_github_sources() {
+        let mut p = Package::default();
+        p.extra.insert(
+            "package_source".into(),
+            serde_json::json!({"repo": "a/b", "asset_include": "*-setup.exe"}),
+        );
+        let mut prog = crate::model::Program {
+            exe: "x.exe".into(),
+            ..Default::default()
+        };
+        prog.extra.insert(
+            "source".into(),
+            serde_json::json!({"type": "github", "repo": "c/d", "asset_exclude": ["*.apk"]}),
+        );
+        p.programs.push(prog);
+        // 没有 bundle 程序 → 包级来源不参与（与更新时"只给 bundle 程序分组"一致）
+        let rules = pkg_asset_rules(&p);
+        assert_eq!(rules.len(), 1);
+        assert_eq!(rules[0].0, "c/d");
+        assert_eq!(rules[0].1, "*", "空 asset_include 应当成 *");
+        assert_eq!(rules[0].2, vec!["*.apk".to_string()]);
+        // 加一个 bundle 程序 → 包级规则进来
+        let mut b = crate::model::Program {
+            exe: "y.exe".into(),
+            ..Default::default()
+        };
+        b.extra
+            .insert("source".into(), serde_json::json!({"type": "bundle"}));
+        p.programs.push(b);
+        let rules = pkg_asset_rules(&p);
+        assert_eq!(rules.len(), 2);
+        assert!(
+            rules
+                .iter()
+                .any(|r| r.0 == "a/b" && r.1 == "*-setup.exe" && r.2.is_empty())
+        );
     }
 
     #[test]

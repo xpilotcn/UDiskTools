@@ -1970,6 +1970,7 @@ fn run_check_lib(root: &std::path::Path, json_out: bool) -> i32 {
     let mut up = 0usize;
     let mut failed = 0usize;
     let mut skipped = 0usize;
+    let mut noasset = 0usize;
     let mut out: Vec<serde_json::Value> = Vec::new();
     let t0 = std::time::Instant::now();
 
@@ -2008,21 +2009,33 @@ fn run_check_lib(root: &std::path::Path, json_out: bool) -> i32 {
             Some((v, r)) => {
                 ok += 1;
                 let newer = !pkg.version.is_empty() && model::cmp_version(&v, &pkg.version).is_gt();
-                if newer {
-                    up += 1;
-                }
+                // v1.75：与界面同一套判据——有新版还要确认这版真有能装的 Windows 资产
+                let rules = app::pkg_asset_rules(pkg);
+                let check = if newer {
+                    app::verify_assets(&r, &v, &rules, token.as_deref())
+                } else {
+                    Ok(true)
+                };
+                let (state, note) = match &check {
+                    Ok(true) if newer => {
+                        up += 1;
+                        ("ok", "  有新版")
+                    }
+                    Ok(false) => {
+                        up += 1;
+                        noasset += 1;
+                        ("noasset", "  上游这版没有 Windows 资产")
+                    }
+                    Ok(_) => ("ok", "  最新"),
+                    Err(_) => ("ok", "  有新版（资产未核对）"),
+                };
                 println!(
                     "  ✓  {:<26} {:<10} → {:<12} {:<4} {}{}",
-                    pkg.name,
-                    pkg.version,
-                    v,
-                    chan,
-                    r,
-                    if newer { "  有新版" } else { "  最新" }
+                    pkg.name, pkg.version, v, chan, r, note
                 );
                 out.push(serde_json::json!({
                     "name": pkg.name, "local": pkg.version, "remote": v,
-                    "repo": r, "channel": chan, "newer": newer, "state": "ok"
+                    "repo": r, "channel": chan, "newer": newer, "state": state
                 }));
             }
             None => {
@@ -2040,7 +2053,7 @@ fn run_check_lib(root: &std::path::Path, json_out: bool) -> i32 {
 
     let secs = t0.elapsed().as_secs_f32();
     println!(
-        "\n汇总：{ok} 个查到（{up} 个有新版）/ {failed} 个失败 / {skipped} 个无上游来源，耗时 {secs:.1}s"
+        "\n汇总：{ok} 个查到（{up} 个有新版，其中 {noasset} 个上游这版没 Windows 包）/ {failed} 个失败 / {skipped} 个无上游来源，耗时 {secs:.1}s"
     );
     if json_out {
         match serde_json::to_string_pretty(&out) {
