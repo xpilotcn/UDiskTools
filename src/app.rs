@@ -7458,7 +7458,7 @@ impl App {
                     Err(e) => errors.push(format!("{name}：{e}")),
                 }
                 continue;
-            } else if is_exe(&path) {
+            } else if is_launchable(&path) {
                 let name = path
                     .file_stem()
                     .map(|s| s.to_string_lossy().to_string())
@@ -7466,7 +7466,7 @@ impl App {
                 (name, vec![path])
             } else {
                 skipped.push(format!(
-                    "{}（不是 exe 或文件夹）",
+                    "{}（不是 exe / msi 或文件夹）",
                     path.file_name()
                         .map(|s| s.to_string_lossy().to_string())
                         .unwrap_or_default()
@@ -10348,11 +10348,8 @@ impl App {
                         self.editor = Some(ed);
                         return;
                     }
-                    let is_exe = path
-                        .extension()
-                        .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
-                    if !is_exe {
-                        ed.err = "只接受 .exe 文件".to_string();
+                    if !is_launchable(&path) {
+                        ed.err = "只接受 .exe / .msi 文件".to_string();
                         self.editor = Some(ed);
                         return;
                     }
@@ -17398,10 +17395,7 @@ fn scan_exes(dir: &std::path::Path, depth: usize) -> Vec<String> {
                     out.push(format!("{name}/{sub}"));
                 }
             }
-        } else if path
-            .extension()
-            .is_some_and(|x| x.eq_ignore_ascii_case("exe"))
-        {
+        } else if is_launchable(&path) {
             out.push(name);
         }
     }
@@ -18751,9 +18745,11 @@ fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-fn is_exe(p: &std::path::Path) -> bool {
-    p.extension()
-        .map(|e| e.eq_ignore_ascii_case("exe"))
+/// 能不能当"程序"登记：`.exe` 可执行、`.msi` 安装包 —— 两者双击都能起来，
+/// 判断口径统一交给 `unpack::is_single_file_payload`，别再各写一份后缀表。
+fn is_launchable(p: &std::path::Path) -> bool {
+    p.file_name()
+        .map(|n| crate::unpack::is_single_file_payload(&n.to_string_lossy()))
         .unwrap_or(false)
 }
 
@@ -18952,6 +18948,31 @@ mod tests {
         // 全选
         let all = egui::text::CCursorRange::select_all_str(text);
         assert_eq!(sel_bytes(text, &all), (Some((0, text.len())), 0));
+    }
+
+    #[test]
+    fn scan_exes_counts_msi_as_program() {
+        // v1.83：msi 和 exe 一样"双击就能装"，目录里只有一个 msi 也得能登记成程序
+        let base = std::env::temp_dir().join(format!("udt-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("bin")).unwrap();
+        std::fs::write(base.join("app.exe"), b"x").unwrap();
+        std::fs::write(base.join("setup.msi"), b"y").unwrap();
+        std::fs::write(base.join("readme.txt"), b"z").unwrap();
+        std::fs::write(base.join("bin").join("tool.msi"), b"w").unwrap();
+        assert_eq!(
+            scan_exes(&base, 0),
+            vec![
+                "app.exe".to_string(),
+                "bin/tool.msi".to_string(),
+                "setup.msi".to_string()
+            ]
+        );
+        // 单文件判据与扫描同源：msi 认，zip 不认
+        assert!(is_launchable(std::path::Path::new(r"C:\x\a.msi")));
+        assert!(is_launchable(std::path::Path::new(r"C:\x\a.EXE")));
+        assert!(!is_launchable(std::path::Path::new(r"C:\x\a.zip")));
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
