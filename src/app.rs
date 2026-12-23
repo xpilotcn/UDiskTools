@@ -462,8 +462,6 @@ pub struct App {
     editor: Option<Editor>,
     /// FR-05.21 右侧详情抽屉
     detail: Option<Detail>,
-    /// 用户手动关掉详情后，本次会话内点击卡片不再自动弹出
-    detail_closed: bool,
     /// 详情抽屉宽度（拖动后记住，落 settings.extra）
     detail_width: f32,
     /// v1.38：点了「收起说明」后，下一帧把详情滚回顶部（说明开头就在那附近）
@@ -1135,7 +1133,6 @@ impl App {
             cat_edit: None,
             editor: None,
             detail: None,
-            detail_closed: false,
             detail_width: detail_w,
             doc_scroll_top: false,
             dpi_override: args.dpi,
@@ -9312,10 +9309,10 @@ impl App {
         match action {
             Some(WallAction::Select(pos)) => {
                 self.sel = Some(pos);
-                // FR-05.21：选中即看说明（用户主动关掉后不再自动弹，避免挡手）
-                if !self.detail_closed
-                    && let Some(&idx) = self.visible.get(pos)
-                {
+                // v1.72：单击是明确动作，一律打开详情。
+                // 以前这里受 `detail_closed` 拦着——手动关过一次之后，再单击列表里
+                // 任何软件都打不开，只能去双击或换一项，纯属挖坑。
+                if let Some(&idx) = self.visible.get(pos) {
                     self.open_detail(idx);
                 }
             }
@@ -9341,7 +9338,6 @@ impl App {
             }
             Some(WallAction::Detail(pos)) => {
                 if let Some(&idx) = self.visible.get(pos) {
-                    self.detail_closed = false;
                     self.open_detail(idx);
                 }
             }
@@ -10830,7 +10826,6 @@ impl App {
             vars: Vars::Idle,
             vars_t0: None,
         });
-        self.detail_closed = false;
         // v1.43：顺手把 ★ 拉起来（有缓存就立刻显示，没有就先画「★ …」）
         self.start_stars();
     }
@@ -11923,7 +11918,7 @@ impl App {
                     .color(p.text),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if close_x(ui, p, "关闭详情（本次会话不再自动弹出）").clicked() {
+                if close_x(ui, p, "关闭详情（Esc）").clicked() {
                     close = true;
                 }
             });
@@ -12602,7 +12597,6 @@ impl App {
         // ---- 动作（渲染完成后再动 self，避免借用冲突）
         if close {
             self.detail = None;
-            self.detail_closed = true;
             let w = self.detail_width;
             self.prefs
                 .extra
@@ -14155,7 +14149,6 @@ impl App {
                 self.show_lib = false;
             } else if self.detail.is_some() {
                 self.detail = None;
-                self.detail_closed = true;
             }
             ctx.request_repaint();
         }
