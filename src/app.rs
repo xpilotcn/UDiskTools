@@ -8297,7 +8297,9 @@ impl App {
                 if ui
                     .add_enabled(
                         !scanning,
-                        theme::primary(label, p).min_size(egui::vec2(0.0, 28.0)),
+                        theme::primary(label, p)
+                            // v1.77：与右侧图标按钮同高，整排按钮落在同一条水平线上
+                            .min_size(egui::vec2(0.0, theme::hit(theme::HIT_ICON))),
                     )
                     .on_hover_text(
                         "检查每个软件在 GitHub 上的官方最新版；没有 GitHub 来源的包不检查",
@@ -15218,19 +15220,23 @@ fn glyph_button_tinted(
             ));
         }
         Glyph::Settings => {
-            // 滑块风格：两条槽 + 两个把手（比齿轮更好画、缩放也稳）
-            let xs = ctr.x - r * 0.78;
-            let xe = ctr.x + r * 0.78;
-            for (dy, knob) in [(-0.42f32, 0.30f32), (0.42, -0.34)] {
-                let y = ctr.y + r * dy;
+            // v1.77：换成齿轮。原来那套"两条槽 + 两个把手"（tune 风格）在 32 px 热区里
+            // 只剩两个圈加两根短线，既不像齿轮也不像滑块，用户反馈"很难看、不好理解"。
+            // 齿轮是这个动作最通用的符号：粗环 + 8 颗短粗齿 + 中心轴孔，缩放后依然认得。
+            // 与旁边的太阳刻意拉开差别——太阳是细环配 8 根有间隙的长射线，
+            // 齿轮的齿直接长在环上、环更粗、中间多一个孔。
+            let ro = r * 0.56;
+            let d_ring = Stroke::new(1.9 * z, c);
+            painter.circle_stroke(ctr, ro, d_ring);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let d = egui::vec2(a.cos(), a.sin());
                 painter.line_segment(
-                    [egui::pos2(xs, y), egui::pos2(xe, y)],
-                    Stroke::new(1.5 * z, c),
+                    [ctr + d * ro * 0.92, ctr + d * r * 0.99],
+                    Stroke::new(2.4 * z, c),
                 );
-                let kx = ctr.x + r * knob;
-                painter.circle_filled(egui::pos2(kx, y), 2.9 * z, bg);
-                painter.circle_stroke(egui::pos2(kx, y), 2.9 * z, Stroke::new(1.5 * z, c));
             }
+            painter.circle_stroke(ctr, r * 0.22, Stroke::new(1.5 * z, c));
         }
         Glyph::Plus => {
             painter.line_segment(
@@ -16168,7 +16174,11 @@ fn download_button(
     tip: &str,
 ) -> egui::Response {
     let s = theme::scale();
-    let (rect, resp) = ui.allocate_exact_size(egui::vec2(30.0 * s, 26.0 * s), Sense::click());
+    // v1.77：热区与旁边几个图标按钮同为 `HIT_ICON`（32×32）——原来是 30×26，
+    // 比同行矮 6 px，`right_to_left + Align::Center` 只在放置时按当行高居中，
+    // 行高后来被 32 高的图标撑大，先放的它就一直偏上，看着跟别的按钮不在一条线上。
+    let side = theme::hit(theme::HIT_ICON);
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(side, side), Sense::click());
     if ui.is_rect_visible(rect) {
         let live = active > 0;
         let bg = if resp.hovered() {
@@ -16193,17 +16203,20 @@ fn download_button(
         } else {
             p.text2
         };
+        // v1.77：图标在热区里垂直居中（原来固定上移 1.2 px，是为了给底部进度条让位，
+        // 但没任务时进度条并不画，白挪一格，跟旁边几个图标对不齐）；这里的 1.0 px
+        // 只是抵消 `Icon::Download` 形状本身偏下的视觉重心。
         paint_glyph(
             ui.painter(),
-            egui::pos2(rect.center().x, rect.center().y - 1.2 * s),
-            6.4 * s,
+            egui::pos2(rect.center().x, rect.center().y - 1.0 * s),
+            6.6 * s,
             Icon::Download,
             c,
         );
         if live {
             let track = Rect::from_min_max(
-                egui::pos2(rect.left() + 6.0 * s, rect.bottom() - 3.8 * s),
-                egui::pos2(rect.right() - 6.0 * s, rect.bottom() - 2.4 * s),
+                egui::pos2(rect.left() + 7.0 * s, rect.bottom() - 4.2 * s),
+                egui::pos2(rect.right() - 7.0 * s, rect.bottom() - 2.8 * s),
             );
             ui.painter().rect_filled(track, 1.0, p.line);
             if frac > 0.0 {
