@@ -273,6 +273,45 @@ pub fn fetch_readme_auto(root: &Path, repo: &str) -> Result<(String, String), St
     Err(format!("{repo} 既没有 README，也没填仓库简介"))
 }
 
+/// v1.83：只取仓库简介（`GET /repos/{repo}` 的 `description`）。
+///
+/// 给「更新完一个包顺手刷新它的简介」用：更新链路本来就在跟这个仓库打交道，
+/// 多一次轻请求换简介常新（上游改了 tagline，卡片跟着变）。
+/// 一切失败都返回 `None`——简介是锦上添花，不能因为它让更新报错、也不能把
+/// 用户写在清单里的简介抹成空串（上游没填 description 时保持原样）。
+pub fn repo_description(root: &Path, repo: &str) -> Option<String> {
+    let repo = repo.trim().trim_matches('/');
+    if repo.split('/').count() != 2 {
+        return None;
+    }
+    let token = crate::cred::load_token(root);
+    let auth = token.map(|t| format!("Bearer {t}"));
+    let mut headers: Vec<(&str, &str)> = vec![
+        ("Accept", "application/vnd.github+json"),
+        ("X-GitHub-Api-Version", "2022-11-28"),
+    ];
+    if let Some(a) = &auth {
+        headers.push(("Authorization", a.as_str()));
+    }
+    // 超时压到 8 s：这一步在更新收尾之后跑，慢网不该让任务卡片多挂十几秒
+    let r = net::get(
+        &format!("https://api.github.com/repos/{repo}"),
+        &headers,
+        8_000,
+    )
+    .ok()?;
+    if r.status != 200 {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(&r.body).ok()?;
+    let d = v.get("description").and_then(|d| d.as_str())?.trim();
+    if d.is_empty() {
+        None
+    } else {
+        Some(d.to_string())
+    }
+}
+
 /// 读取缓存：只有缓存记录里的源地址与当前一致、且内容通过结构校验才算数。
 /// 否则会把"别的源"或"上次误写入的垃圾"当成这个源的结果（两种都实测踩到过）。
 fn load_cache(root: &Path, url: &str) -> Option<Catalog> {
@@ -808,7 +847,27 @@ fn write_cache(root: &Path, body: &[u8], meta: &Meta) -> Result<(), String> {
 mod tests {
     use super::{
         clip_doc, merge_catalogs, parse_catalog, pick_readme, raw_fallback, read_local_source,
+        repo_description,
     };
+
+    /// v1.83：不像 `owner/repo` 的字符串必须当场判 None，一个请求都不许发
+    /// （更新收尾时要调它，不能因为清单里脏数据去撞 GitHub 限流）
+    #[test]
+    fn repo_description_rejects_malformed_repo() {
+        let root = std::path::Path::new(".");
+        assert!(repo_description(root, "").is_none());
+        assert!(repo_description(root, "只一个词").is_none());
+        assert!(repo_description(root, "a/b/c").is_none());
+    }
+
+    /// v1.83：真联网验一次解析路径（默认忽略，`cargo test -- --ignored` 才跑）
+    #[test]
+    #[ignore]
+    fn repo_description_reads_github_live() {
+        let root = std::path::Path::new(".");
+        let d = repo_description(root, "rustdesk/rustdesk");
+        assert!(d.as_deref().is_some_and(|s| !s.trim().is_empty()), "{d:?}");
+    }
 
     /// 最小合法源：1 分类 + 1 包 + 1 程序；`upstream` 用来插/不插包级来源
     fn body(upstream: &str, src_type: &str) -> Vec<u8> {

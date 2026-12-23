@@ -791,6 +791,7 @@ struct LibScan {
 }
 
 /// 一条"可以升级"的记录
+#[derive(Clone)]
 struct LibRow {
     pkg_id: String,
     name: String,
@@ -863,6 +864,38 @@ pub(crate) fn pkg_asset_rules(pkg: &crate::model::Package) -> Vec<AssetRule> {
         }
     }
     out
+}
+
+/// v1.83：更新完一个包，顺手把它的简介刷成上游的。
+///
+/// 只覆盖「有 GitHub 仓库」的包——更新链路本来就在跟这个仓库打交道，多一次
+/// `/repos/{repo}` 就能让卡片简介跟着上游改。返回 `true` 表示简介真的变了
+/// （调用方据此写进日志/状态栏，不改变则不吭声）。
+/// 失败、限流、上游简介为空一律返回 `false`，本地简介保持原样。
+fn sync_desc_after_update(
+    root: &std::path::Path,
+    cat: &mut crate::model::Catalog,
+    pkg_id: &str,
+) -> bool {
+    let Some(idx) = cat.packages.iter().position(|p| p.id == pkg_id) else {
+        return false;
+    };
+    // 仓库取"这个包第一条资产规则"的 repo：bundle 走包级、github 程序走程序级，
+    // 与「软件库更新」判定用的是同一份口径
+    let Some(repo) = pkg_asset_rules(&cat.packages[idx])
+        .first()
+        .map(|r| r.0.clone())
+    else {
+        return false;
+    };
+    let Some(desc) = crate::source::repo_description(root, &repo) else {
+        return false;
+    };
+    if cat.packages[idx].description.trim() == desc {
+        return false;
+    }
+    cat.packages[idx].description = desc;
+    true
 }
 
 /// v1.75：核对"这个 tag 真的有能装的 Windows 资产"，避免面板里给出必失败的「更新」按钮。
@@ -2426,11 +2459,10 @@ impl App {
         }
     }
 
-    /// v1.83：右键菜单「检测更新」——语义只覆盖当前这一个包。
+    /// v1.83：右键菜单「检测更新」——只检查当前这一个包，复用「软件库更新」同一套面板与下载队列。
     ///
-    /// * 已有本轮比对结果：直接按结果判断；有更新就只把这一个包排进更新队列。
-    /// * 还没有结果（或上一轮失败）：记下待检查的包 id，复用全局检查链路拉一次源；
-    ///   结果回来后在 `poll_update` 里只对这一个包动手，不触发全部包更新。
+    /// * 先打开软件库更新面板；若上一轮还在跑，直接拦截，避免多包混进队列。
+    /// * 只把选定包送进软件库检查链路，面板只列这一个包的结论；有新版就只把它排进更新队列。
     fn check_one_update(&mut self, ctx: &egui::Context, idx: usize) {
         if self.readonly {
             self.status = "只读模式：不能更新软件包".to_string();
@@ -2449,35 +2481,91 @@ impl App {
             self.status = format!("「{name}」已经在更新队列里了");
             return;
         }
-        // 先把比对结果摘出来，避免借 self.upd 不可变引用时又借 &mut self
-        let plan = match &self.upd {
-            UpdState::Done { plan, .. } => Some(plan.clone()),
-            _ => None,
-        };
-        match plan {
-            Some(plan) => self.apply_one_check(ctx, &id, &name, &plan),
-            // 还没拉过源 / 正在拉 / 上次失败：记下目标，走全局检查链路
-            None => {
-                self.pending_check = Some(id);
-                self.start_update_check(ctx);
-            }
-        }
-    }
-
-    /// 按本轮比对结果处理这一个包：有更新就只更新它，否则把结论写进状态栏。
-    fn apply_one_check(&mut self, ctx: &egui::Context, id: &str, name: &str, plan: &Plan) {
-        let Some(change) = plan.changes.iter().find(|c| c.id == id).cloned() else {
-            self.status = format!("「{name}」没有可检测的上游来源（孤本 / 手工导入）");
+        if self.lib.as_ref().is_some_and(|l| l.done < l.total) {
+            self.status = "软件库更新：上一轮还在检查，请等它完成".to_string();
             return;
-        };
-        self.apply_one_change(ctx, id, &change);
+        }
+        self.show_lib = true;
+        let token = crate::cred::load_token(&self.root);
+        let repos = Self::pkg_repos(pkg);
+        let rules = pkg_asset_rules(pkg);
+        if repos.is_empty() {
+            self.lib = Some(LibScan {
+                rx: std::sync::mpsc::channel().1,
+                total: 1,
+                done: 1,
+                rows: Vec::new(),
+                skipped: vec![name.clone()],
+                noasset: Vec::new(),
+                failed: Vec::new(),
+                t0: Instant::now(),
+                reported: true,
+            });
+            self.status = format!("「{name}」没有可检测的上游来源（孤本 / 手工导入）");
+            ctx.request_repaint();
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let task = (id.clone(), name.clone(), pkg.version.clone(), repos, rules);
+        let value = tx.clone();
+        let thread_ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let (pkg_id, name, cur, repos, rules) = task;
+            let mut best: Option<(String, String)> = None;
+            let mut err: Option<String> = None;
+            for r in &repos {
+                match crate::fetch::latest_tag_any(r, token.as_deref(), 20_000) {
+                    Ok((v, _)) => {
+                        let better = match &best {
+                            Some((bv, _)) => cmp_version(&v, bv) == std::cmp::Ordering::Greater,
+                            None => true,
+                        };
+                        if better {
+                            best = Some((v, r.clone()));
+                        }
+                    }
+                    Err(e) => err = Some(e),
+                }
+            }
+            let out = match best {
+                Some((v, r)) => {
+                    if !cur.is_empty() && cmp_version(&v, &cur) == std::cmp::Ordering::Greater {
+                        match verify_assets(&r, &v, &rules, token.as_deref()) {
+                            Ok(true) => LibRes::Newer { to: v, repo: r },
+                            Ok(false) => LibRes::NoAsset { to: v, repo: r },
+                            Err(_) => LibRes::Newer { to: v, repo: r },
+                        }
+                    } else {
+                        LibRes::Latest
+                    }
+                }
+                None => LibRes::Failed(err.unwrap_or_else(|| "上游没有可用 release".to_string())),
+            };
+            let _ = value.send((pkg_id, name, out));
+            thread_ctx.request_repaint();
+        });
+        drop(tx);
+        self.lib = Some(LibScan {
+            rx,
+            total: 1,
+            done: 0,
+            rows: Vec::new(),
+            skipped: Vec::new(),
+            noasset: Vec::new(),
+            failed: Vec::new(),
+            t0: Instant::now(),
+            reported: false,
+        });
+        self.pending_check = Some(id);
+        self.status = format!("软件库更新：正在检查「{name}」的上游版本…");
+        ctx.request_repaint();
     }
 
     fn apply_one_change(&mut self, ctx: &egui::Context, id: &str, change: &updater::PkgChange) {
         match one_check_outcome(change) {
             Some(status) => self.status = status,
             None => {
-                // 与更新面板同一条队列路径：单包任务，带字节进度 / 暂停 / 取消
+                // 与软件库更新面板同一条队列路径：单包任务，带字节进度 / 暂停 / 取消
                 self.queue_update(id.to_string(), change.remote_version.clone(), ctx);
             }
         }
@@ -2487,7 +2575,7 @@ impl App {
 /// v1.83：单包检查结论。
 ///
 /// 返回 `None` = 有更新、需要动手；返回 `Some(文案)` = 无需更新，文案直接进状态栏。
-/// 抽成纯函数方便单测，消息口径与更新面板保持一致。
+/// 抽成纯函数方便单测，消息口径与软件库更新面板保持一致。
 fn one_check_outcome(change: &updater::PkgChange) -> Option<String> {
     match change.kind {
         updater::Kind::Update => None,
@@ -3571,7 +3659,14 @@ impl App {
                 &mut rep,
             );
             let out = match r {
-                Ok(o) => Ok((o, cat)),
+                Ok(o) => {
+                    // v1.83：装完顺手把简介刷成上游的——更新一个包，卡片简介跟着新，
+                    // 不用等下一次整包同步。失败静默，不影响这次更新的结论。
+                    if sync_desc_after_update(&root, &mut cat, &pkg_w) {
+                        crate::log::info(format!("更新后简介已同步：{pkg_w}"));
+                    }
+                    Ok((o, cat))
+                }
                 Err(e) => {
                     if e == crate::fetch::PAUSED {
                         live_w.set_phase(ghimport::Phase::Paused);
@@ -3673,7 +3768,14 @@ impl App {
                 &mut rep,
             );
             let out = match r {
-                Ok(o) => Ok((o, cat)),
+                Ok(o) => {
+                    // v1.83：装完顺手把简介刷成上游的——更新一个包，卡片简介跟着新，
+                    // 不用等下一次整包同步。失败静默，不影响这次更新的结论。
+                    if sync_desc_after_update(&root, &mut cat, &pkg_w) {
+                        crate::log::info(format!("更新后简介已同步：{pkg_w}"));
+                    }
+                    Ok((o, cat))
+                }
                 Err(e) => {
                     if e == crate::fetch::PAUSED {
                         live_w.set_phase(ghimport::Phase::Paused);
@@ -4402,6 +4504,20 @@ impl App {
         }
         if closed && lib.done >= lib.total && !lib.reported {
             lib.reported = true;
+            // v1.83：右键单包检测更新拿到新版后，只把这一个包接进软件库更新队列
+            if let Some(id) = self.pending_check.take() {
+                let row = lib.rows.iter().find(|r| r.pkg_id == id).cloned();
+                if let Some(row) = row {
+                    self.status = format!("软件库更新：「{}」有新版本 v{}", row.name, row.to);
+                    crate::log::info(format!(
+                        "单包检测更新可升级：{} {} → {}",
+                        row.name, row.cur, row.to
+                    ));
+                    self.queue_update(row.pkg_id, row.to, ctx);
+                    return;
+                }
+            }
+            self.pending_check = None;
             lib.rows.sort_by(|a, b| a.name.cmp(&b.name));
             lib.noasset.sort_by(|a, b| a.0.cmp(&b.0));
             let n = lib.rows.len();
@@ -7062,6 +7178,84 @@ impl App {
         self.status = w.unwrap_or_else(|| "已重新加载清单与硬件信息".to_string());
     }
 
+    /// v1.83：顶栏「刷新」——按用户对"刷新"的预期真正重扫一遍。
+    ///
+    /// v1.82 以前这里只做 `Catalog::load` + `rebuild`：只要没有人从外部改过
+    /// `catalog.json`，界面上一个像素都不会变，那句"已重新加载"又是 11 px 的灰字，
+    /// 用户点完只能得出"按钮坏了"（用户报的就是这个）。
+    /// 现在三件事一起做：① 以磁盘清单为准重读（含设置、硬件、磁盘容量）；
+    /// ② 逐包重算磁盘上的真实占用，变了就写回并重建界面；
+    /// ③ 把结果说清楚——状态栏 + toast，不再靠一行小字传递"我干了活"。
+    fn refresh_from_disk(&mut self) {
+        // ① 清单、设置、硬件信息、磁盘容量全部重读
+        self.reload();
+
+        // ② 逐包核对磁盘：体积变了就更新，目录没了就记一笔
+        let (resized, missing) = rescan_pkg_sizes(&mut self.catalog.packages, &self.root);
+        if resized > 0
+            && !self.readonly
+            && self.shot.is_none()
+            && let Err(e) = self.catalog.save(&self.root)
+        {
+            crate::log::warn(format!("刷新后回写清单失败：{e}"));
+        }
+        // 图标按 exe 路径缓存：文件被换过（或整个目录刚补回来）时要重取
+        self.icons.clear();
+        self.rebuild();
+
+        // ③ 说清楚刷到了什么
+        let (n, c) = (self.catalog.packages.len(), self.catalog.categories.len());
+        let mut msg = format!("已刷新：{n} 个包 / {c} 个分类");
+        if resized > 0 {
+            msg.push_str(&format!("，{resized} 个体积有变化"));
+        }
+        if missing > 0 {
+            msg.push_str(&format!("，{missing} 个目录不见了"));
+        }
+        self.status = msg.clone();
+        self.toast = Some((msg, Instant::now()));
+        crate::log::info("手动刷新完成");
+    }
+
+    /// v1.83：窗口底部居中的反馈条，3 秒后自动消失。
+    ///
+    /// 以前 `toast` 只在详情抽屉里画——顶栏的「刷新」「切换深浅色」这类动作
+    /// 窗口里没有任何落点，只能改一行 11 px 的灰字，用户点完会以为按钮坏了。
+    /// 抽屉开着时不重复画：那种场景抽屉里已经有就地提示。
+    fn draw_toast(&mut self, ctx: &egui::Context) {
+        if self.detail.is_some() {
+            return;
+        }
+        let Some((msg, at)) = self.toast.clone() else {
+            return;
+        };
+        let left = 3.0 - at.elapsed().as_secs_f32();
+        if left <= 0.0 {
+            self.toast = None;
+            return;
+        }
+        egui::Area::new(egui::Id::unique("toast_feedback"))
+            .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -42.0))
+            .order(egui::Order::Foreground)
+            .interactable(false)
+            .show(ctx, |ui| {
+                let p = theme::pal(ui);
+                egui::Frame::new()
+                    .fill(p.card)
+                    .stroke(egui::Stroke::new(1.0, p.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(msg)
+                                .size(theme::fs(12.0))
+                                .color(p.accent_dark),
+                        );
+                    });
+            });
+        ctx.request_repaint_after(Duration::from_millis(120));
+    }
+
     /// 盘容量低频刷新：30 秒或换过数据目录才重查，避免每帧调 API
     fn refresh_disk(&mut self) {
         let stale = self
@@ -7076,15 +7270,7 @@ impl App {
 
     /// 包内不存在 dir 时按 apps/<包 id> 兜底；引用模式直接返回被引用的外部目录
     fn pkg_dir(&self, idx: usize) -> PathBuf {
-        let pkg = &self.catalog.packages[idx];
-        if let Some(p) = pkg.ref_path() {
-            return p;
-        }
-        if pkg.dir.is_empty() {
-            self.root.join("apps").join(&pkg.id)
-        } else {
-            self.root.join(&pkg.dir)
-        }
+        pkg_dir_of(&self.root, &self.catalog.packages[idx])
     }
 
     /// 卡片代表程序（default 优先）的可执行文件路径
@@ -8301,6 +8487,9 @@ impl eframe::App for App {
         // v1.37：一个下载中心收拢导入 / 其他版本 / 更新三类任务
         self.dl_center(ui.ctx());
 
+        // v1.83：全局反馈条（顶栏「刷新」这类没有落点的动作靠它说话）
+        self.draw_toast(ui.ctx());
+
         // --shot：第 N 帧（图标与布局都已就绪）请求截图，回调里落盘并退出
         //
         // v1.36：`--show-doc` 要等一趟网络。说明拉到之后画面就静止了，egui 不再重绘、
@@ -8468,7 +8657,14 @@ impl App {
                 if glyph_button(ui, p, Glyph::Settings, "打开配置").clicked() {
                     self.show_settings = true;
                 }
-                if glyph_button(ui, p, Glyph::Refresh, "重新读取本地清单").clicked() {
+                if glyph_button(
+                    ui,
+                    p,
+                    Glyph::Refresh,
+                    "重新扫描本地文件：清单、包体积、磁盘容量",
+                )
+                .clicked()
+                {
                     reload = true;
                 }
                 // v1.49：原来这里还有个「两盘对比」图标（低频率，和刷新/设置挤一排），
@@ -8589,7 +8785,7 @@ impl App {
             self.start_lib_scan(ui.ctx());
         }
         if reload {
-            self.reload();
+            self.refresh_from_disk();
         }
     }
 
@@ -18171,6 +18367,53 @@ fn pkg_size(p: &Package) -> u64 {
         .unwrap_or(0)
 }
 
+/// 一个包的落地目录：引用模式用外部路径，否则 `apps/<id>` 兜底 / `dir` 优先。
+///
+/// v1.83：从 `App::pkg_dir` 抽出来的自由函数——「刷新」要在没有 `&self` 的地方
+/// 重扫全部包（见 `rescan_pkg_sizes`），两边必须是同一份路径口径。
+fn pkg_dir_of(root: &std::path::Path, pkg: &Package) -> PathBuf {
+    if let Some(p) = pkg.ref_path() {
+        return p;
+    }
+    if pkg.dir.is_empty() {
+        root.join("apps").join(&pkg.id)
+    } else {
+        root.join(&pkg.dir)
+    }
+}
+
+/// v1.83：重扫每个包在磁盘上的真实占用，写回 `size_bytes`。
+///
+/// 返回 `(体积有变化的包数, 目录不见了但清单里还有文件的包数)`。
+/// 「刷新」按钮靠它真正干点活：只重读 json 时，界面上不会有任何变化，
+/// 用户点完只会以为按钮坏了。跳过引用包（指向外部目录，不归这里管）。
+fn rescan_pkg_sizes(packages: &mut [Package], root: &std::path::Path) -> (usize, usize) {
+    let mut resized = 0usize;
+    let mut missing = 0usize;
+    for p in packages.iter_mut() {
+        if p.is_reference() {
+            continue;
+        }
+        let base = pkg_dir_of(root, p);
+        let mut total = dir_bytes(&base);
+        for sib in variant_dirs(&base) {
+            total += dir_bytes(&sib);
+        }
+        if total == 0 {
+            if !p.programs.is_empty() && !base.is_dir() {
+                missing += 1;
+            }
+            continue;
+        }
+        if total != pkg_size(p) {
+            p.extra
+                .insert("size_bytes".to_string(), serde_json::json!(total));
+            resized += 1;
+        }
+    }
+    (resized, missing)
+}
+
 /// FR-05.2a：最近一次从本程序启动的时间（ISO 串，空 = 从没启动过）
 fn launched_of(p: &Package) -> &str {
     p.extra
@@ -18897,6 +19140,64 @@ mod tests {
     }
 
     // ---- v1.52 迁移：清单搬运 ----
+
+    /// v1.83：顶栏「刷新」的真活儿——重扫磁盘上的真实占用。
+    /// 这里用两个包把三种情况都走到：体积过期（要改）、目录不在（要计数）、引用包（要跳过）。
+    #[test]
+    fn rescan_pkg_sizes_updates_stale_and_counts_missing() {
+        let root = std::env::temp_dir().join("udt-v183-rescan");
+        let _ = std::fs::remove_dir_all(&root);
+        let pkg_dir = root.join("apps").join("p1");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(pkg_dir.join("a.exe"), vec![0u8; 1000]).unwrap();
+        std::fs::write(pkg_dir.join("b.dll"), vec![0u8; 500]).unwrap();
+
+        let mk = |id: &str, size: Option<u64>, progs: usize| {
+            let mut p = Package {
+                id: id.to_string(),
+                name: id.to_string(),
+                ..Default::default()
+            };
+            for i in 0..progs {
+                p.programs.push(crate::model::Program {
+                    id: format!("{id}-{i}"),
+                    name: "A".into(),
+                    exe: "a.exe".into(),
+                    ..Default::default()
+                });
+            }
+            if let Some(s) = size {
+                p.extra
+                    .insert("size_bytes".to_string(), serde_json::json!(s));
+            }
+            p
+        };
+
+        let mut pkgs = vec![
+            mk("p1", Some(1), 1),   // 记录 1 B，磁盘上 1500 B → 要改
+            mk("gone", Some(9), 1), // 目录不存在，但清单里有程序 → 记一次 missing
+        ];
+        // 引用包：指向一个真实存在的外部目录，体积不该被这里改写
+        let ext = root.join("ext-pkg");
+        std::fs::create_dir_all(&ext).unwrap();
+        std::fs::write(ext.join("x.exe"), vec![0u8; 7]).unwrap();
+        let mut refp = mk("ref", Some(7), 1);
+        refp.extra
+            .insert("mode".to_string(), serde_json::json!("reference"));
+        refp.extra.insert(
+            "ref_path".to_string(),
+            serde_json::json!(ext.to_string_lossy()),
+        );
+        pkgs.push(refp);
+
+        let (resized, missing) = rescan_pkg_sizes(&mut pkgs, &root);
+        assert_eq!(resized, 1, "只有 p1 体积该变");
+        assert_eq!(missing, 1, "gone 的目录不在，要报一次");
+        assert_eq!(pkg_size(&pkgs[0]), 1500, "p1 要按磁盘实际算");
+        assert_eq!(pkg_size(&pkgs[1]), 9, "目录不在时不乱改原值");
+        assert_eq!(pkg_size(&pkgs[2]), 7, "引用包不动");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     fn tmp_json(name: &str, body: &str) -> PathBuf {
         let dir = std::env::temp_dir().join("udt-v152-tests");
