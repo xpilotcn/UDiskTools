@@ -2773,6 +2773,8 @@ impl App {
                 if ok > 0 {
                     // 清单落过盘，重新按磁盘状态拉一次比对更准；这里只标记为待复查
                     self.upd = UpdState::Idle;
+                    // v1.83：清单已变，旧的单包检查锁定一并作废
+                    self.pending_check = None;
                 }
                 crate::log::info(format!("应用更新完成：成功 {ok}，失败 {fail}"));
                 for l in &lines {
