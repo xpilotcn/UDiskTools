@@ -484,6 +484,11 @@ pub struct App {
     var: Vec<VarJob>,
     /// v1.45：软件库更新的下载任务（每包一条，同样吃并发闸门）
     upds: Vec<UpdJob>,
+    /// v1.66：软件库更新的「批次」编号。每当一个更新在"没有任何更新在跑"的
+    /// 状态下被提交，就推进一格；`batch_progress` 只统计当前这一批。
+    /// 以前不分批，`upds` 里积着的已完成任务也算进分母，只更新 1 个包却显示
+    /// 「4/5 包」。
+    upd_batch: u64,
     /// v1.45：还没轮到槽位的变体 / 更新任务（导入那类走 `gh_queue`，因为它要落盘）
     pend: std::collections::VecDeque<Pend>,
     /// v1.45：任务自增 id（卡片上的"这一条"就是靠它定位，不靠下标）
@@ -708,6 +713,9 @@ struct UpdJob {
     /// v1.59：已暂停。线程在下一个数据块处停手退出，分片留在 staging，
     /// 「继续」时按 Range 从断点接着下；暂停期间不占并发槽。
     paused: bool,
+    /// v1.66：所属批次（见 `App::upd_batch`）。总进度只统计当前批，
+    /// 免得上几批已经下完的任务也被算进分母。
+    batch: u64,
 }
 
 /// v1.45：还没轮到的任务（等槽位）。
@@ -917,6 +925,42 @@ pub enum UpdState {
     Failed(String),
 }
 
+/// v1.66：把一批更新折算成 (已结束包数, 总包数, 0..1)。
+///
+/// 入参是每条任务的关键信息：(所属批次, 是否已结束, 是否暂停, 已下字节, 总字节)。
+/// 已经下完的任务会一直留在 `upds` 里（下载中心要显示结果），所以必须按批次筛，
+/// 否则单独更新 1 个包也会显示「4/5 包」。
+///
+/// 单包只有自己的字节进度、彼此体积差异极大（几百 KB 到几百 MB），总进度按"包"
+/// 平均：已结束的算 1，正在下的算它自己的字节比例，还没轮到的算 0——总条会随着
+/// 每个包推进连续往前走，而不是一格一格跳。
+///
+/// 抽成自由函数是为了能直接单测：`App` 有一百多个字段，测试里造不出来。
+fn tally_upd_batch<I>(jobs: I, batch: u64, queued: usize) -> Option<(usize, usize, f32)>
+where
+    I: IntoIterator<Item = (u64, bool, bool, u64, u64)>,
+{
+    let mut total = queued;
+    let mut finished = 0usize;
+    let mut acc = 0f32;
+    for (b, done, paused, got, tot) in jobs {
+        if b != batch {
+            continue;
+        }
+        total += 1;
+        if done {
+            finished += 1;
+            acc += 1.0;
+        } else if !paused && tot > 0 {
+            acc += (got as f32 / tot as f32).clamp(0.0, 1.0);
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    Some((finished, total, (acc / total as f32).clamp(0.0, 1.0)))
+}
+
 impl App {
     pub fn new(ctx: &egui::Context, args: LaunchArgs) -> Self {
         let root = args.root;
@@ -1074,6 +1118,7 @@ impl App {
             var_cache: std::collections::HashMap::new(),
             var: Vec::new(),
             upds: Vec::new(),
+            upd_batch: 0,
             pend: std::collections::VecDeque::new(),
             task_seq: 0,
             dl_btn_rect: None,
@@ -1337,6 +1382,7 @@ impl App {
                 done: None,
                 journal: None,
                 paused: false,
+                batch: 0,
             });
             app.task_seq = 31;
             app.show_dl = true;
@@ -1392,6 +1438,7 @@ impl App {
                     done: None,
                     journal: None,
                     paused,
+                    batch: 0,
                 });
                 id += 1;
             }
@@ -3172,6 +3219,13 @@ impl App {
     /// 线程里跑 `install::update_package`，但**不落清单**（`save=false`）：清单回到 UI 线程
     /// 合并后统一保存，这样几个包同时下完也不会互相覆盖 `catalog.json`。
     fn spawn_upd_job(&mut self, ctx: &egui::Context, pkg_id: String, to: String) {
+        // v1.66：这一条是不是"新一批"的第一条？判据是此刻一条更新都没在跑。
+        // 「全部更新」一次排 5 个时，只有第一条会推进批次号——后面几条入队时
+        // `upds` 里已经有活跃任务，于是自然归到同一批。
+        if !self.upds.iter().any(|j| j.done.is_none()) {
+            self.upd_batch = self.upd_batch.wrapping_add(1);
+        }
+        let batch = self.upd_batch;
         let Some(idx) = self.catalog.packages.iter().position(|p| p.id == pkg_id) else {
             self.status = format!("更新排队项失效：清单里没有 {pkg_id}");
             return;
@@ -3264,6 +3318,7 @@ impl App {
             done: None,
             journal: Some(journal),
             paused: false,
+            batch,
         });
         self.status = format!("开始更新：{name}");
         crate::log::info(format!("软件库更新开始：{name}"));
@@ -3795,30 +3850,19 @@ impl App {
             .iter()
             .filter(|p| matches!(p, Pend::Upd { .. }))
             .count();
-        if self.upds.is_empty() {
-            return None;
-        }
-        let total = self.upds.len() + queued;
-        let mut finished = 0usize;
-        let mut acc = 0f32;
-        for j in &self.upds {
-            match &j.done {
-                Some(_) => {
-                    finished += 1;
-                    acc += 1.0;
-                }
-                None => {
-                    if j.paused {
-                        continue;
-                    }
+        tally_upd_batch(
+            self.upds.iter().map(|j| {
+                let (got, total) = if j.done.is_some() {
+                    (0, 0)
+                } else {
                     let sn = j.live.snap();
-                    if sn.total > 0 {
-                        acc += (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0);
-                    }
-                }
-            }
-        }
-        Some((finished, total, (acc / total as f32).clamp(0.0, 1.0)))
+                    (sn.got, sn.total)
+                };
+                (j.batch, j.done.is_some(), j.paused, got, total)
+            }),
+            self.upd_batch,
+            queued,
+        )
     }
 
     /// v1.59：这一批更新里还有没有在跑的（暂停的不算）
@@ -4281,28 +4325,67 @@ impl App {
                                     } else {
                                         b_frac
                                     };
-                                    ui.add(
-                                        egui::ProgressBar::new(shown)
-                                            .desired_width(220.0)
-                                            .fill(p.accent_dark)
-                                            .text(
-                                                egui::RichText::new(if b_frac <= 0.0 {
-                                                    "—".to_string()
-                                                } else {
-                                                    format!("{:.0}%", b_frac * 100.0)
-                                                })
-                                                .size(theme::fs(10.0))
-                                                .color(egui::Color32::WHITE),
-                                            ),
-                                    );
+                                    // v1.66：进度条吃掉这一行剩下的宽度（以前固定 220 px，
+                                    // 右边一大片空白，看着像没画完），填充改浅绿、条上文字用深色。
+                                    let fs10 = theme::fs(10.0);
+                                    let count_txt = format!("{b_done}/{b_total} 包");
+                                    let pause_txt = if b_paused > 0 {
+                                        Some(format!("暂停 {b_paused}"))
+                                    } else {
+                                        None
+                                    };
+                                    let tail_w = {
+                                        let mut w = ui
+                                            .painter()
+                                            .layout_no_wrap(
+                                                count_txt.clone(),
+                                                egui::FontId::proportional(fs10),
+                                                p.text2,
+                                            )
+                                            .size()
+                                            .x;
+                                        if let Some(t) = &pause_txt {
+                                            w += 8.0
+                                                + ui.painter()
+                                                    .layout_no_wrap(
+                                                        t.clone(),
+                                                        egui::FontId::proportional(fs10),
+                                                        p.muted,
+                                                    )
+                                                    .size()
+                                                    .x;
+                                        }
+                                        w
+                                    };
+                                    let bar_w =
+                                        (ui.available_width() - tail_w - 12.0).max(160.0);
+                                    // v1.66：条拉长以后，原来的轨道色（inner）在白卡上几乎看不见，
+                                    // 只剩一小截填充色像"断开的"——这里临时把轨道压深一档。
+                                    ui.scope(|ui| {
+                                        ui.visuals_mut().extreme_bg_color = p.line;
+                                        ui.add(
+                                            egui::ProgressBar::new(shown)
+                                                .desired_width(bar_w)
+                                                .fill(p.accent_light)
+                                                .text(
+                                                    egui::RichText::new(if b_frac <= 0.0 {
+                                                        "—".to_string()
+                                                    } else {
+                                                        format!("{:.0}%", b_frac * 100.0)
+                                                    })
+                                                    .size(theme::fs(10.0))
+                                                    .color(p.on_accent_light),
+                                                ),
+                                        );
+                                    });
                                     ui.label(
-                                        egui::RichText::new(format!("{b_done}/{b_total} 包"))
+                                        egui::RichText::new(count_txt)
                                             .size(theme::fs(10.0))
                                             .color(p.text2),
                                     );
-                                    if b_paused > 0 {
+                                    if let Some(t) = pause_txt {
                                         ui.label(
-                                            egui::RichText::new(format!("暂停 {b_paused}"))
+                                            egui::RichText::new(t)
                                                 .size(theme::fs(10.0))
                                                 .color(p.muted),
                                         );
@@ -17944,6 +18027,34 @@ mod tests {
         // 全选
         let all = egui::text::CCursorRange::select_all_str(text);
         assert_eq!(sel_bytes(text, &all), (Some((0, text.len())), 0));
+    }
+
+    /// v1.66 回归：总进度只统计当前这一批。
+    ///
+    /// 上一批已经下完的任务会一直留在 `upds` 里（下载中心要显示结果），
+    /// 以前它们也被算进分母，于是只更新 1 个包却显示「4/5 包」。
+    #[test]
+    fn tally_upd_batch_counts_only_current_batch() {
+        // 上一批：4 个都下完了
+        let mut v = vec![(0u64, true, false, 0u64, 0u64); 4];
+        // 当前批：1 个刚起、还没拿到总量
+        v.push((1, false, false, 0, 0));
+        assert_eq!(tally_upd_batch(v.clone(), 1, 0), Some((0, 1, 0.0)));
+        // 它下到一半 → 分母仍是 1
+        let mut half = v.clone();
+        *half.last_mut().unwrap() = (1, false, false, 50, 100);
+        assert_eq!(tally_upd_batch(half, 1, 0), Some((0, 1, 0.5)));
+        // 同一批又排了 2 个还没轮到 → 3 个包
+        assert_eq!(tally_upd_batch(v.clone(), 1, 2), Some((0, 3, 0.0)));
+        // 下完 → 1/1
+        let mut fin = v.clone();
+        *fin.last_mut().unwrap() = (1, true, false, 0, 0);
+        assert_eq!(tally_upd_batch(fin, 1, 0), Some((1, 1, 1.0)));
+        // 只剩上一批的任务（刚启动、还没开新批）→ 这一批不存在
+        assert_eq!(
+            tally_upd_batch(vec![(0u64, true, false, 0u64, 0u64); 2], 1, 0),
+            None
+        );
     }
 
     #[test]

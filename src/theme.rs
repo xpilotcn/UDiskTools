@@ -78,6 +78,10 @@ pub struct Palette {
     pub accent_dark: Color32,
     /// 强调色的浅底（图标块、标签底）
     pub accent_weak: Color32,
+    /// v1.66：浅绿填充（批量总进度条用，比 `accent` 更淡，读起来比深绿"轻"）
+    pub accent_light: Color32,
+    /// v1.66：浅绿条上的文字色（深色，保证在浅绿上仍然清楚）
+    pub on_accent_light: Color32,
     /// 悬停底色
     pub hover: Color32,
     /// 错误/警告文字
@@ -100,6 +104,8 @@ const LIGHT: Palette = Palette {
     accent: Color32::from_rgb(0x1F, 0xBF, 0x5B),
     accent_dark: Color32::from_rgb(0x0B, 0x7A, 0x38),
     accent_weak: Color32::from_rgb(0xE7, 0xF8, 0xEE),
+    accent_light: Color32::from_rgb(0x63, 0xD2, 0x8C),
+    on_accent_light: Color32::from_rgb(0x05, 0x3A, 0x1F),
     hover: Color32::from_rgb(0xF0, 0xF0, 0xEC),
     warn: Color32::from_rgb(0xC0, 0x39, 0x2B),
     dark: false,
@@ -116,6 +122,8 @@ const DARK: Palette = Palette {
     accent: Color32::from_rgb(0x2B, 0xD2, 0x6B),
     accent_dark: Color32::from_rgb(0x22, 0xB2, 0x59),
     accent_weak: Color32::from_rgb(0x1A, 0x33, 0x24),
+    accent_light: Color32::from_rgb(0x35, 0xC0, 0x6B),
+    on_accent_light: Color32::from_rgb(0x04, 0x1F, 0x11),
     hover: Color32::from_rgb(0x2A, 0x2A, 0x30),
     warn: Color32::from_rgb(0xFF, 0x7B, 0x72),
     dark: true,
