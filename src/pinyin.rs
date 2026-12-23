@@ -38,6 +38,7 @@ const BOUNDS: [(u8, u8, char); 23] = [
 const TOP: (u8, u8) = (0xD7, 0xF9);
 
 #[link(name = "kernel32")]
+// SAFETY: kernel32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn WideCharToMultiByte(
         code_page: u32,
@@ -56,6 +57,7 @@ fn gbk_bytes(ch: char) -> Option<(u8, u8)> {
     let mut wide = [0u16; 2];
     let n = ch.encode_utf16(&mut wide).len();
     let mut out = [0u8; 4];
+    // SAFETY: `wide` 是本地 `[u16;2]`、`n` 是其有效长度；`out` 是本地 4 字节缓冲，GBK 双字节够用。
     let got = unsafe {
         WideCharToMultiByte(
             936, // CP_GBK

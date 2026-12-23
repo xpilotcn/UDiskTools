@@ -254,6 +254,11 @@ pub fn apply(ctx: &egui::Context, dark: bool) {
     scroll.active_background_opacity = 0.45;
     scroll.interact_background_opacity = 1.0;
     style.spacing.scroll = scroll;
+    // v1.84：关掉 egui 的隐式动画计时（默认 0.083 s）。浮动滚动条靠它做"悬停淡入"，
+    // 但实测「鼠标停在详情抽屉上」会让 egui 的 delayed_highlight 每帧 request_repaint
+    // → 120 帧/秒、单核 60%。置 0 后悬停/离开仍是瞬时切换，肉眼差别极小，
+    // 但界面不再因为"鼠标停在那儿"而满速重绘。
+    style.animation_time = 0.0;
 
     ctx.set_style_of(theme, style);
 }

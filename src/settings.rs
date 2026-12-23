@@ -399,7 +399,7 @@ impl Settings {
                 s
             }
             Err(e) => {
-                println!("[settings] 解析失败，使用默认值：{e}");
+                crate::log::warn(format!("设置解析失败，使用默认值：{e}"));
                 Settings::default()
             }
         }

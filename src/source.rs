@@ -323,7 +323,7 @@ fn load_cache(root: &Path, url: &str) -> Option<Catalog> {
     match parse_catalog(&b) {
         Ok(c) => Some(c),
         Err(e) => {
-            println!("[source] 缓存不可用：{e}");
+            crate::log::warn(format!("源缓存不可用：{e}"));
             None
         }
     }
@@ -505,7 +505,7 @@ pub fn refresh(
                 };
                 // 落盘：先缓存正文，再写元信息
                 if let Err(e) = write_cache(root, &resp.body, &meta) {
-                    println!("[source] 缓存写入失败：{e}");
+                    crate::log::warn(format!("源缓存写入失败：{e}"));
                 }
                 let note = format!(
                     "已拉取远程源：{} 个分类 / {} 个包（{} 字节，HTTP {}）",

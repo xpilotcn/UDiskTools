@@ -1517,8 +1517,9 @@ pub fn unpack(archive: &Path, work: &Path) -> Result<(), String> {
 /// "上游包里没找到同名 exe，保留原文件" → 什么都没替换却报"更新完成"，
 /// 下次检查照旧提示有新版（RustyFiles 1.3.2 反复更新不动的直接原因）。
 pub fn locate_exe(work: &Path, exe_name: &str) -> Option<(PathBuf, bool)> {
-    let mut all: Vec<PathBuf> = Vec::new();
-    collect_exes(work, 0, &mut all);
+    // v1.84：遍历统一走 `payload::collect`——`.exe` / `.msi` 用同一份后缀表，
+    // 不再每个模块各写一遍（`ghimport` 那份以前只认 `.exe`，msi 项目导入后找不到程序）
+    let mut all: Vec<PathBuf> = crate::payload::collect(work, 3, false);
     let want = exe_name.replace('\\', "/");
     let want_base = want.rsplit('/').next().unwrap_or(&want).to_string();
 
@@ -1561,34 +1562,6 @@ pub fn locate_exe(work: &Path, exe_name: &str) -> Option<(PathBuf, bool)> {
         return Some((all.remove(0), false));
     }
     None
-}
-
-fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 3 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut subdirs: Vec<PathBuf> = Vec::new();
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            subdirs.push(p);
-        } else if p
-            .file_name()
-            .map(|n| crate::unpack::is_single_file_payload(&n.to_string_lossy()))
-            .unwrap_or(false)
-        {
-            // v1.84：`.msi` 和 `.exe` 一样是"点一下就装/跑"的载荷，
-            // 更新时也得能被 `locate_exe` 认出来，否则 msi 包永远替换不进去
-            out.push(p);
-        }
-    }
-    subdirs.sort();
-    for d in subdirs {
-        collect_exes(&d, depth + 1, out);
-    }
 }
 
 #[cfg(test)]

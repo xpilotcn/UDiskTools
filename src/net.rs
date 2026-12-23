@@ -106,6 +106,7 @@ const OPTION_URL: u32 = 34;
 pub const EARLY_STOP: &str = "__udt_early_stop__";
 
 #[link(name = "winhttp")]
+// SAFETY: winhttp 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn WinHttpOpen(
         agent: *const u16,
@@ -238,6 +239,7 @@ fn err_text(prefix: &str, e: std::io::Error) -> String {
 /// 最便宜的"上游发新版了"信号，而且零额外流量——请求反正已经发过一次了。
 fn query_final_url(req: Handle) -> Option<String> {
     let mut len: u32 = 0;
+    // SAFETY: 两段式调用第一步：句柄来自 `WinHttpOpenRequest` 的成功返回，`null` 缓冲区 + `&mut len` 是标准写法。
     unsafe {
         WinHttpQueryOption(req, OPTION_URL, std::ptr::null_mut(), &mut len);
     }
@@ -247,6 +249,7 @@ fn query_final_url(req: Handle) -> Option<String> {
     let mut buf = vec![0u16; (len as usize / 2) + 2];
     let mut got = (buf.len() * 2) as u32;
     let ok =
+        // SAFETY: `buf` 是按上一步 `len` 分配的本地缓冲区、`got` 为其字节数；句柄同上。
         unsafe { WinHttpQueryOption(req, OPTION_URL, buf.as_mut_ptr() as *mut c_void, &mut got) };
     if ok == 0 {
         return None;
@@ -460,6 +463,7 @@ fn exchange(
     }
     let hdr_w = wide(&hdr);
 
+    // SAFETY: 这一段创建的句柄/缓冲区都在本函数内逐一关闭（见后面的 `WinHttpCloseHandle`），指针只在本调用期间交给系统。
     unsafe {
         let session = WinHttpOpen(
             agent.as_ptr(),

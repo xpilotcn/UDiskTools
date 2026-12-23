@@ -28,6 +28,7 @@ struct BitmapInfo {
 }
 
 #[link(name = "user32")]
+// SAFETY: 以下为 user32 官方导出，签名与 windows.h 逐字对应；每个调用点各自在 `unsafe` 块上写明前置条件。
 unsafe extern "system" {
     fn PrivateExtractIconsW(
         file: *const u16,
@@ -54,6 +55,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "gdi32")]
+// SAFETY: gdi32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn CreateCompatibleDC(hdc: Handle) -> Handle;
     fn CreateDIBSection(
@@ -97,6 +99,7 @@ const SHGFI_ICON: u32 = 0x0000_0100;
 const SHGFI_LARGEICON: u32 = 0x0000_0000;
 
 #[link(name = "shell32")]
+// SAFETY: shell32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn ExtractIconExW(
         file: *const u16,
@@ -129,6 +132,7 @@ pub fn extract(path: &str, size: u32) -> Option<Icon> {
     // 1) 资源里直接取图标：目标尺寸 → 原始尺寸 → 256 → 32（不同 exe 的图标尺寸集合差异很大）
     for (cx, cy) in [(size, size), (0, 0), (256, 256), (32, 32)] {
         hicon = std::ptr::null_mut();
+        // SAFETY: `file` 是以 NUL 结尾的宽字符串（`wide()` 产出，调用期间存活）；`hicon`/`id` 是栈上出参，`nicon=1` 保证最多写一个。
         let n = unsafe {
             PrivateExtractIconsW(
                 file.as_ptr(),
@@ -150,11 +154,13 @@ pub fn extract(path: &str, size: u32) -> Option<Icon> {
     if hicon.is_null() {
         let mut large: Handle = std::ptr::null_mut();
         let mut small: Handle = std::ptr::null_mut();
+        // SAFETY: `file` 同上；`large`/`small` 为本地出参，`1` 表示只要一个图标位。
         let n = unsafe { ExtractIconExW(file.as_ptr(), 0, &mut large, &mut small, 1) };
         if n > 0 {
             if !large.is_null() {
                 hicon = large;
                 if !small.is_null() {
+                    // SAFETY: `small` 由 ExtractIconExW 返回且已判非空，从未挂到窗口，销毁一次不会重复释放。
                     unsafe { DestroyIcon(small) };
                 }
             } else if !small.is_null() {
@@ -166,6 +172,7 @@ pub fn extract(path: &str, size: u32) -> Option<Icon> {
     // 3) shell 兜底：拿文件关联图标（资源损坏时也能出一个可辨识的图标）
     if hicon.is_null() {
         let mut info = ShFileInfo::default();
+        // SAFETY: `info` 是本地零初始化结构体，大小按 `size_of` 传入；`file` 为 NUL 结尾宽字符串。
         let ok = unsafe {
             SHGetFileInfoW(
                 file.as_ptr(),
@@ -183,7 +190,9 @@ pub fn extract(path: &str, size: u32) -> Option<Icon> {
     if hicon.is_null() {
         return None;
     }
+    // SAFETY: `hicon` 已判非空，`render` 只读该图标、不改句柄本身。
     let out = unsafe { render(hicon, size) };
+    // SAFETY: 该 HICON 由本函数独占创建，用完销毁一次；没有别的持有者。
     unsafe { DestroyIcon(hicon) };
     out
 }
@@ -193,6 +202,7 @@ pub fn diagnose(path: &str, size: u32) -> String {
     let file: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
     let mut hicon: Handle = std::ptr::null_mut();
     let mut id: u32 = 0;
+    // SAFETY: `file` 为 NUL 结尾宽字符串；`hicon`/`id` 是栈上出参，`nicon=1`。
     let n = unsafe {
         PrivateExtractIconsW(
             file.as_ptr(),
@@ -208,7 +218,9 @@ pub fn diagnose(path: &str, size: u32) -> String {
     if n == 0 || hicon.is_null() {
         return format!("PrivateExtractIconsW 未取到图标（n={n}）");
     }
+    // SAFETY: `hicon` 已判非空，`render` 只读句柄。
     let res = unsafe { render(hicon, size) };
+    // SAFETY: 同 `extract`：句柄本函数独占创建，用时一次、销毁一次。
     unsafe { DestroyIcon(hicon) };
     match res {
         Some(i) => format!("成功 {}x{}，{} 字节", i.size, i.size, i.rgba.len()),
@@ -216,8 +228,10 @@ pub fn diagnose(path: &str, size: u32) -> String {
     }
 }
 
+// SAFETY: 调用方保证 `hicon` 是有效且未被销毁的 HICON、`size` 在 1..=256（Windows 图标尺寸上限）。
 unsafe fn render(hicon: Handle, size: u32) -> Option<Icon> {
     // 2024 edition：unsafe fn 内部也需显式 unsafe 块，整个函数都是 FFI 调用，统一包一层
+    // SAFETY: 前置条件见上面的函数级 SAFETY，这里只是把整段 FFI 调用包起来。
     unsafe {
         let hdc = CreateCompatibleDC(std::ptr::null_mut());
         if hdc.is_null() {
@@ -327,6 +341,7 @@ struct IconInfo {
 }
 
 #[link(name = "user32")]
+// SAFETY: user32 官方导出（建图标 / 发窗口消息），签名照 windows.h。
 unsafe extern "system" {
     fn CreateIconIndirect(info: *const IconInfo) -> Handle;
     fn SendMessageW(w: Handle, msg: u32, wp: usize, lp: isize) -> isize;
@@ -340,6 +355,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "gdi32")]
+// SAFETY: gdi32 官方导出（CreateBitmap），签名照 windows.h。
 unsafe extern "system" {
     fn CreateBitmap(w: i32, h: i32, planes: u32, bits: u32, data: *const c_void) -> Handle;
 }
@@ -351,7 +367,9 @@ fn icon_cache() -> &'static std::sync::Mutex<Vec<isize>> {
 }
 
 /// RGBA 方图 → HICON（32bpp 颜色位图 + 1bpp AND 掩码，alpha=0 处标透明）
+// SAFETY: 调用方保证 `rgba` 至少有 `px*px*4` 字节（函数内部另有长度校验，不足直接返回 None）。
 unsafe fn to_hicon(px: i32, rgba: &[u8]) -> Option<Handle> {
+    // SAFETY: 前置条件见上面的函数级 SAFETY（另有一道长度校验在下面）。
     unsafe {
         if px <= 0 || rgba.len() < (px * px * 4) as usize {
             return None;
@@ -435,10 +453,12 @@ unsafe fn to_hicon(px: i32, rgba: &[u8]) -> Option<Handle> {
 /// 先按类名严格匹配，找不到再放宽（只要求可见 + 有标题，排除事件泵 / IME 窗口）。
 fn own_main_window() -> Option<Handle> {
     let mut out: Option<Handle> = None;
+    // SAFETY: 回调 `find_cb` 的 `l` 就是这里传出的 `&mut out`；EnumWindows 同步枚举，调用期间 `out` 一直存活。
     unsafe {
         EnumWindows(Some(find_cb), &mut out as *mut Option<Handle> as isize);
     }
     if out.is_none() {
+        // SAFETY: 同上：`l` 是本地 `out` 的地址，同步枚举期间有效。
         unsafe {
             EnumWindows(
                 Some(find_cb_loose),
@@ -449,15 +469,21 @@ fn own_main_window() -> Option<Handle> {
     out
 }
 
+// SAFETY: `l` 是 EnumWindows 回传的、调用方给的 `*mut Option<Handle>`（见 `own_main_window`），只在本次枚举内被调用。
 unsafe extern "system" fn find_cb(h: Handle, l: isize) -> i32 {
+    // SAFETY: 转给 `match_own`，参数原样透传，前置条件在那边写。
     unsafe { match_own(h, l, true) }
 }
 
+// SAFETY: 同 `find_cb`：`l` 来自本进程的 `own_main_window`。
 unsafe extern "system" fn find_cb_loose(h: Handle, l: isize) -> i32 {
+    // SAFETY: 同 find_cb，只是宽松匹配。
     unsafe { match_own(h, l, false) }
 }
 
+// SAFETY: `l` 同 `find_cb`（本进程传出的 `*mut Option<Handle>`）；`h` 由系统给出，只读属性。
 unsafe fn match_own(h: Handle, l: isize, strict: bool) -> i32 {
+    // SAFETY: 前置条件见上面的函数级 SAFETY。
     unsafe {
         if IsWindowVisible(h) == 0 {
             return 1;
@@ -488,13 +514,17 @@ unsafe fn match_own(h: Handle, l: isize, strict: bool) -> i32 {
 /// 成功时返回一句可写日志的描述；窗口还没建好 / GDI 失败时返回 `None`（下一帧再试）。
 pub fn install_window_icon() -> Option<String> {
     let hwnd = own_main_window()?;
+    // SAFETY: `hwnd` 是 `own_main_window` 枚举出的本进程窗口；`GetDpiForWindow` 只读该句柄。
     let dpi = unsafe { GetDpiForWindow(hwnd) };
     let dpi = if dpi == 0 { 96 } else { dpi };
     let small_px = ((16 * dpi).div_ceil(96)).clamp(16, 64) as i32;
     let big_px = ((32 * dpi).div_ceil(96)).clamp(32, 128) as i32;
 
+    // SAFETY: `to_hicon` 只读切片，长度由 `app_icon(px)` 保证等于 `px*px*4`。
     let small = unsafe { to_hicon(small_px, &app_icon(small_px as usize).rgba) }?;
+    // SAFETY: 同上：`big_px` 对应的切片长度同样由 `app_icon` 保证。
     let big = unsafe { to_hicon(big_px, &app_icon(big_px as usize).rgba) }?;
+    // SAFETY: `hwnd` 是本进程主窗口；`small`/`big` 是刚创建的有效 HICON，交给窗口后由窗口负责销毁。
     unsafe {
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL, small as isize);
         SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, small as isize);
@@ -505,6 +535,7 @@ pub fn install_window_icon() -> Option<String> {
 
     let mut cache = icon_cache().lock().unwrap_or_else(|e| e.into_inner());
     for old in cache.drain(..) {
+        // SAFETY: 缓存里都是本模块创建、尚未销毁的句柄（`make_hicon` 与本函数上一行推入的），弹出后立即销毁一次。
         unsafe { DestroyIcon(old as Handle) };
     }
     cache.push(small as isize);
@@ -518,6 +549,7 @@ pub fn install_window_icon() -> Option<String> {
 /// 给"exe 资源里取不到图标"的兜底路径用（托盘），保证不会退到系统默认图标。
 pub fn make_hicon(px: usize) -> Option<isize> {
     let n = px.max(8) as i32;
+    // SAFETY: `to_hicon` 只读切片，长度由 `app_icon(n)` 保证。
     unsafe { to_hicon(n, &app_icon(n as usize).rgba) }.map(|h| h as isize)
 }
 

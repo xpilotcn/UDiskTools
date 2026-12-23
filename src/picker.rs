@@ -40,11 +40,13 @@ mod imp {
     }
 
     #[link(name = "comdlg32")]
+    // SAFETY: comdlg32 官方导出，签名照 windows.h。
     unsafe extern "system" {
         fn GetOpenFileNameW(ofn: *mut OpenFileNameW) -> i32;
     }
 
     #[link(name = "ole32")]
+    // SAFETY: ole32 官方导出（COM 初始化），签名照 windows.h。
     unsafe extern "system" {
         fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
     }
@@ -65,6 +67,7 @@ mod imp {
 
         // egui 主线程没做 COM 初始化时 explorer 风格对话框可能直接返回失败；
         // 幂等调用（重复返回 S_FALSE / RPC_E_CHANGED_MODE 都无所谓）
+        // SAFETY: `CoInitializeEx` 可重复调用（第二次 S_FALSE / RPC_E_CHANGED_MODE 都无所谓），无指针参数。
         unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
 
         let mut buf = vec![0u16; 2048];
@@ -111,6 +114,7 @@ mod imp {
             flags_ex: 0,
         };
 
+        // SAFETY: `ofn` 是本地 `OPENFILENAMEW`，`lStructSize`/`lpstrFile`/`nMaxFile` 都已按结构体与缓冲区填好。
         let ok = unsafe { GetOpenFileNameW(&mut ofn) };
         if ok == 0 {
             return None;
@@ -166,12 +170,14 @@ pub fn pick_dir(title: &str) -> Option<std::path::PathBuf> {
     use std::path::PathBuf;
 
     #[link(name = "shell32")]
+    // SAFETY: shell32 官方导出（选文件夹），签名照 windows.h。
     unsafe extern "system" {
         fn SHBrowseForFolderW(bi: *mut BrowseInfoW) -> *const core::ffi::c_void;
         fn SHGetPathFromIDListW(pidl: *const core::ffi::c_void, path: *mut u16) -> i32;
     }
 
     #[link(name = "ole32")]
+    // SAFETY: ole32 官方导出，签名照 windows.h。
     unsafe extern "system" {
         fn CoInitializeEx(reserved: *mut core::ffi::c_void, coinit: u32) -> i32;
         fn CoTaskMemFree(p: *const core::ffi::c_void);
@@ -181,6 +187,7 @@ pub fn pick_dir(title: &str) -> Option<std::path::PathBuf> {
     const BIF_EDITBOX: u32 = 0x0000_0010;
     const BIF_NEWDIALOGSTYLE: u32 = 0x0000_0040;
 
+    // SAFETY: 同 `open_file`：`CoInitializeEx` 幂等，无指针参数。
     unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
 
     let mut shown = vec![0u16; 260];
@@ -195,12 +202,15 @@ pub fn pick_dir(title: &str) -> Option<std::path::PathBuf> {
         l_param: 0,
         i_image: 0,
     };
+    // SAFETY: `bi` 是本地 `BROWSEINFOW`，`ulFlags`/`pszDisplayName` 与缓冲区都已填好。
     let pidl = unsafe { SHBrowseForFolderW(&mut bi) };
     if pidl.is_null() {
         return None;
     }
     let mut buf = vec![0u16; 1024];
+    // SAFETY: `pidl` 由 `SHBrowseForFolderW` 返回且已判非空；`buf` 是本地 1024 长数组，长度按元素数传入。
     let ok = unsafe { SHGetPathFromIDListW(pidl, buf.as_mut_ptr()) };
+    // SAFETY: `pidl` 由 COM 分配器给出，按约定只能用 `CoTaskMemFree` 释放一次。
     unsafe { CoTaskMemFree(pidl) };
     if ok == 0 {
         return None;

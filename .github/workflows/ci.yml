@@ -1,0 +1,43 @@
+name: CI
+
+# v1.84：第一次给这个仓库加自动检查。
+# 以前全靠"本地 cargo build 通过了"当质量门，`fmt` / `clippy` 从没在干净环境跑过。
+#
+# 只做三件不花钱的事：
+#   1. rustfmt --check   格式漂移（不自动改，避免 PR 里混进无意义的空白 diff）
+#   2. clippy -D warnings  已知无用代码 / 明显错误
+#   3. cargo test --release  151 个单测
+# 不打包、不发 Release —— 发版仍走本地 `cargo build --release` + 手动替换。
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: 安装 Rust（stable + clippy + rustfmt）
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: 缓存依赖
+        uses: Swatinem/rust-cache@v2
+
+      - name: 格式检查
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --release --all-targets -- -D warnings
+
+      - name: 单元测试
+        run: cargo test --release

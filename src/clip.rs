@@ -13,6 +13,7 @@ mod imp {
     const CF_UNICODETEXT: u32 = 13;
 
     #[link(name = "user32")]
+    // SAFETY: user32 官方导出（剪贴板），签名照 windows.h。
     unsafe extern "system" {
         fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
         fn CloseClipboard() -> i32;
@@ -21,6 +22,7 @@ mod imp {
     }
 
     #[link(name = "kernel32")]
+    // SAFETY: kernel32 官方导出（全局内存），签名照 windows.h。
     unsafe extern "system" {
         fn GlobalLock(hmem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(hmem: *mut c_void) -> i32;
@@ -34,6 +36,7 @@ mod imp {
     pub fn read_text() -> Option<String> {
         let mut opened = false;
         for _ in 0..4 {
+            // SAFETY: `OpenClipboard` 无指针参数，失败最多重试 4 次。
             unsafe {
                 if OpenClipboard(std::ptr::null_mut()) != 0 {
                     opened = true;
@@ -46,6 +49,7 @@ mod imp {
             return None;
         }
 
+        // SAFETY: 这一段全程持有剪贴板（`OpenClipboard` 已成功）：`GetClipboardData` 的句柄在 `CloseClipboard` 前有效，`GlobalLock` 后的指针按 `GlobalSize` 定长借用，`GlobalUnlock` 在借用结束前调用。
         let text = unsafe {
             if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 {
                 None
@@ -70,6 +74,7 @@ mod imp {
                 }
             }
         };
+        // SAFETY: `CloseClipboard` 与前面的 `OpenClipboard` 成对，无指针参数。
         unsafe {
             CloseClipboard();
         }

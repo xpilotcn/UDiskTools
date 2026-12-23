@@ -1,6 +1,6 @@
 [package]
 name = "udisktools"
-version = "1.83.0"
+version = "1.84.0"
 edition = "2024"
 
 [dependencies]
@@ -14,8 +14,15 @@ eframe = { version = "0.38.1", default-features = false, features = [
 ] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
-# 仅解 deflate（GitHub 上的便携版 zip 都是 deflate）；不启 bzip2/zstd/aes 以控体积
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+# 仅解 deflate（GitHub 上的便携版 zip 都是 deflate）；不启 bzip2/zstd/aes 以控体积。
+# v1.84：用 `deflate-flate2` + 隐式 `flate2` 而不是 `deflate`——后者（zip 2.6.1 的
+# Cargo.toml）= flate2/rust_backend + deflate-zopfli + deflate-flate2，会把 zopfli
+# 这个只做「压缩写」的编码器拉进构建；本项目只解压（全项目 0 处 ZipWriter），用不到。
+# 实测：依赖树里 zopfli 消失，测试 145 全绿，exe 体积不变（链接器本来就剔掉了死代码）。
+zip = { version = "2.2", default-features = false, features = [
+    "deflate-flate2",
+    "flate2",
+] }
 
 # 便携单文件。v1.26 起不再刻意压体积（用户明确放宽）：opt-level 回到 3、关掉 fat LTO，
 # 构建也快得多；仍 strip 符号 + abort，保持单文件即可运行。

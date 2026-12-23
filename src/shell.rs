@@ -9,6 +9,7 @@ mod imp {
     use std::path::{Path, PathBuf};
 
     #[link(name = "shell32")]
+    // SAFETY: shell32 官方导出（ShellExecuteW），签名照 windows.h。
     unsafe extern "system" {
         /// 返回 HINSTANCE：>32 视为成功，<=32 是错误码（见 SE_ERR_*）
         fn ShellExecuteW(
@@ -32,6 +33,7 @@ mod imp {
         let file_w: Vec<u16> = wide(file.as_os_str());
         let param_w: Option<Vec<u16>> = params.map(|p| wide(OsStr::new(p)));
         let dir_w: Option<Vec<u16>> = dir.map(|d| wide(d.as_os_str()));
+        // SAFETY: 几个 `*_w` 都是 `wide()` 产出的 NUL 结尾宽字符串，在本调用期间存活；可空参数用 `map_or(null)` 给空指针。
         let ret = unsafe {
             ShellExecuteW(
                 0,

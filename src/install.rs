@@ -74,11 +74,15 @@ fn url_file_name(url: &str) -> String {
 }
 
 /// v1.75：资产名看起来像不像 Windows 包（只用来给报错补一句人话解释）
+///
+/// v1.84：后半个判据（`.exe` / `.msi`）交给 `payload::is_exe_or_msi`，
+/// 不再在这儿另写一张后缀表——以前是 `n.contains(".exe")`，写成 `a.msi.txt` 也会中。
 fn looks_windows(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    ["win", "windows", "x64", "amd64", "x86_64", ".exe", ".msi"]
+    ["win", "windows", "x64", "amd64", "x86_64"]
         .iter()
         .any(|k| n.contains(k))
+        || crate::payload::is_exe_or_msi(name)
 }
 
 fn excludes_of(v: &serde_json::Value) -> Vec<String> {
@@ -643,7 +647,7 @@ fn run_groups(
     for note in kept_notes {
         if !replaced.iter().any(|r| note.starts_with(r.as_str())) {
             // 只记日志，不污染 replaced
-            println!("[install] 保留：{note}");
+            crate::log::info(format!("安装保留：{note}"));
         }
     }
 

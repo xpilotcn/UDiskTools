@@ -21,6 +21,7 @@ mod md;
 mod model;
 mod net;
 mod netpkg;
+mod payload;
 mod picker;
 mod picks;
 mod pinyin;
@@ -31,6 +32,7 @@ mod settings;
 mod shell;
 mod single;
 mod source;
+mod stats;
 mod sysinfo;
 mod theme;
 mod tray;
@@ -51,6 +53,7 @@ mod console {
     use core::ffi::c_void;
 
     #[link(name = "kernel32")]
+    // SAFETY: kernel32 官方导出（控制台接驳），签名照 windows.h。
     unsafe extern "system" {
         fn AttachConsole(dw_process_id: u32) -> i32;
         fn AllocConsole() -> i32;
@@ -81,6 +84,7 @@ mod console {
     fn open(device: &str, access: u32) -> Option<*mut c_void> {
         let mut wide: Vec<u16> = device.encode_utf16().collect();
         wide.push(0);
+        // SAFETY: `wide` 已补 NUL；`CreateFileW` 的参数都是本函数本地构造、调用期间存活。
         let h = unsafe {
             CreateFileW(
                 wide.as_ptr(),
@@ -100,12 +104,15 @@ mod console {
     /// 因为 Rust 的 stdout 在首次使用时才缓存句柄。
     fn bind_standard_handles() {
         if let Some(h) = open("CONOUT$", GENERIC_WRITE) {
+            // SAFETY: `h` 是 `open("CONOUT$")` 刚打开的有效句柄，交给标准输出后不再单独关闭。
             unsafe { SetStdHandle(STD_OUTPUT_HANDLE, h) };
         }
         if let Some(h) = open("CONOUT$", GENERIC_WRITE) {
+            // SAFETY: 同上：`open("CONOUT$")` 的有效句柄交给标准错误。
             unsafe { SetStdHandle(STD_ERROR_HANDLE, h) };
         }
         if let Some(h) = open("CONIN$", GENERIC_READ | GENERIC_WRITE) {
+            // SAFETY: 同上：`open("CONIN$")` 的有效句柄交给标准输入。
             unsafe { SetStdHandle(STD_INPUT_HANDLE, h) };
         }
     }
@@ -113,6 +120,7 @@ mod console {
     /// `want_output`：本次运行是否需要往控制台写东西（带参数的命令行模式）。
     /// 返回 `true` 表示当前有可用的控制台。
     pub fn prepare(want_output: bool) -> bool {
+        // SAFETY: 只在 CLI 模式调用；`AttachConsole`/`AllocConsole` 失败都会回退，不会去碰无效句柄。
         unsafe {
             if !GetConsoleWindow().is_null() {
                 return true; // 已有控制台（debug 构建或父进程给了一个）
@@ -144,6 +152,9 @@ fn main() -> eframe::Result {
         println!("用法：udisktools [选项]");
         println!("  --bench N         生成 N 个压测条目测启动与内存基线（不落盘）");
         println!("  --root DIR        指定数据根目录（默认 = exe 所在目录）");
+        println!(
+            "  --stats           每秒打印帧率 / 平均帧耗时 / 重绘请求分档（查空闲占用用；UDISK_STATS_TRACE=1 追调用方）"
+        );
         println!("  --no-cjk-font      不加载系统中文字体（基线诊断用）");
         println!(
             "  --cjk-font F       界面字体：yahei（默认）| deng | hei；雅黑更好看但常驻内存多约 4 MB"
@@ -249,6 +260,7 @@ fn main() -> eframe::Result {
 
     let mut bench = 0usize;
     let mut no_cjk = false;
+    let mut stats_on = false;
     let mut cjk_font: Option<String> = None;
     let mut root_override = None::<PathBuf>;
     let mut shot = None::<PathBuf>;
@@ -433,6 +445,11 @@ fn main() -> eframe::Result {
             }
             "--show-dl" => {
                 show_dl = true;
+                i += 1;
+            }
+            // v1.84：每秒打一行帧率/帧耗时/重绘请求分档，用来查空闲占用
+            "--stats" => {
+                stats_on = true;
                 i += 1;
             }
             // v1.69：把 `--fake-dl` 那条假导入直接摆成"已完成并登记"，用来目检
@@ -996,6 +1013,7 @@ fn main() -> eframe::Result {
                 fake_updbatch,
                 fake_updjob,
                 show_dl,
+                stats: stats_on,
                 persist_prefs: bench == 0,
             };
             Ok(Box::new(app::App::new(&cc.egui_ctx, launch)))
@@ -2474,11 +2492,11 @@ fn install_cjk_font(ctx: &egui::Context, prefer: &Option<String>) {
                     .insert(0, "cjk".to_owned());
             }
             ctx.set_fonts(fonts);
-            println!("[font] 已加载中文字体：{path}");
+            crate::log::info(format!("已加载中文字体：{path}"));
             return;
         }
     }
-    println!("[font] 未找到系统中文字体，界面中文将显示为方块");
+    crate::log::warn("未找到系统中文字体，界面中文将显示为方块");
 }
 
 #[cfg(test)]

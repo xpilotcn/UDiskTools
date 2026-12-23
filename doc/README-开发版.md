@@ -50,6 +50,28 @@ apps/
 12. v1.56：程序自己能升级。设置 →「本程序」→ 检查新版本，查本项目在 GitHub 上的最新发布；下载到同目录的 `UDiskTools.new.exe`，体积与上游 SHA-256 都对上才让你「立即重启并替换」，旧版留成 `UDiskTools.old.exe`（下次启动自动清掉，想退回就在启动前改名）
 13. v1.56：全局快捷键 `F5` 刷新检查 / `Ctrl+F` 跳查询框 / `Ctrl+N` 新建 / `Ctrl+,` 设置 / `Esc` 关最上层弹窗（输入框有焦点时 `Esc` 只做取消输入，不关窗口）
 
+## 源码结构（v1.84 起）
+
+界面按窗口拆文件、业务按职责分模块；`impl App` 允许跨文件，所以拆文件不用动状态。
+
+| 路径 | 职责 |
+|---|---|
+| `src/app.rs` | 主体：状态、调度、列表与详情（约 17.2k 行，仍在继续拆） |
+| `src/app/dl.rs` | 下载中心面板（原 `dl_center`，1269 行） |
+| `src/app/settings_window.rs` | 设置窗口（原 `settings_window`，1047 行） |
+| `src/payload.rs` | **载荷判定的唯一出处**：`.exe`/`.msi` 后缀表、`Kind`（Installer / Portable / Single / Bundle / Archive）、递归遍历 |
+| `src/stats.rs` | `--stats`：帧率 / 平均帧耗时 / 重绘请求分档（查空闲占用用） |
+| `src/fetch.rs` / `src/resume.rs` | 下载、镜像测速、分片续传 |
+| `src/ghimport.rs` | GitHub 一键导入（资产挑选、主程序推断） |
+| `src/variants.rs` | 多平台 / 多形态识别（`Form` 由 `payload::classify_sized` 翻译而来） |
+
+两条自我约束：
+
+1. **同一概念只留一份判据**。「这是不是安装包」以前有四套口径，`ghimport` 那份只认 `.exe`，导入 msi 项目后一个程序都找不到；新增后缀或形态判断一律改 `payload.rs`。
+2. **GUI 路径不许 `println!`**。双击启动没有控制台，诊断信息会石沉大海；这类输出统一走 `crate::log`，落在 `data/logs/udisktools-YYYYMMDD.log`。CLI 子命令（`--check-update` 等）的 `println!` 保留——那是它们的产出。
+
+`unsafe` 一处一条 `// SAFETY:`，写的是**为什么这样用是安全的**（指针从哪来、生命周期谁保证），不是"这里不安全"。CI（`.github/workflows/ci.yml`）跑 `fmt --check` / `clippy -D warnings` / `test --release`。
+
 ## 命令行
 
 发布版是 **GUI 子系统**：双击只出主界面，不带控制台窗口。所有命令行参数请**在 pwsh / cmd 里执行**，程序会自动附着到当前终端输出结果。
@@ -96,7 +118,7 @@ cargo clippy --release
 cargo test --release
 ```
 
-`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,442,880 B（≈8.05 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**145 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别与单文件载荷识别（`.exe` / `.msi` 都不解压）、包目录扫描把 msi 也算程序（`scan_exes` 排序与子目录路径）、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份、GitHub 网页通道取 tag（重定向目标 / 页面首条 `/releases/tag/` / `<title>Release vX`，含 `%XX` 解码）、限流文案按 `X-RateLimit-Remaining` 区分"额度耗尽"与"请求过频"、带子目录的 exe 定位优先级（相对路径一致 / 同名取大）与同名子目录的备份落盘、下载收尾自动收起下载中心的边沿判定（有活 / 全干完 / 暂停 / 窗口本来关着）、"更新时间"取 `updated_at` 优先 / 退回 `added_at`、详情页只截到天的 `fmt_day`、线程没回传结果时的提示是否带上了仓库名（`disconnected_msg`）。
+`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,487,424 B（≈8.09 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**151 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别与单文件载荷识别（`.exe` / `.msi` 都不解压）、包目录扫描把 msi 也算程序（`scan_exes` 排序与子目录路径）、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份、GitHub 网页通道取 tag（重定向目标 / 页面首条 `/releases/tag/` / `<title>Release vX`，含 `%XX` 解码）、限流文案按 `X-RateLimit-Remaining` 区分"额度耗尽"与"请求过频"、带子目录的 exe 定位优先级（相对路径一致 / 同名取大）与同名子目录的备份落盘、下载收尾自动收起下载中心的边沿判定（有活 / 全干完 / 暂停 / 窗口本来关着）、"更新时间"取 `updated_at` 优先 / 退回 `added_at`、详情页只截到天的 `fmt_day`、线程没回传结果时的提示是否带上了仓库名（`disconnected_msg`）。
 
 `build.rs` 只用系统自带的 `rc.exe`（Windows Kits）把 `res/app.rc` 编成资源，把 `assets/udisktools.ico` 嵌进 exe——**不引 winres/embed-resource**；本机找不到 `rc.exe` 时只打印 warning，编译照常通过（只是 exe 没有图标）。
 

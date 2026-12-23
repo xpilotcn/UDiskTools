@@ -235,38 +235,17 @@ pub fn platform_of(name: &str) -> Platform {
 }
 
 /// 从资产名认形态
+///
+/// v1.84：判据搬到 `payload::classify_sized`（全项目唯一一份），这里只做
+/// `payload::Kind → Form` 的翻译，落盘语义不变。
 pub fn form_of(name: &str, size: u64) -> Form {
-    let n = name.to_ascii_lowercase();
-    let installer = n.contains("setup")
-        || n.contains("installer")
-        || n.contains("-install.")
-        || n.contains("_install.")
-        || n.ends_with(".msi");
-    if installer {
-        // 几百 KB 的 "setup.exe" 基本是在线引导器：它自己不干活，
-        // 联网再拖一个真正的包，放 U 盘上等于多一层依赖
-        if size > 0 && size < 300_000 {
-            return Form::Archive;
-        }
-        return Form::Installer;
+    match crate::payload::classify_sized(name, size) {
+        crate::payload::Kind::Installer => Form::Installer,
+        crate::payload::Kind::Portable => Form::Portable,
+        crate::payload::Kind::Single => Form::Single,
+        crate::payload::Kind::Bundle => Form::Bundle,
+        crate::payload::Kind::Archive => Form::Archive,
     }
-    if n.contains("portable") || n.contains("green") || n.contains("noinstall") {
-        return Form::Portable;
-    }
-    // 各平台的系统安装包：原样保存、双击交给系统装，不走"解压"这条线
-    if n.ends_with(".dmg")
-        || n.ends_with(".pkg")
-        || n.ends_with(".apk")
-        || n.ends_with(".aab")
-        || n.ends_with(".deb")
-        || n.ends_with(".rpm")
-    {
-        return Form::Bundle;
-    }
-    if n.ends_with(".exe") || n.ends_with(".msi") || (n.ends_with(".appimage")) {
-        return Form::Single;
-    }
-    Form::Archive
 }
 
 /// 是否是值得列出的资产（剔除校验文件、arm/32 位、非 Windows 的 arm 包）

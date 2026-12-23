@@ -26,10 +26,10 @@ pub fn is_archive(p: &Path) -> bool {
 ///
 /// v1.84：以前只认 `.exe`，`.msi` 落到"当压缩包复制成临时名"的分支，
 /// 接着找主程序必然找不到，报成「里没有找到 exe（解压后可能只有 dll/资源）」。
+///
+/// v1.84：后缀表搬到 `payload::is_exe_or_msi`（全项目唯一一份），这里只留名字给人读。
 pub fn is_single_file_payload(name: &str) -> bool {
-    let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-    let lower = base.to_ascii_lowercase();
-    lower.ends_with(".exe") || lower.ends_with(".msi")
+    crate::payload::is_exe_or_msi(name)
 }
 
 /// 找 7z.exe：先看 U 盘自带的 `tools\7z.exe`（便携优先），再看 PATH，最后看安装目录。

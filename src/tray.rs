@@ -57,11 +57,13 @@ struct NotifyIconDataW {
 }
 
 #[link(name = "shell32")]
+// SAFETY: shell32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn Shell_NotifyIconW(msg: u32, data: *mut NotifyIconDataW) -> i32;
 }
 
 #[link(name = "user32")]
+// SAFETY: user32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
     fn CallWindowProcW(prev: isize, hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize;
@@ -99,6 +101,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// SAFETY: `wnd_proc` 由系统在消息循环线程上调用；`hwnd` 是有效窗口句柄，其余参数按 Win32 约定给出。
 unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) -> isize {
     if msg == WM_TRAY {
         // lparam 低位是鼠标消息
@@ -106,11 +109,13 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
             0x0202 | 0x0203 => {
                 // WM_LBUTTONUP / WM_LBUTTONDBLCLK
                 FLAGS.fetch_or(FLAG_SHOW, Ordering::SeqCst);
+                // SAFETY: `hwnd` 来自消息参数，是本进程注册的隐藏窗口；`bring_back` 只做显示/置前。
                 unsafe { bring_back(hwnd) };
             }
             0x0205 => {
                 // WM_RBUTTONUP：先叫回窗口（最小化时 egui 没有帧，菜单得等它有帧才能画）
                 FLAGS.fetch_or(FLAG_MENU, Ordering::SeqCst);
+                // SAFETY: 同上，`WM_LBUTTONUP` 分支里的同一个 `hwnd`。
                 unsafe { bring_back(hwnd) };
             }
             _ => {}
@@ -119,6 +124,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
     }
     let prev = OLD_PROC.load(Ordering::SeqCst);
     if prev != 0 {
+        // SAFETY: `prev` 是 `SetWindowLongPtrW` 返回的原窗口过程，非 0 才转发；参数原样透传，符合子类化约定。
         return unsafe { CallWindowProcW(prev, hwnd, msg, wp, lp) };
     }
     0
@@ -129,8 +135,10 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, wp: usize, lp: isize) 
 /// 为什么不只发 `ViewportCommand`：窗口最小化或 `Visible(false)` 时 winit 不再派发
 /// 重绘，egui 的 `update` 不跑，托盘事件就永远读不到——所以恢复这一步必须发生在
 /// 窗口过程里（同步），egui 那边只做幂等补刀。
+// SAFETY: `hwnd` 由窗口过程传入，是系统给的有效句柄。
 unsafe fn bring_back(hwnd: isize) {
     let h = hwnd as *mut core::ffi::c_void;
+    // SAFETY: 前置条件见上面的函数级 SAFETY（hwnd 是本进程窗口）。
     unsafe {
         ShowWindow(h, 9); // SW_RESTORE
         ShowWindow(h, 5); // SW_SHOW（隐藏状态时 RESTORE 不顶用）
@@ -138,12 +146,15 @@ unsafe fn bring_back(hwnd: isize) {
     }
 }
 
+// SAFETY: `lp` 是 EnumWindows 回传的、调用方传入的 `*mut Vec<isize>`（见 `Tray::init`），同步枚举期间有效。
 unsafe extern "system" fn enum_cb(hwnd: *mut core::ffi::c_void, lp: isize) -> i32 {
     let me = std::process::id();
     let mut pid = 0u32;
     let h = hwnd as isize;
+    // SAFETY: `h` 由系统给出；`&mut pid` 是本地变量。
     unsafe { GetWindowThreadProcessId(h, &mut pid) };
     if pid == me {
+        // SAFETY: `lp` 就是 `Tray::init` 传出的 `*mut Vec<isize>`，只在本次同步枚举内被调用，独占可变借用成立。
         let out = unsafe { &mut *(lp as *mut Vec<isize>) };
         out.push(h);
     }
@@ -168,6 +179,7 @@ pub enum MenuPick {
 impl Tray {
     /// 建托盘图标。`tip` 是悬停文字（超过 64 个 UTF-16 会被截断，系统限制）。
     pub fn init(tip: &str) -> Option<Tray> {
+        // SAFETY: 窗口类注册、建窗、挂图标都在本函数同一条线程上完成；`EnumWindows` 用的 `wins` 是本地 Vec，枚举期间存活。
         unsafe {
             // 挑主窗口：优先「可见 + 有标题」的，退一步要「有标题」，再不行取第一个
             let mut wins: Vec<isize> = Vec::new();
@@ -228,6 +240,7 @@ impl Tray {
             let prev = SetWindowLongPtrW(
                 hwnd,
                 GWLP_WNDPROC,
+                // SAFETY: `wnd_proc` 的签名与 `WNDPROC` 一致，这里只取地址当函数指针传，不在此处调用。
                 wnd_proc as unsafe extern "system" fn(isize, u32, usize, isize) -> isize as usize
                     as isize,
             );
@@ -269,6 +282,7 @@ impl Tray {
 
     fn add(&mut self) -> bool {
         let mut d = self.data();
+        // SAFETY: `d` 是本地 `NOTIFYICONDATAW`，`cbSize` 已按结构体大小填好；`NIM_ADD` 会复制内容，不保留指针。
         unsafe { Shell_NotifyIconW(NIM_ADD, &mut d) != 0 }
     }
 
@@ -279,11 +293,13 @@ impl Tray {
         }
         self.tip = tip.to_string();
         let mut d = self.data();
+        // SAFETY: 同 `add`：本地结构体、`cbSize` 正确，`NIM_MODIFY` 只读本次调用期间的数据。
         unsafe { Shell_NotifyIconW(NIM_MODIFY, &mut d) };
     }
 
     fn remove(&mut self) {
         let mut d = self.data();
+        // SAFETY: 同上：本地结构体、`cbSize` 正确，`NIM_DELETE` 按 uID 删该图标。
         unsafe {
             Shell_NotifyIconW(NIM_DELETE, &mut d);
         }
@@ -296,6 +312,7 @@ impl Tray {
 
     /// 弹右键菜单（同步），返回用户选的那一项
     pub fn popup(&self) -> Option<MenuPick> {
+        // SAFETY: 弹菜单用的都是本地句柄（`CreatePopupMenu` 创建、用完 `DestroyMenu`），`d` 的 `cbSize` 已填。
         unsafe {
             let menu = CreatePopupMenu();
             if menu == 0 {
@@ -336,6 +353,7 @@ impl Tray {
 impl Drop for Tray {
     fn drop(&mut self) {
         self.remove();
+        // SAFETY: `icon` 只在 `own_icon` 为真时由 `add` 创建，`Drop` 里销毁一次，之后随结构体一起消失。
         unsafe {
             if self.own_icon && self.icon != 0 {
                 DestroyIcon(self.icon as *mut core::ffi::c_void);

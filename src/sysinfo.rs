@@ -143,6 +143,7 @@ pub fn disk_of(path: &std::path::Path) -> Option<DiskInfo> {
         .collect();
     let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
     let ok =
+        // SAFETY: `wide` 为 NUL 结尾宽字符串，三个 `&mut u64` 都是本地出参。
         unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free) };
     if ok == 0 || total == 0 {
         return None;
@@ -185,6 +186,7 @@ struct SystemInfo {
 }
 
 #[link(name = "kernel32")]
+// SAFETY: kernel32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn GlobalMemoryStatusEx(buf: *mut MemoryStatusEx) -> i32;
     fn GetSystemInfo(info: *mut SystemInfo);
@@ -218,6 +220,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "advapi32")]
+// SAFETY: advapi32 官方导出（注册表读取），签名照 windows.h。
 unsafe extern "system" {
     fn RegGetValueW(
         hkey: *mut c_void,
@@ -260,6 +263,7 @@ fn reg_dword(sub_key: &str, value: &str) -> Option<u32> {
     let v = wide(value);
     let mut out: u32 = 0;
     let mut cb: u32 = 4;
+    // SAFETY: `sk`/`v` 为 NUL 结尾宽字符串；`&mut out`/`&mut cb` 是本地出参，`cb` 先填 4（DWORD 字节数）。
     let rc = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE as *mut c_void,
@@ -284,6 +288,7 @@ fn reg_str(sub_key: &str, value: &str) -> Option<String> {
     let v = wide(value);
     let mut buf = [0u16; 1024];
     let mut cb: u32 = (buf.len() * 2) as u32;
+    // SAFETY: 同 `reg_dword`：宽字符串 + 本地出参，`cb` 先填缓冲区字节数。
     let rc = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE as *mut c_void,
@@ -309,6 +314,7 @@ fn reg_bin(sub_key: &str, value: &str) -> Option<Vec<u8>> {
     let v = wide(value);
     let mut buf = vec![0u8; 2048];
     let mut cb = buf.len() as u32;
+    // SAFETY: 同上：`cb` 是本地缓冲区长度，函数按需回写实际长度。
     let rc = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE as *mut c_void,
@@ -332,6 +338,7 @@ fn reg_subkeys(path: &str) -> Vec<String> {
     let mut out = Vec::new();
     let w = wide(path);
     let mut hkey: *mut c_void = std::ptr::null_mut();
+    // SAFETY: `w` 为 NUL 结尾宽字符串，`&mut hkey` 是本地出参；返回码非 0 就直接 return，不解引用。
     let rc = unsafe {
         RegOpenKeyExW(
             HKEY_LOCAL_MACHINE as *mut c_void,
@@ -348,6 +355,7 @@ fn reg_subkeys(path: &str) -> Vec<String> {
     loop {
         let mut name = [0u16; 256];
         let mut cb = name.len() as u32;
+        // SAFETY: `hkey` 来自上面 `RegOpenKeyExW` 的成功返回；`name` 是本地 256 长数组，`cb` 为其长度。
         let rc = unsafe {
             RegEnumKeyExW(
                 hkey,
@@ -370,6 +378,7 @@ fn reg_subkeys(path: &str) -> Vec<String> {
             break;
         }
     }
+    // SAFETY: `hkey` 是 `RegOpenKeyExW` 成功打开的键，读完关闭一次；失败路径提前 return，不会重复关。
     unsafe { RegCloseKey(hkey) };
     out
 }
@@ -396,6 +405,7 @@ fn collect_cpu() -> CpuInfo {
         processor_level: 0,
         processor_revision: 0,
     };
+    // SAFETY: `info` 是本地零初始化结构体，系统按 `SYSTEM_INFO` 大小整块写满。
     unsafe { GetSystemInfo(&mut info) };
 
     CpuInfo {
@@ -416,6 +426,7 @@ fn collect_mem() -> MemInfo {
         avail_virtual: 0,
         avail_extended_virtual: 0,
     };
+    // SAFETY: `dwLength` 已按 `MEMORYSTATUSEX` 大小填好，指针指向本地结构体。
     let ok = unsafe { GlobalMemoryStatusEx(&mut m) };
     if ok == 0 {
         return MemInfo::default();
@@ -450,6 +461,7 @@ fn collect_disks() -> Vec<DiskInfo> {
             .chain(std::iter::once(0))
             .collect();
         let (mut free_avail, mut total, mut total_free) = (0u64, 0u64, 0u64);
+        // SAFETY: 同 `disk_free`：宽字符串 + 本地出参。
         let ok = unsafe {
             GetDiskFreeSpaceExW(path.as_ptr(), &mut free_avail, &mut total, &mut total_free)
         };
@@ -504,6 +516,7 @@ fn collect_os() -> OsInfo {
 /// 失败返回空表——调用方据此回落到注册表，界面不显示假数据。
 fn smbios_table() -> Vec<u8> {
     const RSMB: u32 = 0x5253_4D42; // 'RSMB' = Raw SMBIOS
+    // SAFETY: 只调两次 `GetSystemFirmwareTable`：先问长度、再填本地 `buf`，缓冲区大小与请求完全一致。
     unsafe {
         let size = GetSystemFirmwareTable(RSMB, 0, std::ptr::null_mut(), 0);
         if size <= 8 {
@@ -756,6 +769,7 @@ fn disk_length_gb(n: u32) -> f64 {
     const OPEN_EXISTING: u32 = 3;
     const IOCTL_DISK_GET_DRIVE_GEOMETRY_EX: u32 = 0x0007_00A0;
     let path = wide(&format!(r"\\.\PhysicalDrive{n}"));
+    // SAFETY: `path` 是以 NUL 结尾的设备路径；`DeviceIoControl` 写入的是本地缓冲区，大小按结构体给出（见该函数注释）。
     unsafe {
         let h = CreateFileW(
             path.as_ptr(),

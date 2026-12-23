@@ -14,6 +14,12 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// v1.84：界面按窗口拆文件，这里只留子模块声明。
+/// `app/dl.rs`：下载中心面板（`dl_center`，原 1269 行）。
+mod dl;
+/// `app/settings_window.rs`：设置窗口（`settings_window`，原 1047 行）。
+mod settings_window;
+
 /// 图标显示边长（逻辑点），各视图的档位
 const ICON_SMALL_VIEW: f32 = 40.0;
 const ICON_ROW_DETAIL: f32 = 24.0;
@@ -44,6 +50,9 @@ struct Detail {
     pkg_id: String,
     /// L2 源内完整说明
     l2: L2,
+    /// v1.84：`l2` 每换一次就 +1。说明区的分页缓存拿它做失效判定——
+    /// 比每帧比对全文便宜，也不会漏掉「同样长度、只有中间几行改了」的更新。
+    l2_serial: u64,
     /// v1.38：L2 正文当前最多画多少行。默认 `L2_PREVIEW_LINES`，「继续查看」每次补
     /// `L2_MORE_LINES` 行，收起时折回首屏；`usize::MAX` = 不设限（`--show-doc` 截图用）
     l2_shown: usize,
@@ -63,6 +72,15 @@ struct Detail {
     /// v1.49：`Vars::Loading` 的起点。弱网时"读取中…"可能一挂十几秒，
     /// 界面据此显示已等多少秒，并在超过 `vars_slow_hint` 时给出提示与重试入口。
     vars_t0: Option<std::time::Instant>,
+}
+
+/// v1.84：换说明正文的唯一入口——顺手把 `l2_serial` 推进一格。
+///
+/// 说明区的分页缓存（`App::l2_page`）靠这个序号判失效：序号变了必然重建，
+/// 不用逐帧比对全文，也不会因为「长度一样、只有中间几行改了」而拿旧正文糊弄用户。
+fn set_l2(d: &mut Detail, l2: L2) {
+    d.l2_serial = d.l2_serial.wrapping_add(1);
+    d.l2 = l2;
 }
 
 /// v1.35：README 首屏最多渲染的行数。
@@ -333,8 +351,20 @@ pub struct LaunchArgs {
     pub fake_updbatch: bool,
     /// v1.25：启动即打开下载进度窗口（截图/自测用）
     pub show_dl: bool,
+    /// v1.84：`--stats` 每秒打帧率/帧耗时/重绘请求分档（查空闲占用用）
+    pub stats: bool,
     /// --bench 时不写 settings.json，避免污染真实偏好
     pub persist_prefs: bool,
+}
+
+/// v1.84：「刷新」后台重扫的回传包——每包新体积 + 两个计数（改了体积的、目录不见的）。
+///
+/// 单独起个名字而不是裸元组：通道两头都要写这三个字段，裸 `(Vec<(String,u64)>, usize, usize)`
+/// 既难读也过不了 clippy 的 `type_complexity`。
+struct RescanMsg {
+    sizes: Vec<(String, u64)>,
+    resized: usize,
+    missing: usize,
 }
 
 pub struct App {
@@ -346,6 +376,15 @@ pub struct App {
     apps_stat: Option<(u64, u64)>,
     apps_rx: Option<std::sync::mpsc::Receiver<(u64, u64)>>,
     apps_at: Option<Instant>,
+    /// v1.84：「刷新」时后台重扫每包体积的结果通道（`(id → 字节), 变化数, 缺目录数`）
+    rescan_rx: Option<std::sync::mpsc::Receiver<RescanMsg>>,
+    /// v1.84：详情说明区的分页缓存：`(包 id, 显示行数, 正文指纹, 总行数, 截好的正文)`。
+    ///
+    /// 以前每帧都在做 `lines().count()` + `collect::<Vec<_>>().join()`，40 KB 的
+    /// README 就是每帧一次全文扫描加一次 40 KB 拷贝；现在只在包/行数/正文变化时重建。
+    l2_page: Option<(String, usize, u64, usize, String)>,
+    /// v1.84：`--stats` 的帧率/重绘统计（None = 没开，零开销）
+    stats: Option<crate::stats::Stats>,
     cat: Option<String>,
     search: String,
     visible: Vec<usize>,
@@ -1211,6 +1250,14 @@ impl App {
             apps_stat: None,
             apps_rx: None,
             apps_at: None,
+            rescan_rx: None,
+            l2_page: None,
+            // v1.84：`--stats` 才装 observer，平时是 None，零开销
+            stats: if args.stats {
+                Some(crate::stats::Stats::install(ctx))
+            } else {
+                None
+            },
             // v1.50：启动恒落在「全部软件」；`--page home` 才直接进硬件信息页
             cat: if args.hw_start {
                 Some(VIEW_HW.to_string())
@@ -3550,6 +3597,7 @@ impl App {
         if self.readonly || self.shot.is_some() {
             return;
         }
+        let running_before = self.running_n();
         let mut guard = 0usize;
         while self.running_n() < self.max_dl() {
             guard += 1;
@@ -3581,7 +3629,11 @@ impl App {
                 Pend::Upd { pkg_id, to } => self.spawn_upd_job(ctx, pkg_id, to),
             }
         }
-        ctx.request_repaint();
+        // v1.84：只有这一帧真的起了新任务才请求重绘。以前这行是无条件的，
+        // 于是「空闲也按刷新率连轴重绘」——实测 120 帧/秒、单核 12%~25%。
+        if self.running_n() > running_before {
+            ctx.request_repaint();
+        }
     }
 
     /// v1.45：起一条"软件库更新"任务。
@@ -5286,1285 +5338,6 @@ impl App {
         }
     }
 
-    /// v1.37：Edge 风格的下载中心（顶栏下载按钮、状态栏进度条都打开这里）。
-    ///
-    /// 以前 GitHub 导入、其他版本下载、整包更新各自为政：前两个各有一个弹窗，
-    /// 更新只在状态栏留一行——想看"我到底在下什么"得挨个点，也分不清谁快谁卡。
-    /// 这里合成一张面板：一条任务一张小卡（类型图标 + 标题 + 状态、进度条、
-    /// 大小·速度·剩余、来源·落点、这一条自己的操作），底部是全局的取消/清理。
-    ///
-    /// v1.45：同一时刻可以有好几条在跑（上限来自设置），面板按 `dl → 排队 → var → upds → 整包更新`
-    /// 的顺序列，每条的暂停 / 继续 / 取消 / 移除都只作用于它自己。
-    fn dl_center(&mut self, ctx: &egui::Context) {
-        if !self.show_dl {
-            return;
-        }
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Kind {
-            Import,
-            Variant,
-            Apply,
-            /// v1.45：软件库更新（每包一条）
-            Upd,
-            /// v1.41：排队等前面那条结束，还没开始
-            Queued,
-        }
-        struct Item {
-            kind: Kind,
-            /// v1.45：这条任务在 `dl` / `var` / `upds` 里的 id（排队项没有）
-            id: Option<u64>,
-            title: String,
-            tag: String,
-            line: String,
-            note: String,
-            frac: f32,
-            live: bool,
-            bad: bool,
-            dir: Option<PathBuf>,
-            /// v1.41：这是排队项（不算"已结束"，也不占进度条）
-            queued: bool,
-            /// 排队项在 `gh_queue` 里的下标
-            qpos: Option<usize>,
-            /// v1.42：已暂停（进度条与百分比留在停手那一刻）
-            paused: bool,
-            /// v1.62：已经点过「取消」，线程还在收尾（最多 1.5 s）——
-            /// 这一栏不再给"取消"按钮，改成「取消中…」并压住整卡操作，防止连点
-            cancelling: bool,
-        }
-
-        let mut items: Vec<Item> = Vec::new();
-        for j in &self.dl {
-            let sn = j.live.snap();
-            let frac = if sn.total > 0 && sn.phase != ghimport::Phase::Api {
-                (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
-            } else if j.done.is_some() {
-                1.0
-            } else {
-                0.0
-            };
-            let mut line = String::new();
-            // v1.46：已经结束的任务不再显示"正在查最新 release…"这种进行中的话术
-            if sn.phase == ghimport::Phase::Api && j.done.is_none() {
-                line.push_str("正在查最新 release…");
-            } else if sn.total > 0 {
-                line.push_str(&format!(
-                    "{} / {}",
-                    human_bytes(sn.got),
-                    human_bytes(sn.total)
-                ));
-            } else if sn.got > 0 {
-                line.push_str(&human_bytes(sn.got));
-            }
-            if j.done.is_none() && sn.phase == ghimport::Phase::Download && j.speed > 1.0 {
-                line.push_str(&format!(" · {}/s", human_bytes(j.speed as u64)));
-                let left = sn.total.saturating_sub(sn.got) as f64 / j.speed;
-                if left.is_finite() && left > 0.5 && left < 3600.0 {
-                    line.push_str(&format!(" · 剩 {}", human_dur(left as u64)));
-                }
-            }
-            // v1.69：任务已结束（已导入/失败/取消）或暂停时不再挂 hint——
-            // 否则会出现「已导入 · 清单里已出现 X」下面还写着「来源 已解压，等待登记」
-            // 这种自相矛盾的残留（hint 是最后一步设的，收尾后没人清）。
-            let live_hint = j.done.is_none() && !j.paused && !j.live.cancelled();
-            if live_hint && !sn.hint.is_empty() {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&format!("来源 {}", sn.hint));
-            }
-            // v1.42：暂停中不再刷"已用"，那串秒数对停住的任务没有意义
-            if j.done.is_none() && !j.paused {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&format!("已用 {:.0}s", j.t0.elapsed().as_secs_f32()));
-            }
-            let (tag, bad, note) = match &j.done {
-                Some(Ok(n)) => ("已导入".to_string(), false, format!("清单里已出现 {n}")),
-                Some(Err(e)) => (
-                    if e == crate::fetch::PAUSED {
-                        "已取消".to_string()
-                    } else {
-                        "失败".to_string()
-                    },
-                    true,
-                    e.clone(),
-                ),
-                // v1.42：暂停与"进行中"要分开——暂停时线程已经退出，点的是「继续」
-                None if j.paused => (
-                    "已暂停".to_string(),
-                    false,
-                    "分片已保留，点「继续」接着下".to_string(),
-                ),
-                // v1.62：点了取消、线程还在收尾
-                None if j.live.cancelled() => (
-                    "取消中".to_string(),
-                    false,
-                    "已通知停手，分片随后清理".to_string(),
-                ),
-                None => ("进行中".to_string(), false, String::new()),
-            };
-            items.push(Item {
-                kind: Kind::Import,
-                id: Some(j.id),
-                title: j.title.clone(),
-                tag,
-                line,
-                note,
-                frac,
-                live: j.done.is_none() && !j.paused,
-                bad,
-                dir: Some(self.root.join("data").join("staging")),
-                queued: false,
-                qpos: None,
-                paused: j.paused,
-                cancelling: j.done.is_none() && j.live.cancelled(),
-            });
-        }
-        // v1.41：排队中的一键导入也列出来——点了"拉取并新建"却没动静，就是因为看不到它
-        for (i, q) in self.gh_queue.iter().enumerate() {
-            let title = match &q.asset {
-                Some(a) => format!("{} · {a}", q.repo),
-                None => format!("{} · 最新 release", q.repo),
-            };
-            items.push(Item {
-                kind: Kind::Queued,
-                id: None,
-                title,
-                tag: "排队中".to_string(),
-                line: format!("第 {} 位，有空位就自动开始", i + 1),
-                note: String::new(),
-                frac: 0.0,
-                live: false,
-                bad: false,
-                dir: None,
-                queued: true,
-                qpos: Some(i),
-                paused: false,
-                cancelling: false,
-            });
-        }
-        // v1.45：还没轮到槽位的变体 / 更新也列出来（不然"全部更新"点了像没反应）
-        for (i, p) in self.pend.iter().enumerate() {
-            let (title, kind) = match p {
-                Pend::Var { name, .. } => (name.clone(), Kind::Variant),
-                Pend::Upd { to, pkg_id } => {
-                    let name = self
-                        .catalog
-                        .packages
-                        .iter()
-                        .find(|x| &x.id == pkg_id)
-                        .map(|x| x.name.clone())
-                        .unwrap_or_else(|| pkg_id.clone());
-                    (
-                        if to.is_empty() {
-                            name
-                        } else {
-                            format!("{name} → {to}")
-                        },
-                        Kind::Upd,
-                    )
-                }
-            };
-            items.push(Item {
-                kind,
-                id: None,
-                title,
-                tag: "排队中".to_string(),
-                line: format!("第 {} 位，有空位就自动开始", i + 1),
-                note: String::new(),
-                frac: 0.0,
-                live: false,
-                bad: false,
-                dir: None,
-                queued: true,
-                // 变体 / 更新的排队项在 `pend` 里，用负数偏移区分（`queue_drop` 只认 gh_queue）
-                qpos: None,
-                paused: false,
-                cancelling: false,
-            });
-        }
-        for j in &self.var {
-            let sn = j.live.snap();
-            let frac = if sn.total > 0 {
-                (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
-            } else if j.done.is_some() {
-                1.0
-            } else {
-                0.0
-            };
-            let mut line = String::new();
-            if sn.total > 0 {
-                line.push_str(&format!(
-                    "{} / {}",
-                    human_bytes(sn.got),
-                    human_bytes(sn.total)
-                ));
-            } else if sn.got > 0 {
-                line.push_str(&human_bytes(sn.got));
-            }
-            if j.done.is_none() && j.speed > 1.0 {
-                line.push_str(&format!(" · {}/s", human_bytes(j.speed as u64)));
-                let left = sn.total.saturating_sub(sn.got) as f64 / j.speed;
-                if left.is_finite() && left > 0.5 && left < 3600.0 {
-                    line.push_str(&format!(" · 剩 {}", human_dur(left as u64)));
-                }
-            }
-            // v1.69：任务收尾后 `hint` 没人清（最后一步定的是"已解压，等待登记"），
-            // 会和「已导入」自相矛盾，只在进行中显示
-            let live_hint = j.done.is_none() && !j.paused && !j.live.cancelled();
-            if live_hint && !sn.hint.is_empty() {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&format!("来源 {}", sn.hint));
-            }
-            // v1.42：暂停中不再刷"已用"，那串秒数对停住的任务没有意义
-            if j.done.is_none() && !j.paused {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&format!("已用 {:.0}s", j.t0.elapsed().as_secs_f32()));
-            }
-            let (tag, bad, note) = match &j.done {
-                Some(Ok(_)) => {
-                    let mut n = if j.archive {
-                        "按原样保存压缩包，没有解压".to_string()
-                    } else {
-                        "文件已放好，双击即用".to_string()
-                    };
-                    if let Some(b) = &j.backup {
-                        let old = b
-                            .file_name()
-                            .map(|s| s.to_string_lossy().to_string())
-                            .unwrap_or_default();
-                        n.push_str(&format!("；同名旧文件已备份为 {old}"));
-                    }
-                    ("已保存".to_string(), false, n)
-                }
-                Some(Err(e)) => (
-                    if e == crate::fetch::PAUSED {
-                        "已取消".to_string()
-                    } else {
-                        "失败".to_string()
-                    },
-                    true,
-                    e.clone(),
-                ),
-                None if j.paused => (
-                    "已暂停".to_string(),
-                    false,
-                    "分片已保留，点「继续」接着下".to_string(),
-                ),
-                // v1.62：点了取消、线程还在收尾
-                None if j.live.cancelled() => (
-                    "取消中".to_string(),
-                    false,
-                    "已通知停手，分片随后清理".to_string(),
-                ),
-                None => ("进行中".to_string(), false, String::new()),
-            };
-            items.push(Item {
-                kind: Kind::Variant,
-                id: Some(j.id),
-                title: j.name.clone(),
-                tag,
-                line,
-                note,
-                frac,
-                live: j.done.is_none() && !j.paused,
-                bad,
-                dir: Some(j.dir.clone()),
-                queued: false,
-                qpos: None,
-                paused: j.paused,
-                cancelling: j.done.is_none() && j.live.cancelled(),
-            });
-        }
-        for j in &self.upds {
-            let sn = j.live.snap();
-            let frac = if sn.total > 0 {
-                (sn.got as f32 / sn.total as f32).clamp(0.0, 1.0)
-            } else if j.done.is_some() {
-                1.0
-            } else {
-                0.0
-            };
-            let mut line = String::new();
-            if sn.got > 0 {
-                line.push_str(&human_bytes(sn.got));
-                // v1.58：总量现在能拿到了，顺手把"已下 / 总量"补全，用户一眼能估还要多久
-                if sn.total > 0 {
-                    line.push_str(&format!(" / {}", human_bytes(sn.total)));
-                }
-            } else if sn.total > 0 && j.done.is_none() {
-                line.push_str(&format!("0 B / {}", human_bytes(sn.total)));
-            }
-            if j.done.is_none() && !j.paused && j.speed > 1.0 {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&format!("{}/s", human_bytes(j.speed as u64)));
-            }
-            if j.paused {
-                // v1.59：暂停后 hint 停在停手那一刻的步骤文案（常见是"下载中"），
-                // 再照原样显示会让人以为还在下，这里换成状态说明
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str("已暂停，分片已保留");
-            } else if !sn.hint.is_empty() {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&sn.hint);
-            }
-            if j.done.is_none() && !j.paused {
-                if !line.is_empty() {
-                    line.push_str(" · ");
-                }
-                line.push_str(&format!("已用 {:.0}s", j.t0.elapsed().as_secs_f32()));
-            }
-            let (tag, bad, note) = match &j.done {
-                Some(Ok(n)) => (
-                    "已更新".to_string(),
-                    false,
-                    format!("{n}（新版本 {}）", j.to_version),
-                ),
-                Some(Err(e)) => (
-                    if e == "已取消" {
-                        "已取消".to_string()
-                    } else {
-                        "失败".to_string()
-                    },
-                    true,
-                    e.clone(),
-                ),
-                None => (
-                    if j.paused {
-                        // v1.59：暂停中的不再显示"更新中"，否则用户看不出停没停
-                        "已暂停".to_string()
-                    } else if j.live.cancelled() {
-                        // v1.62：取消已下，线程还在收尾
-                        "取消中".to_string()
-                    } else {
-                        "更新中".to_string()
-                    },
-                    false,
-                    j.to_version.clone(),
-                ),
-            };
-            items.push(Item {
-                kind: Kind::Upd,
-                id: Some(j.id),
-                title: j.name.clone(),
-                tag,
-                line,
-                note,
-                frac,
-                live: j.done.is_none() && !j.paused,
-                bad,
-                dir: Some(self.root.clone()),
-                queued: false,
-                qpos: None,
-                paused: j.paused && j.done.is_none(),
-                cancelling: j.done.is_none() && j.live.cancelled(),
-            });
-        }
-        if matches!(self.apply, ApplyState::Running { .. })
-            && let Some(pr) = &self.apply_prog
-        {
-            let sn = pr.snap();
-            let frac = if sn.total > 0 {
-                sn.done as f32 / sn.total as f32
-            } else {
-                0.0
-            };
-            let line = if sn.cur.is_empty() {
-                format!("共 {} 个包，准备中…", sn.total)
-            } else {
-                format!("{}/{} · 正在处理 {}", sn.done, sn.total, sn.cur)
-            };
-            items.push(Item {
-                kind: Kind::Apply,
-                id: None,
-                title: format!("更新 {} 个软件包", sn.total),
-                tag: if pr.is_paused() {
-                    "已暂停".to_string()
-                } else {
-                    "更新中".to_string()
-                },
-                line,
-                note: if sn.fail > 0 {
-                    format!("已失败 {} 个", sn.fail)
-                } else {
-                    String::new()
-                },
-                frac,
-                live: true,
-                bad: false,
-                dir: Some(self.root.clone()),
-                queued: false,
-                qpos: None,
-                paused: false,
-                cancelling: false,
-            });
-        }
-
-        let s = theme::scale();
-        let screen = ctx.content_rect();
-        let w = (410.0 * s).min((screen.width() - 32.0).max(300.0));
-        // 锚在顶栏下载按钮下方（按钮位置由 top_bar 每帧登记）；
-        // 取不到时退回右上角，保证面板不会跑到窗口外。
-        let pos = match self.dl_btn_rect {
-            Some(r) => {
-                let x = (r.right() - w).clamp(
-                    screen.min.x + 8.0,
-                    (screen.max.x - w - 8.0).max(screen.min.x + 8.0),
-                );
-                egui::pos2(x, r.bottom() + 8.0)
-            }
-            None => egui::pos2(
-                (screen.max.x - w - 14.0).max(screen.min.x + 8.0),
-                screen.min.y + 56.0,
-            ),
-        };
-        let max_h = (screen.max.y - pos.y - 12.0).max(170.0);
-
-        let mut close = false;
-        // v1.45：这一帧里对某一条任务的动作（只认第一次点击，避免同帧串台）
-        // 用元组而不是自定义枚举字段，是为了让它和下面的 apply 全局开关分开
-        let mut job_act: Option<(u64, JobAct)> = None;
-        // v1.46：底部「全部重试」收集到的任务 id
-        let mut retry_all: Vec<u64> = Vec::new();
-        // v1.45：「全部取消」：所有在跑 / 暂停的任务一起停
-        let mut cancel_all = false;
-        let mut clear_done = false;
-        let mut queue_drop: Option<usize> = None;
-        let mut queue_clear = false;
-        let mut toggle_pause = false;
-        let mut cancel_apply = false;
-        // v1.59：更新批量的「全部暂停 / 全部继续」
-        let mut pause_all_upd = false;
-        let mut resume_all_upd = false;
-        let mut open_path: Option<PathBuf> = None;
-
-        egui::Area::new(egui::Id::unique("dl_center"))
-            .order(egui::Order::Foreground)
-            .fixed_pos(pos)
-            .show(ctx, |ui| {
-                let p = theme::pal(ui);
-                egui::Frame::new()
-                    .fill(p.card)
-                    .stroke(egui::Stroke::new(1.0, p.line))
-                    .corner_radius(egui::CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(12, 10))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 22,
-                        spread: 0,
-                        color: Color32::from_black_alpha(if p.dark { 96 } else { 30 }),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(w - 24.0);
-                        // ---- 标题行
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("下载")
-                                    .size(theme::fs(14.0))
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            let live_n = items.iter().filter(|i| i.live).count();
-                            if live_n > 0 {
-                                ui.label(
-                                    egui::RichText::new(format!("{live_n} 项进行中"))
-                                        .size(theme::fs(10.5))
-                                        .color(p.muted),
-                                );
-                            }
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if close_x(ui, p, "收起面板（任务继续跑，点右上角下载按钮再看）").clicked()
-                                    {
-                                        close = true;
-                                    }
-                                    // v1.46：打开下载目录挪到标题行，底部那一排就不用挤了
-                                    ui.add_space(2.0);
-                                    if act_button(
-                                        ui,
-                                        p,
-                                        Some(Icon::Folder),
-                                        "",
-                                        ActKind::Link,
-                                        "打开下载目录（下载与解压的临时区）",
-                                    )
-                                    .clicked()
-                                    {
-                                        open_path =
-                                            Some(self.root.join("data").join("staging"));
-                                    }
-                                },
-                            );
-                        });
-                        ui.add_space(4.0);
-                        ui.separator();
-
-                        // ---- 任务列表
-                        egui::ScrollArea::vertical()
-                            .max_height((max_h - 76.0 * s).max(90.0))
-                            .auto_shrink([false, true])
-                            .id_salt("dl_center_scroll")
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                if items.is_empty() {
-                                    ui.add_space(14.0);
-                                    ui.label(
-                                        egui::RichText::new("没有正在进行的下载或更新")
-                                            .size(theme::fs(11.8))
-                                            .color(p.text2),
-                                    );
-                                    ui.add_space(3.0);
-                                    ui.label(
-                                        egui::RichText::new(
-                                            "新建软件包时贴 GitHub 地址、或在详情页「其他版本」里点下载，任务都会出现在这里。",
-                                        )
-                                        .size(theme::fs(10.3))
-                                        .color(p.muted),
-                                    );
-                                    ui.add_space(14.0);
-                                }
-                                for it in &items {
-                                    egui::Frame::new()
-                                        .fill(p.inner)
-                                        .corner_radius(egui::CornerRadius::same(10))
-                                        .inner_margin(egui::Margin::symmetric(10, 8))
-                                        .show(ui, |ui| {
-                                            ui.set_width(ui.available_width());
-                                            // 第一行：类型圆图标 + 标题 + 右侧百分比
-                                            ui.horizontal(|ui| {
-                                                let (r, _) = ui.allocate_exact_size(
-                                                    egui::vec2(20.0 * s, 20.0 * s),
-                                                    Sense::hover(),
-                                                );
-                                                ui.painter().circle_filled(r.center(), 10.0 * s, p.card);
-                                                let (ic, col) = match it.kind {
-                                                    Kind::Import => (Icon::Download, p.accent_dark),
-                                                    Kind::Variant => (Icon::Download, p.text2),
-                                                    Kind::Apply => (Icon::Refresh, p.accent_dark),
-                                                    Kind::Upd => (Icon::Refresh, p.accent_dark),
-                                                    Kind::Queued => (Icon::Download, p.muted),
-                                                };
-                                                paint_glyph(ui.painter(), r.center(), 5.6 * s, ic, col);
-                                                ui.add_space(2.0);
-                                                ui.vertical(|ui| {
-                                                    ui.label(
-                                                        egui::RichText::new(&it.title)
-                                                            .size(theme::fs(11.8))
-                                                            .strong()
-                                                            .color(p.text),
-                                                    );
-                                                    let tagc = if it.bad {
-                                                        p.warn
-                                                    } else if it.live {
-                                                        p.text2
-                                                    } else {
-                                                        p.accent_dark
-                                                    };
-                                                    ui.label(
-                                                        egui::RichText::new(&it.tag)
-                                                            .size(theme::fs(10.0))
-                                                            .color(tagc),
-                                                    );
-                                                });
-                                                ui.with_layout(
-                                                    egui::Layout::right_to_left(egui::Align::Min),
-                                                    |ui| {
-                                                        // v1.58：算不出百分比时（总量未知）不显示 0%，
-                                                        // 免得用户以为卡死在起点
-                                                        if it.paused || (it.live && it.frac > 0.0) {
-                                                            ui.label(
-                                                                egui::RichText::new(format!(
-                                                                    "{:.0}%",
-                                                                    it.frac * 100.0
-                                                                ))
-                                                                .size(theme::fs(12.0))
-                                                                .strong()
-                                                                .color(if it.paused {
-                                                                    p.muted
-                                                                } else {
-                                                                    p.text
-                                                                }),
-                                                            );
-                                                        }
-                                                    },
-                                                );
-                                            });
-                                            if it.live || it.paused {
-                                                ui.add_space(5.0);
-                                                let col = if it.paused || it.cancelling {
-                                                    p.muted
-                                                } else if it.kind == Kind::Apply {
-                                                    p.accent_dark
-                                                } else {
-                                                    p.accent
-                                                };
-                                                // v1.58：还算不出百分比（总量未知，或整包更新刚进第一个包）
-                                                // 时画一段匀速滑过的光带，表明"在动"，而不是一条空槽像卡死
-                                                if it.live && !it.cancelling && it.frac <= 0.0 {
-                                                    thin_bar_indet(
-                                                        ui,
-                                                        p,
-                                                        col,
-                                                        ui.input(|i| i.time) as f32,
-                                                    );
-                                                    ui.ctx().request_repaint();
-                                                } else {
-                                                    thin_bar(ui, p, it.frac, col);
-                                                }
-                                            }
-                                            if !it.line.is_empty() {
-                                                ui.add_space(3.0);
-                                                ui.label(
-                                                    egui::RichText::new(&it.line)
-                                                        .size(theme::fs(10.2))
-                                                        .color(p.text2),
-                                                );
-                                            }
-                                            if !it.note.is_empty() {
-                                                ui.label(
-                                                    egui::RichText::new(&it.note)
-                                                        .size(theme::fs(10.0))
-                                                        .color(if it.bad { p.warn } else { p.muted }),
-                                                );
-                                            }
-                                            // 第二行：这一条自己的操作
-                                            ui.add_space(4.0);
-                                            ui.horizontal(|ui| {
-                                                // v1.62：点过取消的这一栏立刻变「取消中…」，
-                                                // 按钮收起——之前能连点，越点越让人以为没生效
-                                                if it.cancelling {
-                                                    ui.label(
-                                                        egui::RichText::new("取消中…")
-                                                            .size(theme::fs(10.5))
-                                                            .color(p.muted),
-                                                    );
-                                                } else {
-                                                match it.kind {
-                                                    Kind::Import => {
-                                                        if it.live {
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Pause),
-                                                                "暂停",
-                                                                ActKind::Link,
-                                                                "停在当前数据块，已下的部分保留，随时可以继续",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Pause));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Close),
-                                                                "取消下载",
-                                                                ActKind::Link,
-                                                                "取消后已下载的临时文件会被清掉",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Cancel));
-                                                            }
-                                                        } else if it.paused {
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Play),
-                                                                "继续",
-                                                                ActKind::Link,
-                                                                "从已下的部分接着下（断点续传）",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Resume));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Close),
-                                                                "取消并清理",
-                                                                ActKind::Link,
-                                                                "删掉已下的分片与续传记录",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Cancel));
-                                                            }
-                                                        } else {
-                                                            // v1.46：失败/取消过的才给"重试"
-                                                            if it.bad
-                                                                && act_button(
-                                                                    ui,
-                                                                    p,
-                                                                    Some(Icon::Refresh),
-                                                                    "重试",
-                                                                    ActKind::Tonal,
-                                                                    "按原来的仓库与分类重新提交到下载队列",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                job_act = Some((
-                                                                    it.id.unwrap_or(0),
-                                                                    JobAct::Retry,
-                                                                ));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                None,
-                                                                "移除记录",
-                                                                ActKind::Link,
-                                                                "只从列表移除，不影响已导入的包",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((
-                                                                    it.id.unwrap_or(0),
-                                                                    JobAct::Drop,
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                    Kind::Variant => {
-                                                        if it.live {
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Pause),
-                                                                "暂停",
-                                                                ActKind::Link,
-                                                                "停在当前数据块，已下的部分保留，随时可以继续",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Pause));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                None,
-                                                                "取消下载",
-                                                                ActKind::Link,
-                                                                "取消后已下载的部分会被删掉",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Cancel));
-                                                            }
-                                                        } else if it.paused {
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Play),
-                                                                "继续",
-                                                                ActKind::Link,
-                                                                "从已下的部分接着下（断点续传）",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Resume));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Close),
-                                                                "取消并清理",
-                                                                ActKind::Link,
-                                                                "删掉已下的分片，旧版备份送回原位",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((it.id.unwrap_or(0), JobAct::Cancel));
-                                                            }
-                                                        } else {
-                                                            if it.bad
-                                                                && act_button(
-                                                                    ui,
-                                                                    p,
-                                                                    Some(Icon::Refresh),
-                                                                    "重试",
-                                                                    ActKind::Tonal,
-                                                                    "重新下载这个版本，从头开始（会先清掉残留分片）",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                job_act = Some((
-                                                                    it.id.unwrap_or(0),
-                                                                    JobAct::Retry,
-                                                                ));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                None,
-                                                                "移除记录",
-                                                                ActKind::Link,
-                                                                "只从列表移除，已保存的文件不动",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((
-                                                                    it.id.unwrap_or(0),
-                                                                    JobAct::Drop,
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                    // v1.59：更新任务也能暂停了（分片保留，继续走 Range 续传）
-                                                    Kind::Upd => {
-                                                        if it.live
-                                                            && act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Pause),
-                                                                "暂停",
-                                                                ActKind::Link,
-                                                                "停在当前数据块，已下的部分保留，随时可以继续",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            job_act = Some((
-                                                                it.id.unwrap_or(0),
-                                                                JobAct::Pause,
-                                                            ));
-                                                        }
-                                                        if it.paused
-                                                            && act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Play),
-                                                                "继续",
-                                                                ActKind::Link,
-                                                                "从已下的部分接着下（断点续传）",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            job_act = Some((
-                                                                it.id.unwrap_or(0),
-                                                                JobAct::Resume,
-                                                            ));
-                                                        }
-                                                        if (it.live || it.paused)
-                                                            && act_button(
-                                                                ui,
-                                                                p,
-                                                                Some(Icon::Close),
-                                                                "取消更新",
-                                                                ActKind::Link,
-                                                                "放弃这个包的更新并清掉已下的分片；已替换的文件不回滚，清单保持旧版本",
-                                                            )
-                                                            .clicked()
-                                                        {
-                                                            job_act = Some((
-                                                                it.id.unwrap_or(0),
-                                                                JobAct::Cancel,
-                                                            ));
-                                                        }
-                                                        if !it.live && !it.paused {
-                                                            // v1.46：更新失败的可以再排一次
-                                                            if it.bad
-                                                                && act_button(
-                                                                    ui,
-                                                                    p,
-                                                                    Some(Icon::Refresh),
-                                                                    "重试",
-                                                                    ActKind::Tonal,
-                                                                    "重新提交这个包的更新，仍然走队列限流",
-                                                                )
-                                                                .clicked()
-                                                            {
-                                                                job_act = Some((
-                                                                    it.id.unwrap_or(0),
-                                                                    JobAct::Retry,
-                                                                ));
-                                                            }
-                                                            if act_button(
-                                                                ui,
-                                                                p,
-                                                                None,
-                                                                "移除记录",
-                                                                ActKind::Link,
-                                                                "只从列表移除，不动已更新的文件",
-                                                            )
-                                                            .clicked()
-                                                            {
-                                                                job_act = Some((
-                                                                    it.id.unwrap_or(0),
-                                                                    JobAct::Drop,
-                                                                ));
-                                                            }
-                                                        }
-                                                    }
-                                                    Kind::Apply => {
-                                                        let paused = self
-                                                            .apply_prog
-                                                            .as_ref()
-                                                            .is_some_and(|x| x.is_paused());
-                                                        if act_button(
-                                                            ui,
-                                                            p,
-                                                            Some(if paused {
-                                                                Icon::Play
-                                                            } else {
-                                                                Icon::Pause
-                                                            }),
-                                                            if paused { "继续" } else { "暂停" },
-                                                            ActKind::Link,
-                                                            "当前包做完后停在包边界，不会留下半个文件",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            toggle_pause = true;
-                                                        }
-                                                        if act_button(
-                                                            ui,
-                                                            p,
-                                                            None,
-                                                            "取消更新",
-                                                            ActKind::Link,
-                                                            "已完成的包保留，未开始的包跳过",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            cancel_apply = true;
-                                                        }
-                                                    }
-                                                    // v1.41：还没开始的任务只能出队
-                                                    Kind::Queued => {
-                                                        if act_button(
-                                                            ui,
-                                                            p,
-                                                            Some(Icon::Close),
-                                                            "移出队列",
-                                                            ActKind::Link,
-                                                            "只是不下了，什么都没下载",
-                                                        )
-                                                        .clicked()
-                                                        {
-                                                            queue_drop = it.qpos;
-                                                        }
-                                                    }
-                                                }
-                                                } // else：这一条正在取消，按钮先收起
-                                                if let Some(d) = &it.dir
-                                                    && act_button(
-                                                        ui,
-                                                        p,
-                                                        Some(Icon::Folder),
-                                                        "打开目录",
-                                                        ActKind::Link,
-                                                        &d.display().to_string(),
-                                                    )
-                                                    .clicked()
-                                                {
-                                                    open_path = Some(d.clone());
-                                                }
-                                            });
-                                        });
-                                    ui.add_space(6.0);
-                                }
-                            });
-
-                        // ---- 底部全局操作
-                        // v1.59：更新批量的「总进度」放在这里，一眼能看出整批还剩多少
-                        if let Some((b_done, b_total, b_frac)) = self.batch_progress() {
-                            ui.add_space(2.0);
-                            ui.separator();
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    egui::RichText::new(format!("更新总进度 {b_done}/{b_total} 包"))
-                                        .size(theme::fs(10.5))
-                                        .color(p.text2),
-                                );
-                                ui.with_layout(
-                                    egui::Layout::right_to_left(egui::Align::Center),
-                                    |ui| {
-                                        ui.label(
-                                            egui::RichText::new(format!("{:.0}%", b_frac * 100.0))
-                                                .size(theme::fs(10.5))
-                                                .strong()
-                                                .color(p.text),
-                                        );
-                                        if let Some(n) = {
-                                            let n = self.batch_paused_n();
-                                            if n > 0 { Some(n) } else { None }
-                                        } {
-                                            ui.label(
-                                                egui::RichText::new(format!("暂停 {n}"))
-                                                    .size(theme::fs(10.0))
-                                                    .color(p.muted),
-                                            );
-                                        }
-                                    },
-                                );
-                            });
-                            ui.add_space(3.0);
-                            thin_bar(ui, p, b_frac, p.accent_dark);
-                            // v1.59：这一批的暂停/继续也放在这里，跟面板里的按钮一致
-                            let b_live = self.batch_live();
-                            let b_paused = self.batch_paused_n();
-                            if b_live || b_paused > 0 {
-                                ui.add_space(3.0);
-                                ui.horizontal(|ui| {
-                                    if b_paused > 0
-                                        && act_button(
-                                            ui,
-                                            p,
-                                            Some(Icon::Play),
-                                            &format!("继续全部更新（{b_paused}）"),
-                                            ActKind::Link,
-                                            "所有暂停中的更新一起接着下（断点续传）",
-                                        )
-                                        .clicked()
-                                    {
-                                        resume_all_upd = true;
-                                    }
-                                    if b_live
-                                        && act_button(
-                                            ui,
-                                            p,
-                                            Some(Icon::Pause),
-                                            "暂停全部更新",
-                                            ActKind::Link,
-                                            "正在下的全部停在当前数据块，已下的部分保留",
-                                        )
-                                        .clicked()
-                                    {
-                                        pause_all_upd = true;
-                                    }
-                                });
-                            }
-                        }
-                        // v1.62：已经点了取消、线程还在收尾的单独计，不再算"进行中"
-                        let cancelling_n = items.iter().filter(|i| i.cancelling).count();
-                        let live_n = items.iter().filter(|i| i.live && !i.cancelling).count();
-                        // v1.42：暂停项既不算"进行中"也不算"已完成"，单独计
-                        let paused_n = items.iter().filter(|i| i.paused).count();
-                        // v1.41：排队项既不是"进行中"也不是"已完成"，单独算，别让"清除已完成"亮着
-                        let done_n = items
-                            .iter()
-                            .filter(|i| !i.live && !i.queued && !i.paused && !i.cancelling)
-                            .count();
-                        let queued_n = items.iter().filter(|i| i.queued).count();
-                        // v1.46：可以重试的（失败了或被打断，且已经不在跑）
-                        let retry_ids: Vec<u64> = items
-                            .iter()
-                            .filter(|i| i.bad && !i.live && !i.paused && !i.queued)
-                            .filter_map(|i| i.id)
-                            .collect();
-                        if live_n > 0 || done_n > 0 || queued_n > 0 || paused_n > 0 || cancelling_n > 0 {
-                            ui.add_space(2.0);
-                            ui.separator();
-                            // v1.46：按钮从 3 个变成最多 5 个，窄窗口下用换行布局，
-                            // 免得最右边的「下载目录」被前一个按钮压住
-                            ui.horizontal_wrapped(|ui| {
-                                // v1.62：取消已经在收尾的，明确写出来，别让人以为没点上
-                                if cancelling_n > 0 {
-                                    ui.label(
-                                        egui::RichText::new(format!("取消中 {cancelling_n}…"))
-                                            .size(theme::fs(10.2))
-                                            .color(p.muted),
-                                    );
-                                }
-                                if !retry_ids.is_empty()
-                                    && act_button(
-                                        ui,
-                                        p,
-                                        Some(Icon::Refresh),
-                                        &format!("全部重试（{}）", retry_ids.len()),
-                                        ActKind::Tonal,
-                                        "把列表里失败/被取消的任务全部重新提交，按「同时下载数量」依次跑",
-                                    )
-                                    .clicked()
-                                {
-                                    retry_all = retry_ids.clone();
-                                }
-                                if live_n + paused_n > 0
-                                    && act_button(
-                                        ui,
-                                        p,
-                                        None,
-                                        &format!("全部取消（{}）", live_n + paused_n),
-                                        ActKind::Link,
-                                        "取消所有正在进行的下载与更新（暂停中的一并清掉）",
-                                    )
-                                    .clicked()
-                                {
-                                    cancel_all = true;
-                                    cancel_apply = true;
-                                }
-                                if done_n > 0
-                                    && act_button(
-                                        ui,
-                                        p,
-                                        None,
-                                        &format!("清除已完成（{done_n}）"),
-                                        ActKind::Link,
-                                        "把结束态的任务从列表里清掉",
-                                    )
-                                    .clicked()
-                                {
-                                    clear_done = true;
-                                }
-                                if queued_n > 0
-                                    && act_button(
-                                        ui,
-                                        p,
-                                        None,
-                                        &format!("清空队列（{queued_n}）"),
-                                        ActKind::Link,
-                                        "还没开始的任务全部撤掉，正在下的那条不受影响",
-                                    )
-                                    .clicked()
-                                {
-                                    queue_clear = true;
-                                }
-                            });
-                        }
-                    });
-            });
-
-        // v1.45：某一条任务上的动作（暂停 / 继续 / 取消 / 移除），只作用于它自己
-        if let Some((id, act)) = job_act {
-            self.apply_job_act(ctx, id, act);
-        }
-        // v1.59：下载中心里的「暂停全部更新 / 继续全部更新」
-        if pause_all_upd {
-            let mut n = 0usize;
-            for j in &self.upds {
-                if j.done.is_none() && !j.paused {
-                    j.live.pause();
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                self.status = format!("正在暂停 {n} 个更新…");
-            }
-        }
-        if resume_all_upd {
-            let ids: Vec<u64> = self
-                .upds
-                .iter()
-                .filter(|j| j.paused && j.done.is_none())
-                .map(|j| j.id)
-                .collect();
-            let n = ids.len();
-            for id in ids {
-                self.resume_upd(ctx, id);
-            }
-            if n > 0 {
-                self.status = format!("继续 {n} 个更新（断点续传）");
-            }
-        }
-        // v1.46：全部重试——逐条走和单条重试完全相同的路径，
-        // 所以「同时下载数量」的限流照样生效，多出来的会进队列。
-        if !retry_all.is_empty() {
-            let n = retry_all.len();
-            for id in retry_all {
-                self.retry_job(ctx, id);
-            }
-            self.status = format!("已重新提交 {n} 个任务");
-            ctx.request_repaint();
-        }
-        if cancel_all {
-            use std::sync::atomic::Ordering::Relaxed;
-            let paused_dl: Vec<u64> = self
-                .dl
-                .iter()
-                .filter(|j| j.paused && j.done.is_none())
-                .map(|j| j.id)
-                .collect();
-            let paused_var: Vec<u64> = self
-                .var
-                .iter()
-                .filter(|j| j.paused && j.done.is_none())
-                .map(|j| j.id)
-                .collect();
-            // v1.59：暂停中的更新线程已经退出了，置 cancel 不再有用，得整条丢掉
-            let paused_upd: Vec<u64> = self
-                .upds
-                .iter()
-                .filter(|j| j.paused && j.done.is_none())
-                .map(|j| j.id)
-                .collect();
-            for j in &self.dl {
-                j.live.cancel.store(true, Relaxed);
-            }
-            for j in &self.var {
-                j.live.cancel.store(true, Relaxed);
-            }
-            for j in &self.upds {
-                j.live.cancel.store(true, Relaxed);
-            }
-            for id in paused_dl {
-                self.discard_import(id);
-            }
-            for id in paused_var {
-                self.discard_var(id);
-            }
-            for id in paused_upd {
-                self.discard_upd(id);
-            }
-            self.status = "正在取消所有下载与更新…".to_string();
-            // v1.62：立刻重画，让每条马上变成「取消中…」，不用等下一次鼠标事件
-            ctx.request_repaint();
-        }
-        if cancel_apply {
-            if let Some(pr) = self.apply_prog.as_ref() {
-                pr.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-            self.status = "正在取消更新（已完成的包保留）…".to_string();
-        }
-        if toggle_pause && let Some(pr) = self.apply_prog.as_ref() {
-            pr.toggle_pause();
-            self.status = if pr.is_paused() {
-                "更新已暂停：当前包做完后停下".to_string()
-            } else {
-                "更新已继续".to_string()
-            };
-        }
-        if clear_done {
-            self.dl.retain(|j| j.done.is_none() || j.fake);
-            self.var.retain(|j| j.done.is_none());
-            self.upds.retain(|j| j.done.is_none());
-            // v1.41：清完已完成的那些，队列里的下一条马上接上
-            self.pump_jobs(ctx);
-        }
-        if let Some(i) = queue_drop
-            && let Some(q) = self.gh_queue.remove(i)
-        {
-            self.status = format!("已把 {} 移出队列", q.repo);
-            crate::log::info(format!("GitHub 导入出队：{}", q.repo));
-            self.save_queue();
-        }
-        if queue_clear && !self.gh_queue.is_empty() {
-            let n = self.gh_queue.len();
-            self.gh_queue.clear();
-            self.status = format!("已清空队列（{n} 个任务未开始）");
-            crate::log::info(format!("GitHub 导入队列已清空：{n} 个"));
-            self.save_queue();
-        }
-        if let Some(d) = open_path {
-            let _ = crate::shell::open_dir(&d);
-        }
-        if close {
-            self.show_dl = false;
-        }
-    }
-
     /// v1.55：点「拉取并新建」时先探一遍这个仓库有哪些 Windows 版本，
     /// 拿回来摆成「下载清单」让用户勾——不再替用户决定安装版还是便携版。
     fn begin_pick(&mut self, ctx: &egui::Context, url: &str, cat: String) {
@@ -7212,12 +5985,74 @@ impl App {
     /// 现在三件事一起做：① 以磁盘清单为准重读（含设置、硬件、磁盘容量）；
     /// ② 逐包重算磁盘上的真实占用，变了就写回并重建界面；
     /// ③ 把结果说清楚——状态栏 + toast，不再靠一行小字传递"我干了活"。
-    fn refresh_from_disk(&mut self) {
+    fn refresh_from_disk(&mut self, ctx: &egui::Context) {
         // ① 清单、设置、硬件信息、磁盘容量全部重读
         self.reload();
 
-        // ② 逐包核对磁盘：体积变了就更新，目录没了就记一笔
-        let (resized, missing) = rescan_pkg_sizes(&mut self.catalog.packages, &self.root);
+        // ② 逐包核对磁盘：体积变了就更新，目录没了就记一笔。
+        // v1.84：这一步挪到后台线程——实测 apps 树 4 千个文件 / 1.7 GB，
+        // 在界面线程里逐包递归会把点击"刷新"变成一次明显卡顿。
+        self.icons.clear();
+        self.rebuild();
+        self.start_rescan(ctx);
+
+        // ③ 说清楚在干什么（结果由后台线程回报后补全）
+        let (n, c) = (self.catalog.packages.len(), self.catalog.categories.len());
+        let msg = format!("已刷新：{n} 个包 / {c} 个分类，正在核对磁盘占用…");
+        self.status = msg.clone();
+        self.toast = Some((msg, Instant::now()));
+        crate::log::info("手动刷新：清单已重载，体积核对转到后台");
+    }
+
+    /// v1.84：后台重扫所有包的磁盘占用（`refresh_from_disk` 的第二步）。
+    ///
+    /// 线程里跑的是同一份 `rescan_pkg_sizes`（纯函数、带单测），
+    /// 回来只把「id → 新体积」和两个计数交回界面线程，写盘与重建都在主线程做。
+    fn start_rescan(&mut self, ctx: &egui::Context) {
+        if self.readonly {
+            return;
+        }
+        let root = self.root.clone();
+        let mut pkgs = self.catalog.packages.clone();
+        let ctx2 = ctx.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.rescan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let (resized, missing) = rescan_pkg_sizes(&mut pkgs, &root);
+            let sizes: Vec<(String, u64)> =
+                pkgs.iter().map(|p| (p.id.clone(), pkg_size(p))).collect();
+            let _ = tx.send(RescanMsg {
+                sizes,
+                resized,
+                missing,
+            });
+            ctx2.request_repaint();
+        });
+    }
+
+    /// 收后台体积重扫的结果：写回清单、落盘、重建界面、给出 toast
+    fn poll_rescan(&mut self) {
+        let Some(rx) = &self.rescan_rx else {
+            return;
+        };
+        let Ok(RescanMsg {
+            sizes,
+            resized,
+            missing,
+        }) = rx.try_recv()
+        else {
+            return;
+        };
+        self.rescan_rx = None;
+        for (id, bytes) in sizes {
+            if let Some(p) = self.catalog.packages.iter_mut().find(|p| p.id == id)
+                && bytes > 0
+                && bytes != pkg_size(p)
+            {
+                p.extra
+                    .insert("size_bytes".to_string(), serde_json::json!(bytes));
+            }
+        }
         if resized > 0
             && !self.readonly
             && self.shot.is_none()
@@ -7225,11 +6060,8 @@ impl App {
         {
             crate::log::warn(format!("刷新后回写清单失败：{e}"));
         }
-        // 图标按 exe 路径缓存：文件被换过（或整个目录刚补回来）时要重取
-        self.icons.clear();
         self.rebuild();
 
-        // ③ 说清楚刷到了什么
         let (n, c) = (self.catalog.packages.len(), self.catalog.categories.len());
         let mut msg = format!("已刷新：{n} 个包 / {c} 个分类");
         if resized > 0 {
@@ -7240,7 +6072,7 @@ impl App {
         }
         self.status = msg.clone();
         self.toast = Some((msg, Instant::now()));
-        crate::log::info("手动刷新完成");
+        crate::log::info("手动刷新完成（后台体积重扫）");
     }
 
     /// v1.83：窗口底部居中的反馈条，3 秒后自动消失。
@@ -7327,7 +6159,7 @@ impl App {
         let name = self.catalog.packages[idx].id.clone();
         let tex = self.exe_path(idx).and_then(|p| {
             if !p.is_file() {
-                println!("[icon] 跳过（文件不存在）：{}", p.display());
+                crate::log::warn(format!("图标跳过（文件不存在）：{}", p.display()));
                 return None;
             }
             match icon::extract(&p.to_string_lossy(), px) {
@@ -7340,11 +6172,11 @@ impl App {
                     egui::TextureOptions::LINEAR,
                 )),
                 None => {
-                    println!(
-                        "[icon] 提取失败：{} → {}",
+                    crate::log::warn(format!(
+                        "图标提取失败：{} → {}",
                         p.display(),
                         icon::diagnose(&p.to_string_lossy(), px)
-                    );
+                    ));
                     None
                 }
             }
@@ -7556,7 +6388,7 @@ impl App {
             return Err(format!("复制目录失败：{e}"));
         }
 
-        let rels = scan_exes(&dest, 0);
+        let rels = scan_exes(&dest);
         if rels.is_empty() {
             let _ = std::fs::remove_dir_all(&dest);
             return Err("目录里没有 exe".to_string());
@@ -8244,7 +7076,7 @@ impl App {
             }
         }
         if n > 0 {
-            println!("[trash] 启动清理了 {n} 个超过 {days} 天的回收站项目");
+            crate::log::info(format!("启动清理了 {n} 个超过 {days} 天的回收站项目"));
         }
     }
 
@@ -8308,6 +7140,10 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.frames += 1;
+        // v1.84：`--stats` 时每秒打一行帧率/重绘分档（详见 src/stats.rs）
+        if let Some(s) = self.stats.as_mut() {
+            s.tick();
+        }
         self.sync_theme(ui.ctx());
         // v1.56：全局快捷键（F5 刷新检查 / Ctrl+F 查询 / Ctrl+N 新建 / Ctrl+, 设置 / Esc 关弹窗）
         self.hotkeys(ui.ctx());
@@ -8338,6 +7174,8 @@ impl eframe::App for App {
         self.poll_upds(ui.ctx());
         self.poll_fake_finish(ui.ctx());
         self.poll_dl_autoclose(ui.ctx());
+        // v1.84：「刷新」的后台体积重扫结果（写回清单 + toast）
+        self.poll_rescan();
         // v1.34：托盘图标事件（左键回窗口 / 右键菜单）
         self.poll_tray(ui.ctx());
         // v1.34：开了"关闭时收进托盘"就把关闭改成隐藏，真退出走托盘菜单
@@ -8376,12 +7214,12 @@ impl eframe::App for App {
         }
         if self.frames == 2 && !self.printed {
             self.printed = true;
-            println!(
-                "[baseline] 首帧耗时 {:.0} ms（包 {} 个 / 分类 {} 个）",
+            crate::log::info(format!(
+                "首帧耗时 {:.0} ms（包 {} 个 / 分类 {} 个）",
                 self.t0.elapsed().as_secs_f64() * 1000.0,
                 self.catalog.packages.len(),
                 self.catalog.categories.len()
-            );
+            ));
         }
 
         // 拖放导入：本帧有落下的文件就先入库，再按新清单绘制
@@ -8563,12 +7401,22 @@ impl eframe::App for App {
             }
         }
 
-        ui.ctx()
-            .request_repaint_after(if matches!(self.apply, ApplyState::Running { .. }) {
-                Duration::from_millis(120)
-            } else {
-                Duration::from_millis(500)
-            });
+        // v1.84：重绘节流。以前这里是无条件 `request_repaint_after(500ms)`，
+        // 于是"什么都没干"也每秒醒两次（实测 2 帧/秒、单核 1.2%，抽屉开着 25%）。
+        // 现在只在真有东西在动时才按节奏刷：
+        //   · 应用更新中 120 ms（进度条动画）
+        //   · 有下载/变体/导入在跑 200 ms（速度、剩余时间要动）
+        //   · 其余交给各自的来源：后台线程干完活会 request_repaint（见 start_apps_stat
+        //     等），toast 到期、撤销条倒计时、托盘点击也都有各自的重绘来源。
+        // 留一个 3 秒兜底：万一线程漏了通知，界面也不会永远停在旧状态。
+        let wait = if matches!(self.apply, ApplyState::Running { .. }) {
+            Duration::from_millis(120)
+        } else if self.running_n() > 0 || !self.gh_queue.is_empty() || self.fill_rx.is_some() {
+            Duration::from_millis(200)
+        } else {
+            Duration::from_secs(3)
+        };
+        ui.ctx().request_repaint_after(wait);
     }
 }
 
@@ -8811,7 +7659,7 @@ impl App {
             self.start_lib_scan(ui.ctx());
         }
         if reload {
-            self.refresh_from_disk();
+            self.refresh_from_disk(ui.ctx());
         }
     }
 
@@ -9406,7 +8254,7 @@ impl App {
         // 已装体积在后台线程算（apps 目录几百 MB、上千个文件，不能卡界面线程）
         self.poll_apps_stat();
         if self.apps_rx.is_none() && self.apps_at.is_none_or(|t| t.elapsed().as_secs() > 10) {
-            self.start_apps_stat();
+            self.start_apps_stat(ui.ctx());
         }
         let apps = self.apps_stat;
 
@@ -9688,10 +8536,11 @@ impl App {
     }
 
     /// 后台统计 `apps/` 的总字节与文件数（不阻塞界面）
-    fn start_apps_stat(&mut self) {
+    fn start_apps_stat(&mut self, ctx: &egui::Context) {
         let dir = self.root.join("apps");
         let (tx, rx) = std::sync::mpsc::channel();
         self.apps_rx = Some(rx);
+        let ctx2 = ctx.clone();
         std::thread::spawn(move || {
             fn walk(dir: &std::path::Path, bytes: &mut u64, files: &mut u64) {
                 let Ok(rd) = std::fs::read_dir(dir) else {
@@ -9710,6 +8559,9 @@ impl App {
             let (mut b, mut f) = (0u64, 0u64);
             walk(&dir, &mut b, &mut f);
             let _ = tx.send((b, f));
+            // v1.84：算完主动叫醒界面。以前靠 ui 尾部那个 500 ms 轮询兜底，
+            // 现在没有轮询了，就得由干活的线程自己通知。
+            ctx2.request_repaint();
         });
     }
 
@@ -10613,7 +9465,7 @@ impl App {
                     .iter()
                     .map(|p| norm_exe(&p.exe))
                     .collect();
-                scan_exes(&base, 0)
+                scan_exes(&base)
                     .into_iter()
                     .filter(|rel| !reg.contains(&norm_exe(rel)))
                     .collect()
@@ -11380,6 +10232,7 @@ impl App {
         self.detail = Some(Detail {
             pkg_id: id,
             l2: L2::Idle,
+            l2_serial: 0,
             l2_local,
             l2_note: None,
             l2_hidden: false,
@@ -11581,7 +10434,7 @@ impl App {
             match local {
                 Some((t, from)) => {
                     if let Some(d) = self.detail.as_mut() {
-                        d.l2 = L2::Ok(t, format!("本地说明 · {from}"));
+                        set_l2(d, L2::Ok(t, format!("本地说明 · {from}")));
                         d.l2_local = true;
                         d.l2_hidden = false;
                         d.l2_shown = L2_PREVIEW_LINES;
@@ -11594,9 +10447,12 @@ impl App {
                         format!("点上方「来源页」看 {homepage}")
                     };
                     if let Some(d) = self.detail.as_mut() {
-                        d.l2 = L2::Err(format!(
-                            "这个软件不是 GitHub 项目，没有 README 可拉；{where_to}"
-                        ));
+                        set_l2(
+                            d,
+                            L2::Err(format!(
+                                "这个软件不是 GitHub 项目，没有 README 可拉；{where_to}"
+                            )),
+                        );
                     }
                 }
             }
@@ -11608,7 +10464,7 @@ impl App {
         match local {
             Some((t, from)) => {
                 if let Some(d) = self.detail.as_mut() {
-                    d.l2 = L2::Ok(t, format!("本地说明 · {from}"));
+                    set_l2(d, L2::Ok(t, format!("本地说明 · {from}")));
                     d.l2_local = true;
                     d.l2_hidden = false;
                     d.l2_shown = L2_PREVIEW_LINES;
@@ -11616,7 +10472,7 @@ impl App {
             }
             None => {
                 if let Some(d) = self.detail.as_mut() {
-                    d.l2 = L2::Loading;
+                    set_l2(d, L2::Loading);
                     d.l2_shown = L2_PREVIEW_LINES;
                 }
             }
@@ -11657,7 +10513,7 @@ impl App {
                 {
                     match &res {
                         Ok((t, from)) => {
-                            d.l2 = L2::Ok(t.clone(), format!("上游最新 · {from}"));
+                            set_l2(d, L2::Ok(t.clone(), format!("上游最新 · {from}")));
                             d.l2_local = true;
                             // v1.47：上游刚到就把"已收起"复位，否则用户会以为没换成新的
                             d.l2_hidden = false;
@@ -11669,7 +10525,7 @@ impl App {
                                 d.l2_note = Some(format!("没拉到上游最新（{e}），下面是本地那份"));
                             }
                         }
-                        Err(e) => d.l2 = L2::Err(e.clone()),
+                        Err(e) => set_l2(d, L2::Err(e.clone())),
                     }
                 }
                 match res {
@@ -11696,7 +10552,7 @@ impl App {
                 if let Some(d) = self.detail.as_mut()
                     && matches!(d.l2, L2::Loading)
                 {
-                    d.l2 = L2::Err("加载线程异常退出".to_string());
+                    set_l2(d, L2::Err("加载线程异常退出".to_string()));
                 }
                 self.l2_rx = None;
             }
@@ -12750,10 +11606,32 @@ impl App {
                         ui.add_space(2.0);
                         // v1.35：先画前 N 行，超长文档按需展开——几千行全量排版会让抽屉滚动掉帧
                         // v1.38：改成"继续查看"分页补行，一次 400 行；不再一点就把整份画出来
-                        let total = text.lines().count();
+                        // v1.84：分页结果按 (包 id, 正文序号, 显示行数) 缓存，不再每帧
+                        //        扫全文 + 拼一份 40 KB 字符串（正文没换就直接复用）
+                        let hit = matches!(
+                            &self.l2_page,
+                            Some((pid, s, ser, _, _))
+                                if pid == &d.pkg_id && *ser == d.l2_serial && *s == d.l2_shown
+                        );
+                        let total;
+                        let body: &str;
+                        if hit {
+                            let (_, _, _, t, b) = self.l2_page.as_ref().unwrap();
+                            total = *t;
+                            body = b.as_str();
+                        } else {
+                            let t = text.lines().count();
+                            let shown = d.l2_shown.min(t);
+                            let cut: String =
+                                text.lines().take(shown).collect::<Vec<_>>().join("\n");
+                            self.l2_page =
+                                Some((d.pkg_id.clone(), d.l2_shown, d.l2_serial, t, cut));
+                            let (_, _, _, t, b) = self.l2_page.as_ref().unwrap();
+                            total = *t;
+                            body = b.as_str();
+                        }
                         let shown = d.l2_shown.min(total);
-                        let body: String = text.lines().take(shown).collect::<Vec<_>>().join("\n");
-                        crate::md::render(ui, &body, &base);
+                        crate::md::render(ui, body, &base);
                         if total > L2_PREVIEW_LINES {
                             ui.add_space(4.0);
                             if shown < total {
@@ -13410,1055 +12288,6 @@ impl App {
     }
 
     // ------------------------------------------------------------ 更新面板（M3）
-
-    /// 设置窗口（FR-10.1）。改动即时生效并落盘，不设"保存"按钮。
-    fn settings_window(&mut self, ctx: &egui::Context) {
-        if !self.show_settings {
-            return;
-        }
-        let mut open = true;
-        let mut changed = false;
-        // v1.34：托盘开关变了要立刻建/删图标，而不是等下次启动
-        let mut apply_tray = false;
-        // v1.49：顶栏那个「两盘对比」图标挪进来了——它一年也用不上几次，
-        // 却和「刷新」「设置」挤在同一排图标里；这里点一下记个标志，出面板的代码留在本函数末尾。
-        let mut want_cmp = false;
-        // v1.56：自更新区的状态先取一份只读快照——下面那一大段闭包同时持着 `&mut self`
-        // 和 ui，直接借 `self.selfup` 会和它打架
-        let su = self.selfup.as_ref().map(SuView::of);
-        let mut want_self_check = false;
-        let mut want_self_dl = false;
-        let mut want_self_swap = false;
-        let mut want_self_page = false;
-        // 固定尺寸 + 自绘外框：字号改成纯字体缩放后，egui::Window 的自动尺寸会让面板随字号长，
-        // 而 200% 下它的标题栏背景还会画到窗口外面（实测有多余白块）。
-        // 换成 Area + Frame 完全自控：面板恒为 560×700，内容超了就滚动。
-        let screen = ctx.content_rect();
-        // v1.24：尺寸跟着主窗口走，不再死钉 560×700。
-        // 主窗口一旦缩小（或字号拉到 200%），700 高的面板会顶出窗口下沿，
-        // 底部按钮直接被裁掉——而 egui 的绘制不会画到窗口外，超出部分等于不存在。
-        // 改成"可用空间 - 边距"，内容区本来就有 ScrollArea，压扁后照样能滚到每一项。
-        let size = egui::vec2(
-            (560.0f32).min((screen.width() - 24.0).max(360.0)),
-            (700.0f32).min((screen.height() - 24.0).max(300.0)),
-        );
-        let pos = self
-            .settings_pos
-            .map(|p| {
-                // 上次的位置可能落在"现在的小窗口"之外，一律拉回可视区
-                egui::pos2(
-                    p.x.min(screen.max.x - size.x - 8.0).max(screen.min.x + 8.0),
-                    p.y.min(screen.max.y - size.y - 8.0).max(screen.min.y + 8.0),
-                )
-            })
-            .unwrap_or_else(|| {
-                (screen.center() - size * 0.5).max(screen.min + egui::vec2(10.0, 10.0))
-            });
-        let area = egui::Area::new(egui::Id::unique("settings_area"))
-            .fixed_pos(pos)
-            .order(egui::Order::Foreground)
-            .movable(true)
-            .show(ctx, |ui| {
-                let p = theme::pal(ui);
-                egui::Frame::new()
-                    .fill(p.card)
-                    .stroke(egui::Stroke::new(1.0, p.line))
-                    .corner_radius(egui::CornerRadius::same(14))
-                    .inner_margin(egui::Margin::symmetric(14, 10))
-                    .shadow(egui::epaint::Shadow {
-                        offset: [0, 8],
-                        blur: 20,
-                        spread: 0,
-                        color: egui::Color32::from_black_alpha(if p.dark { 90 } else { 26 }),
-                    })
-                    .show(ui, |ui| {
-                        ui.set_width(size.x - 28.0);
-                        ui.set_height(size.y - 20.0);
-                        // 标题栏：左标题 + 右关闭（自绘，避免 Window 的自动尺寸）
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("设置")
-                                    .size(theme::fs(14.5))
-                                    .strong()
-                                    .color(p.text),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.add_space(10.0);
-                                    if close_x(ui, p, "关闭").clicked()
-                                    {
-                                        open = false;
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                        let mut sa = egui::ScrollArea::vertical().auto_shrink([false, false]);
-                        // v1.47b：截图专用——一次性把"界面"区滚进视野
-                        if let Some(y) = self.set_scroll.take() {
-                            sa = sa.vertical_scroll_offset(y);
-                        }
-                        sa.max_width(size.x - 28.0)
-                            // 必须显式给高度上限：Area 里 available_height 是"很大"，
-                            // 不给的话 ScrollArea 会按内容全高绘制，再被外框 set_height 裁掉 ——
-                            // 表现就是"面板内容显示不全、还滚不动"。扣掉内边距与标题行。
-                            .max_height((size.y - 64.0).max(160.0))
-                            // 面板高度随主窗口收缩后，滚动条常显才看得出"下面还有"
-                            .scroll_bar_visibility(
-                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
-                            )
-                            .show(ui, |ui| {
-                                ui.add_space(2.0);
-                                ui.scope(|ui| {
-                                    ui.set_width(size.x - 28.0);
-                                    // v1.54b：本面板里所有按钮统一"浅绿底 + 深绿描边"，
-                                    // 与详情页的胶囊按钮同一套语言，一眼看得出哪里能点。
-                                    // 只改 weak_bg_fill / bg_stroke：fg_stroke 是滚动条把手的来源，
-                                    // 动它会让滚动条跟着发绿。
-                                    {
-                                        let mut v = ui.visuals().clone();
-                                        // 输入框必须和按钮区分开：egui 0.38 的 TextEdit 底色默认取
-                                        // `text_edit_bg_color`（未设时回落 extreme_bg_color），
-                                        // 这里钉成"内嵌浅灰"，浅绿就只代表"可以点的按钮"。
-                                        v.text_edit_bg_color = Some(p.inner);
-                                        // 只染"按钮底"：bg_stroke 一律不动 —— 它是输入框/数值框的边框来源，
-                                        // 一起染绿会让输入框和按钮长成一个样（实测确实糊成一片）。
-                                        v.widgets.inactive.weak_bg_fill = p.accent_weak;
-                                        v.widgets.hovered.weak_bg_fill =
-                                            theme::mix(p.accent_weak, p.accent, 0.25);
-                                        v.widgets.active.weak_bg_fill =
-                                            theme::mix(p.accent_weak, p.accent, 0.40);
-                                        ui.set_visuals(v);
-                                    }
-                                    ui.add_space(4.0);
-
-                // ---- 软件源（v1.54）
-                // 放在最上面：换源决定"整个软件库从哪儿来"，优先级高于更新策略
-                {
-                    use crate::settings::SourceMode;
-                    let pal_s = theme::pal(ui);
-                    let weak_s = ui.visuals().weak_text_color();
-                    theme::section_title(ui, "软件源");
-                    ui.add_space(2.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("获取软件源方式");
-                        for m in [SourceMode::Network, SourceMode::Local] {
-                            if toggle_chip(
-                                ui,
-                                self.prefs.source_mode == m,
-                                m.label(),
-                                true,
-                                m.hint(),
-                            )
-                            .clicked()
-                            {
-                                self.prefs.source_mode = m;
-                                self.src_msg = None;
-                                changed = true;
-                                // 切到离线时，程序目录下若已有现成的 appsource.json 就先填上，
-                                // 省得用户再点一次"选择…"（U 盘里通常就有一份）
-                                if m == SourceMode::Local && self.prefs.source_file.trim().is_empty() {
-                                    let guess = self.root.join("appsource.json");
-                                    if guess.is_file() {
-                                        // 存相对 root 的文件名：换盘/换机后路径自动跟着走
-                                        self.prefs.source_file = "appsource.json".to_string();
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    ui.label(
-                        egui::RichText::new(self.prefs.source_mode.hint())
-                            .small()
-                            .color(weak_s),
-                    );
-
-                    if self.prefs.source_mode == SourceMode::Network {
-                        ui.add_space(4.0);
-                        ui.label("软件源地址");
-                        let busy = self.verify_rx.is_some();
-                        // 独占一整行：源地址通常很长，挤在按钮旁边只会看到 "https://api.github.com/…"
-                        if ui
-                            .add_enabled_ui(!busy, |ui| {
-                                text_field(
-                                    ui,
-                                    &mut self.src_draft,
-                                    true,
-                                    f32::INFINITY,
-                                    1,
-                                    crate::source::DEFAULT_URL,
-                                )
-                            })
-                            .inner
-                            .on_hover_text(
-                                "留空 = 用内置的默认软件源；\n填了自己的地址后要点「验证并保存」，格式不合格不会保存",
-                            )
-                            .changed()
-                        {
-                            self.src_msg = None;
-                        }
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "留空就用内置的默认软件源，不用填写也不用验证；填了自己的地址才需要验证",
-                                )
-                                .small()
-                                .color(weak_s),
-                            )
-                            .wrap(),
-                        );
-                    } else {
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label("源文件");
-                            let shown = {
-                                let f = self.prefs.source_file.trim();
-                                if f.is_empty() {
-                                    "（还没选）".to_string()
-                                } else {
-                                    std::path::Path::new(f)
-                                        .file_name()
-                                        .map(|s| s.to_string_lossy().to_string())
-                                        .unwrap_or_else(|| f.to_string())
-                                }
-                            };
-                            ui.add(
-                                egui::Label::new(egui::RichText::new(shown).color(weak_s))
-                                    .truncate(),
-                            )
-                            .on_hover_text({
-                                let f = self.prefs.source_file.trim();
-                                if f.is_empty() {
-                                    "还没选文件：点下面的「导入清单…」选一份".to_string()
-                                } else {
-                                    f.to_string()
-                                }
-                            });
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                egui::RichText::new(
-                                    "离线模式只读这份文件、不联网；还没选文件时用下面的「导入清单…」选一份，选完它就是离线源",
-                                )
-                                .small()
-                                .color(weak_s),
-                            )
-                            .wrap(),
-                        );
-                    }
-
-                    // 导出：当前清单本身就能当源（格式与 appsource.json 完全一致）
-                    ui.add_space(4.0);
-                    ui.horizontal_wrapped(|ui| {
-                        // 网络源的「验证并保存」跟鞋在这一行，两种模式都只有一个动作行，视觉更整
-                        if self.prefs.source_mode == SourceMode::Network {
-                            let busy = self.verify_rx.is_some();
-                            if act_button(
-                                ui,
-                                p,
-                                None,
-                                if busy { "验证中…" } else { "验证并保存" },
-                                ActKind::Tonal,
-                                "拉一次这个地址，按软件源格式严格校验；通过才写进配置并立刻生效",
-                            )
-                            .clicked()
-                                && !busy
-                            {
-                                self.verify_source_url(ui.ctx());
-                            }
-                        }
-                        if act_button(
-                            ui,
-                            p,
-                            None,
-                            "导入清单…",
-                            ActKind::Tonal,
-                            if self.prefs.source_mode == SourceMode::Local {
-                                "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动；离线模式下这份文件同时会放到程序目录，成为离线源"
-                            } else {
-                                "选一份 appsource.json 或本程序导出过的清单 json：只补当前清单里没有的分类和包，已有条目一个字段都不动（也可以把 json 直接拖进窗口）"
-                            },
-                        )
-                        .clicked()
-                        {
-                            let dir = self.root.to_string_lossy().to_string();
-                            if let Some(p) = crate::picker::pick_json(Some(&dir)) {
-                                // 离线模式：选中的文件同时登记成离线源（原「选择…」的职责）
-                                if self.prefs.source_mode == SourceMode::Local {
-                                    self.adopt_local_source(&p);
-                                    changed = true;
-                                }
-                                self.import_list_file(&p);
-                            }
-                        }
-                        if act_button(
-                            ui,
-                            p,
-                            None,
-                            "导出当前清单为软件源…",
-                            ActKind::Tonal,
-                            "把当前清单写成 appsource.json，覆盖程序目录里那份（和 UDiskTools.exe 同目录）：格式与远端软件源完全一致，可以直接分享给别人，也能当离线源或备份",
-                        )
-                        .clicked()
-                        {
-                            self.export_catalog();
-                            self.src_msg = Some((
-                                true,
-                                "已写入程序目录的 appsource.json（与软件源格式一致）".to_string(),
-                            ));
-                        }
-                    });
-
-                    if let Some((ok, msg)) = self.src_msg.clone() {
-                        let col = if ok { pal_s.accent_dark } else { pal_s.warn };
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(msg).small().color(col)).wrap(),
-                        );
-                    }
-                }
-                theme::section_sep(ui, theme::pal(ui));
-
-                let weak = ui.visuals().weak_text_color();
-                // ---- 更新（Q2 / FR-08.10 / FR-13.3）
-                theme::section_title(ui, "更新");
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("更新方式");
-                    for m in [
-                        crate::settings::UpdateMode::Auto,
-                        crate::settings::UpdateMode::Manual,
-                    ] {
-                        if toggle_chip(
-                            ui,
-                            self.prefs.update_mode == m,
-                            m.label(),
-                            true,
-                            m.hint(),
-                        )
-                        .clicked()
-                        {
-                            self.prefs.update_mode = m;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(self.prefs.update_mode.hint())
-                        .small()
-                        .color(weak),
-                );
-                ui.add_space(6.0);
-
-                if toggle_chip(
-                    ui,
-                    self.prefs.check_on_start,
-                    "启动时检查更新",
-                    false,
-                    "关闭后只能在设置里点「检查软件源清单」手动触发",
-                )
-                .clicked()
-                {
-                    self.prefs.check_on_start = !self.prefs.check_on_start;
-                    changed = true;
-                }
-
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("检查间隔");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.prefs.update_interval_hours)
-                                .range(0..=168)
-                                .suffix(" 小时"),
-                        )
-                        .on_hover_text("距上次成功拉取超过这个时长才自动检查；0 = 每次启动都查")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    ui.label(
-                        egui::RichText::new("（0 = 每次启动都查）")
-                            .small()
-                            .color(weak),
-                    );
-                });
-
-                let mut mb = self.prefs.auto_update_max_mb;
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("自动更新单包上限");
-                    if ui
-                        .add(egui::DragValue::new(&mut mb).range(0..=4096).suffix(" MB"))
-                        .on_hover_text("静默更新时单次下载超过这个体积就跳过并提示；0 = 不限制（默认 512 MB）")
-                        .changed()
-                    {
-                        self.prefs.auto_update_max_mb = mb;
-                        changed = true;
-                    }
-                });
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new("手动点「更新此包 / 全部更新」不受此上限约束")
-                            .small()
-                            .color(weak),
-                    )
-                    .wrap(),
-                );
-
-                // v1.47：保留旧版本（全局默认）。单个包可在新建/编辑软件包里单独决定
-                ui.add_space(6.0);
-                if toggle_chip(
-                    ui,
-                    self.prefs.keep_old,
-                    "更新时保留旧版本（全局默认）",
-                    false,
-                    "勾上：替换前把旧文件复制到 包目录\\.versions\\<时间戳>\\，只留最近 1 份。\n\
-                     不勾：更新成功后删掉本次备份，磁盘只留新版本。\n\
-                     单个软件包可在「编辑软件包」里单独设置，优先于这里。",
-                )
-                .clicked()
-                {
-                    self.prefs.keep_old = !self.prefs.keep_old;
-                    changed = true;
-                }
-                ui.add(
-                    egui::Label::new(
-                        egui::RichText::new(
-                            "默认不保留。新建软件包时会按这里的勾选状态给该包填初值，之后以包自己的设置为准",
-                        )
-                        .small()
-                        .color(weak),
-                    )
-                    .wrap(),
-                );
-
-                // FR-08.4 下载镜像：一行一个模板，{url} 为原地址占位；按序尝试后回落直连
-                ui.add_space(6.0);
-                ui.label("下载镜像（每行一个，{url} 为原始地址）");
-                let mut mtext = self.prefs.mirrors.join("\n");
-                if text_field(
-                    ui,
-                    &mut mtext,
-                    false,
-                    f32::INFINITY,
-                    2,
-                    "https://fastgit.cc/{url}",
-                )
-                .on_hover_text(
-                    "只对公开 GitHub 资产生效，按顺序尝试、全失败再回落直连；留空 = 纯直连。带凭据的私有资产不走镜像",
-                )
-                .changed()
-                {
-                    self.prefs.mirrors = mtext
-                        .lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    changed = true;
-                }
-                ui.label(
-                    egui::RichText::new(
-                        "内置一组加速前缀（最快的一条排在前面），某个失效时删掉那一行即可；留空仍会走内置",
-                    )
-                    .small()
-                    .color(weak),
-                );
-
-                // FR-13.12（v1.33）附加源：主源优先，附加源只补主源没有的包
-                ui.add_space(6.0);
-                ui.label("附加源（每行一个 URL，主源优先）");
-                let mut stext = self.prefs.extra_sources.join("\n");
-                if text_field(
-                    ui,
-                    &mut stext,
-                    false,
-                    f32::INFINITY,
-                    2,
-                    "https://example.com/appsource.json",
-                )
-                .on_hover_text(
-                    "朋友分享的 appsource.json 或 raw 地址，按顺序在主源之后拉取；同 id 一律主源胜出，附加源只补主源没有的包。某条拉取失败只跳过它，不影响其它源",
-                )
-                .changed()
-                {
-                    self.prefs.extra_sources = stext
-                        .lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty())
-                        .collect();
-                    changed = true;
-                }
-                ui.label(
-                    egui::RichText::new("用于订阅别人推荐的清单；补进来的包会标注来源")
-                        .small()
-                        .color(weak),
-                );
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 下载（v1.45）：并发上限 + 源清单检查（原来在顶栏）
-                theme::section_title(ui, "下载");
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("同时下载数量");
-                    // 轨道色临时改成 hover 灰（同「界面字号」）：主题把 inactive 底设成纯白，白卡片上看不见
-                    let pal = theme::pal(ui);
-                    let mut n = self.prefs.max_dl.clamp(1, 5);
-                    let resp = ui
-                        .scope(|ui| {
-                            ui.visuals_mut().widgets.inactive.bg_fill = pal.hover;
-                            ui.visuals_mut().widgets.inactive.weak_bg_fill = pal.hover;
-                            ui.visuals_mut().widgets.hovered.bg_fill = pal.hover;
-                            ui.visuals_mut().widgets.hovered.weak_bg_fill = pal.hover;
-                            ui.visuals_mut().widgets.active.bg_fill = pal.accent_weak;
-                            ui.spacing_mut().slider_width = 140.0;
-                            ui.add(
-                                egui::Slider::new(&mut n, 1..=5)
-                                    .step_by(1.0)
-                                    .custom_formatter(|v, _| format!("{v:.0} 个")),
-                            )
-                        })
-                        .inner;
-                    if resp
-                        .on_hover_text(
-                            "GitHub 导入、其他版本下载、软件库更新共用这个并发上限；多出来的先排队",
-                        )
-                        .changed()
-                    {
-                        self.prefs.max_dl = n;
-                        changed = true;
-                    }
-                    ui.label(
-                        egui::RichText::new("（1~5，默认 3）")
-                            .small()
-                            .color(weak),
-                    );
-                });
-                ui.add_space(4.0);
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("检查软件源清单")
-                        .on_hover_text(
-                            "拉取软件源清单与本地比对，列出可补的包与版本差异",
-                        )
-                        .clicked()
-                    {
-                        self.show_upd = true;
-                        self.start_update_check(ui.ctx());
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(
-                        "查当前软件源里有没有新包、有没有新版本；查某个软件自己的上游版本，用顶栏「软件库更新」",
-                    )
-                    .small()
-                    .color(weak),
-                );
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 日志（FR-11.1 / 11.3）：压成一行，设置面板本来就长
-                theme::section_title(ui, "日志");
-                ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .button("打开日志目录")
-                        .on_hover_text(format!(
-                            "每次运行的事件、更新与崩溃信息都写在这里：\n{}",
-                            crate::log::current_path(&self.root).display()
-                        ))
-                        .clicked()
-                    {
-                        let dir = crate::log::dir_of(&self.root);
-                        let _ = std::fs::create_dir_all(&dir);
-                        crate::shell::open_path(&dir).ok();
-                    }
-                    ui.label(
-                        egui::RichText::new(if !self.readonly {
-                            "记录中 · 每天一个文件 / 单文件 5 MB / 保留 7 天"
-                        } else {
-                            "未启用（目录不可写）"
-                        })
-                        .small()
-                        .color(weak),
-                    );
-                });
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 界面
-                theme::section_title(ui, "界面");
-                ui.add_space(2.0);
-                // 字号排在最前：它一改，窗口逻辑高度就变，放下面容易被挤出可视区
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("界面字号");
-                    // v1.47b：档位按钮取代连续滑块。
-                    // 原来每拖过 5% 就 apply_font_scale 一次（重建字体图集 + 全套尺寸重算），
-                    // 而且滑块自身也随字号变高变位、指针追不上——拖动时整屏一跳一跳。
-                    // 现在点一次应用一次，界面只在点击的瞬间变一下，操作可预期。
-                    let p = theme::pal(ui);
-                    let s = theme::scale();
-                    for (v, label) in [
-                        (0.9_f32, "90%"),
-                        (1.0, "100%"),
-                        (1.1, "110%"),
-                        (1.25, "125%"),
-                        (1.5, "150%"),
-                    ] {
-                        let on = (self.zoom - v).abs() < 0.001;
-                        let text = egui::RichText::new(label)
-                            .size(theme::fs(11.5))
-                            .color(if on {
-                                egui::Color32::WHITE
-                            } else {
-                                p.text
-                            });
-                        let btn = egui::Button::new(text)
-                            .fill(if on { p.accent } else { p.inner })
-                            .stroke(egui::Stroke::new(
-                                1.0,
-                                if on { p.accent } else { p.line },
-                            ))
-                            .min_size(egui::vec2(46.0 * s, 24.0 * s));
-                        let resp = ui.add(btn).on_hover_text(match v {
-                            0.9 => "比默认字号小一档，一屏能多放内容",
-                            1.0 => "默认字号，推荐",
-                            1.1 => "稍大一点，长时间看不累",
-                            1.25 => "明显放大，适合高分屏",
-                            _ => "最大档，一屏放得最少",
-                        });
-                        if resp.clicked() && !on {
-                            self.zoom = v;
-                            self.prefs.ui_scale = v;
-                            self.apply_font_scale(ctx);
-                            changed = true;
-                        }
-                    }
-                    if (self.zoom - 1.0).abs() > 0.001
-                        && ui
-                            .button(egui::RichText::new("重置").size(theme::fs(11.0)))
-                            .on_hover_text("恢复到 100% 默认字号")
-                            .clicked()
-                    {
-                        self.zoom = 1.0;
-                        self.prefs.ui_scale = 1.0;
-                        self.apply_font_scale(ctx);
-                        changed = true;
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(
-                        "只放大界面字体，窗口大小保持不变；字号变大后一屏能放的内容会变少，属正常。\
-                         每点一次应用一档。",
-                    )
-                    .small()
-                    .color(weak),
-                );
-                ui.add_space(4.0);
-                let mut dark = ui.visuals().dark_mode;
-                if toggle_chip(ui, dark, "深色主题", false, "").clicked() {
-                    dark = !dark;
-                    ctx.set_theme(if dark {
-                        egui::ThemePreference::Dark
-                    } else {
-                        egui::ThemePreference::Light
-                    });
-                    self.prefs.dark = dark;
-                    changed = true;
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("默认视图");
-                    for v in View::ALL {
-                        // v1.54c：和上面单选项统一成绿胶囊，别再一半胶囊一半灰标签
-                        if toggle_chip(ui, self.prefs.view == v, v.label(), true, "").clicked() {
-                            self.prefs.view = v;
-                            changed = true;
-                        }
-                    }
-                });
-                ui.horizontal_wrapped(|ui| {
-                    // v1.23：主界面不再放这一档，只留在这里（只对大图标视图有意义）
-                    ui.label("大图标尺寸")
-                        .on_hover_text("只影响「大图标」视图的图标尺寸");
-                    for (px, name) in [(64u32, "大 64"), (48, "中 48"), (32, "小 32")] {
-                        if toggle_chip(ui, self.prefs.icon_size == px, name, true, "").clicked() {
-                            self.prefs.icon_size = px;
-                            changed = true;
-                        }
-                    }
-                });
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 展开模式（FR-05.24）
-                // v1.74：这四颗勾选原来一条一行竖着堆，面板不宽的情况下白占四行高度。
-                // 改成一行横排、窄了自动换行——两两并排时观感最像"一组开关"。
-                ui.horizontal_wrapped(|ui| {
-                    if toggle_chip(
-                        ui,
-                        self.prefs.expand_programs,
-                        "展开模式",
-                        false,
-                        "开启后「大图标」视图把包里的每个程序平铺成独立图标，双击直接启动那个程序",
-                    )
-                    .clicked()
-                    {
-                        self.prefs.expand_programs = !self.prefs.expand_programs;
-                        changed = true;
-                    }
-                    if toggle_chip(
-                        ui,
-                        self.prefs.minimize_on_start,
-                        "启动后最小化",
-                        false,
-                        "勾上后本程序启动即收进任务栏，方便它自己再去启动别的工具（不常驻托盘，点任务栏图标恢复）",
-                    )
-                    .clicked()
-                    {
-                        self.prefs.minimize_on_start = !self.prefs.minimize_on_start;
-                        changed = true;
-                    }
-                    // v1.34 托盘常驻
-                    if toggle_chip(
-                        ui,
-                        self.prefs.tray_icon,
-                        "显示托盘图标",
-                        false,
-                        "通知区显示一个图标：左键点它把窗口叫回来，右键出「显示 / 隐藏 / 退出」菜单",
-                    )
-                    .clicked()
-                    {
-                        self.prefs.tray_icon = !self.prefs.tray_icon;
-                        changed = true;
-                        apply_tray = true;
-                    }
-                    if toggle_chip(
-                        ui,
-                        self.prefs.tray_on_close,
-                        "关闭时收进托盘",
-                        false,
-                        "勾上后点窗口的 × 不退出，只隐藏；真正退出要在托盘图标右键菜单里选「退出」（或先取消本项）",
-                    )
-                    .clicked()
-                    {
-                        self.prefs.tray_on_close = !self.prefs.tray_on_close;
-                        changed = true;
-                    }
-                });
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 回收站（FR-14.6）
-                theme::section_title(ui, "回收站");
-                ui.add_space(2.0);
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("保留");
-                    if ui
-                        .add(
-                            egui::DragValue::new(&mut self.prefs.trash_days)
-                                .range(0..=365)
-                                .suffix(" 天"),
-                        )
-                        .on_hover_text("超过这个天数的项目在下次启动时自动清理；0 = 不自动清理")
-                        .changed()
-                    {
-                        changed = true;
-                    }
-                    if ui
-                        .button("清空回收站")
-                        .on_hover_text("永久删除回收站里的全部项目，不可恢复")
-                        .clicked()
-                    {
-                        let (n, bytes) = self.empty_trash();
-                        self.status = if n == 0 {
-                            "回收站已经是空的".to_string()
-                        } else {
-                            format!("已清空回收站：{n} 项 / {:.1} MB", bytes as f64 / 1_048_576.0)
-                        };
-                        changed = true;
-                    }
-                });
-                ui.label(
-                    egui::RichText::new(
-                        "删除的包先进回收站，10 秒内可在状态栏撤销；超过保留天数后只能在这里手工还原",
-                    )
-                    .small()
-                    .color(weak),
-                );
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 本程序（v1.56：自更新）
-                {
-                    let pal = theme::pal(ui);
-                    theme::section_title(ui, "本程序");
-                    ui.add_space(2.0);
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "版本 v{} · 单文件，更新只替换 UDiskTools.exe 这一份",
-                            crate::selfup::VERSION
-                        ))
-                        .small()
-                        .color(weak),
-                    );
-                    ui.add_space(3.0);
-                    let checking = su.as_ref().is_some_and(|s| s.checking);
-                    ui.horizontal_wrapped(|ui| {
-                        if act_button(
-                            ui,
-                            pal,
-                            None,
-                            if checking {
-                                "正在查询…"
-                            } else {
-                                "检查新版本"
-                            },
-                            ActKind::Primary,
-                            "查本项目在 GitHub 上的最新发布，和本机版本比对。只查询，不改任何文件",
-                        )
-                        .clicked()
-                        {
-                            want_self_check = true;
-                        }
-                        if let Some(info) = su.as_ref().and_then(|s| s.info.as_ref())
-                            && !info.page.is_empty()
-                            && act_button(
-                                ui,
-                                pal,
-                                None,
-                                "看发布页",
-                                ActKind::Link,
-                                "在浏览器打开这次发布的更新说明",
-                            )
-                            .clicked()
-                        {
-                            want_self_page = true;
-                        }
-                    });
-                    if let Some(s) = &su {
-                        if !s.err.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!("⚠ {}", s.err))
-                                    .small()
-                                    .color(pal.warn),
-                            );
-                        }
-                        if !s.dl_err.is_empty() {
-                            ui.label(
-                                egui::RichText::new(format!("⚠ {}", s.dl_err))
-                                    .small()
-                                    .color(pal.warn),
-                            );
-                        }
-                        if let Some(info) = &s.info {
-                            if s.staged.is_some() {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "新版本 v{} 已下载（{}），等替换",
-                                        info.version,
-                                        human_bytes(info.size)
-                                    ))
-                                    .small()
-                                    .color(pal.accent_dark),
-                                );
-                                ui.add_space(2.0);
-                                if act_button(
-                                    ui,
-                                    pal,
-                                    None,
-                                    "立即重启并替换",
-                                    ActKind::Primary,
-                                    "关掉当前进程，把新版本换上来并重新打开；旧版本留成 UDiskTools.old.exe，想退回改个名字即可",
-                                )
-                                .clicked()
-                                {
-                                    want_self_swap = true;
-                                }
-                            } else if let Some(live) = &s.live {
-                                ui.add_space(2.0);
-                                ui.add(
-                                    egui::ProgressBar::new(live.ratio())
-                                        .desired_width(240.0)
-                                        .text(format!(
-                                            "{} / {}",
-                                            human_bytes(live.got()),
-                                            human_bytes(info.size)
-                                        )),
-                                );
-                                let hint = live.hint();
-                                if !hint.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(format!("来源：{hint}"))
-                                            .small()
-                                            .color(weak),
-                                    );
-                                }
-                            } else if info.newer {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "发现新版本 {}（{}）{}",
-                                        info.tag,
-                                        human_bytes(info.size),
-                                        if info.sha256.is_some() {
-                                            " · 上游带 SHA-256"
-                                        } else {
-                                            " · 上游没给校验值"
-                                        }
-                                    ))
-                                    .small()
-                                    .color(pal.accent_dark),
-                                );
-                                if !info.notes.is_empty() {
-                                    ui.label(
-                                        egui::RichText::new(&info.notes).small().color(weak),
-                                    );
-                                }
-                                ui.add_space(2.0);
-                                if act_button(
-                                    ui,
-                                    pal,
-                                    None,
-                                    "下载新版本",
-                                    ActKind::Primary,
-                                    "把新版本下到程序目录（UDiskTools.new.exe），校验体积与 SHA-256 通过后再让你决定什么时候替换",
-                                )
-                                .clicked()
-                                {
-                                    want_self_dl = true;
-                                }
-                            } else {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "线上最新 v{}，本机 v{} 不比它旧（可能还没发布）",
-                                        info.version,
-                                        crate::selfup::VERSION
-                                    ))
-                                    .small()
-                                    .color(weak),
-                                );
-                            }
-                        }
-                    }
-                    ui.label(
-                        egui::RichText::new(
-                            "下载走设置里的镜像链；校验不过不会换上去，旧版本永远留着能回退",
-                        )
-                        .small()
-                        .color(weak),
-                    );
-                }
-
-                theme::section_sep(ui, theme::pal(ui));
-
-                // ---- 只读信息
-                theme::section_title(ui, "当前环境");
-                ui.add_space(2.0);
-                ui.label(
-                    egui::RichText::new(format!("源：{}", self.source_url))
-                        .small()
-                        .monospace()
-                        .color(weak),
-                );
-                let has_token = crate::cred::has_token(&self.root);
-                ui.label(
-                    egui::RichText::new(if has_token {
-                        "凭据：已保存（仅本机当前账户可解密）"
-                    } else {
-                        "凭据：未配置（私有仓库需要访问令牌，可在「软件库更新」面板填写）"
-                    })
-                    .small()
-                    .color(weak),
-                );
-                ui.label(
-                    egui::RichText::new(format!("数据目录：{}", self.root.display()))
-                        .small()
-                        .monospace()
-                        .color(weak),
-                );
-                ui.add_space(6.0);
-                ui.horizontal_wrapped(|ui| {
-                    if act_button(
-                        ui,
-                        theme::pal(ui),
-                        None,
-                        "扫描损坏文件",
-                        ActKind::Tonal,
-                        "逐包重算校验值，列出被改动或缺失的文件。单个包也可以右键「重算校验值」单独检查",
-                    )
-                    .clicked()
-                    {
-                        self.scan_pkgs();
-                    }
-                    if act_button(
-                        ui,
-                        theme::pal(ui),
-                        None,
-                        "与另一块 U 盘对比",
-                        ActKind::Tonal,
-                        "选另一块 U 盘的根目录，列出仅本地有 / 仅对方有 / 版本不同的包。只读，两边都不改动",
-                    )
-                    .clicked()
-                    {
-                        want_cmp = true;
-                    }
-                });
-                                });
-                            });
-                    });
-            });
-        // 记住拖动后的位置（下次打开还在原处）
-        self.settings_pos = Some(area.response.rect.min);
-
-        self.show_settings = open;
-        if want_cmp {
-            // v1.49：设置面板留在原地（用户可能还要继续调），对比面板盖在上面
-            self.cmp = Some(CmpPanel::new());
-        }
-        // v1.56：自更新区四个动作（都在设置面板关掉之后做，避免在闭包里改 self）
-        if want_self_page
-            && let Some(page) = self
-                .selfup
-                .as_ref()
-                .and_then(|s| s.info.as_ref())
-                .map(|i| i.page.clone())
-            && !page.is_empty()
-            && let Err(e) = crate::shell::open_url(&page)
-        {
-            self.status = format!("打不开发布页：{}", first_line(&e));
-        }
-        if want_self_dl {
-            self.begin_self_download(ctx);
-        }
-        if want_self_swap {
-            self.swap_self();
-        }
-        if want_self_check {
-            self.begin_self_check(ctx);
-        }
-        if apply_tray {
-            if self.prefs.tray_icon {
-                if self.tray.is_none() {
-                    self.tray = crate::tray::Tray::init(&format!(
-                        "UDiskTools · {} 个包",
-                        self.catalog.packages.len()
-                    ));
-                }
-                self.status = if self.tray.is_some() {
-                    "托盘图标已启用（左键点图标回窗口，右键出菜单）".to_string()
-                } else {
-                    "托盘图标没建起来（系统没给通知区，主窗口不受影响）".to_string()
-                };
-            } else {
-                self.tray = None;
-                self.status = "托盘图标已关闭".to_string();
-            }
-        }
-        if changed {
-            self.prefs.save(&self.root).ok();
-            self.touch_prefs();
-            self.status = format!(
-                "设置已保存：{} · 检查间隔 {} 小时",
-                self.prefs.update_mode.label(),
-                self.prefs.update_interval_hours
-            );
-        }
-    }
 
     /// FR-09.4（v1.32）：与另一块 U 盘的清单对比。
     ///
@@ -17376,29 +15205,20 @@ fn norm_exe(s: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// 扫描包目录里的 exe（最多往下两层，跳过 `_` / `.` 开头的隐藏目录）
-fn scan_exes(dir: &std::path::Path, depth: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let name = e.file_name().to_string_lossy().to_string();
-        if name.starts_with('_') || name.starts_with('.') {
-            continue;
-        }
-        let path = e.path();
-        if path.is_dir() {
-            // 4 层足够覆盖 bin/  plugins/  之类的常见布局；再深的多半是缓存/依赖树
-            if depth < 4 {
-                for sub in scan_exes(&path, depth + 1) {
-                    out.push(format!("{name}/{sub}"));
-                }
-            }
-        } else if is_launchable(&path) {
-            out.push(name);
-        }
-    }
+/// 扫描包目录里的 exe/msi，返回相对路径（`bin/app.exe` 这种写法，最多往下四层，
+/// 跳过 `_` / `.` 开头的隐藏目录——`_backup`、`_win-arm64` 变体里的东西不算主程序）
+///
+/// v1.84：遍历与后缀判定都交给 `payload::collect`，这里只负责"绝对路径 → 相对写法 + 排序"。
+fn scan_exes(dir: &std::path::Path) -> Vec<String> {
+    let mut out: Vec<String> = crate::payload::collect(dir, 4, true)
+        .iter()
+        .map(|p| {
+            p.strip_prefix(dir)
+                .unwrap_or(p)
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
     out.sort();
     out
 }
@@ -18357,18 +16177,48 @@ fn extract_px(disp: f32, ppp: f32) -> u32 {
 
 /// 递归统计一个目录占用的字节数（回收站显示用；失败就按 0 算）
 fn dir_bytes(dir: &std::path::Path) -> u64 {
-    let mut sum = 0u64;
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        match e.metadata() {
-            Ok(m) if m.is_dir() => sum += dir_bytes(&p),
-            Ok(m) => sum += m.len(),
-            Err(_) => {}
+    /// 递归深度上限：正常软件包里不会有几十层目录，
+    /// 但"库目录里放个 junction 指回上层"就会无限深——给个硬顶止损。
+    const MAX_DEPTH: u32 = 24;
+    /// `FILE_ATTRIBUTE_REPARSE_POINT`：符号链接 / junction / 目录挂载点都带这一位
+    #[cfg(windows)]
+    const REPARSE: u32 = 0x400;
+
+    fn walk(dir: &std::path::Path, depth: u32, sum: &mut u64) {
+        if depth > MAX_DEPTH {
+            return;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            // 用 symlink_metadata（lstat 语义）而不是 metadata：
+            // 后者会跟随链接，junction 指到哪儿就把哪儿的字节算进来，
+            // 指回上层还会无限递归。`unpack::copy_tree` 早就是这么跳的，这里对齐。
+            let Ok(md) = std::fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if md.file_type().is_symlink() {
+                continue;
+            }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if md.file_attributes() & REPARSE != 0 {
+                    continue;
+                }
+            }
+            if md.is_dir() {
+                walk(&p, depth + 1, sum);
+            } else {
+                *sum += md.len();
+            }
         }
     }
+
+    let mut sum = 0u64;
+    walk(dir, 0, &mut sum);
     sum
 }
 
@@ -18746,10 +16596,10 @@ fn cmp_version(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 /// 能不能当"程序"登记：`.exe` 可执行、`.msi` 安装包 —— 两者双击都能起来，
-/// 判断口径统一交给 `unpack::is_single_file_payload`，别再各写一份后缀表。
+/// 判断口径统一交给 `payload::is_exe_or_msi`，别再各写一份后缀表。
 fn is_launchable(p: &std::path::Path) -> bool {
     p.file_name()
-        .map(|n| crate::unpack::is_single_file_payload(&n.to_string_lossy()))
+        .map(|n| crate::payload::is_exe_or_msi(&n.to_string_lossy()))
         .unwrap_or(false)
 }
 
@@ -18961,7 +16811,7 @@ mod tests {
         std::fs::write(base.join("readme.txt"), b"z").unwrap();
         std::fs::write(base.join("bin").join("tool.msi"), b"w").unwrap();
         assert_eq!(
-            scan_exes(&base, 0),
+            scan_exes(&base),
             vec![
                 "app.exe".to_string(),
                 "bin/tool.msi".to_string(),
@@ -19371,5 +17221,65 @@ mod tests {
             p2.extra.get("source_origin").and_then(|v| v.as_str()),
             Some("local")
         );
+    }
+
+    // ---- v1.84 说明区缓存 / 体积统计 ----
+
+    /// 正文序号只在 `set_l2` 里推进：换内容就 +1，供说明区缓存判失效
+    #[test]
+    fn set_l2_bumps_serial() {
+        let mut d = Detail {
+            pkg_id: "p".into(),
+            l2: L2::Idle,
+            l2_serial: 0,
+            l2_shown: L2_PREVIEW_LINES,
+            l2_local: false,
+            l2_note: None,
+            l2_hidden: false,
+            note: Note::Missing,
+            vars: Vars::Idle,
+            vars_t0: None,
+        };
+        let s0 = d.l2_serial;
+        set_l2(&mut d, L2::Loading);
+        assert_eq!(d.l2_serial, s0.wrapping_add(1));
+        set_l2(&mut d, L2::Ok("正文".into(), "本地说明".into()));
+        assert_eq!(d.l2_serial, s0.wrapping_add(2));
+        let s1 = d.l2_serial;
+        // 同样内容再设一次也算「换了」，宁可多算一帧也不能显示旧正文
+        set_l2(&mut d, L2::Ok("正文".into(), "本地说明".into()));
+        assert_eq!(d.l2_serial, s1.wrapping_add(1));
+    }
+
+    /// junction / 符号链接不能被算进体积，也不能把递归带进循环。
+    /// Windows 上建 junction 用 `mklink /J`；建不出来（权限/环境限制）就跳过断言。
+    #[cfg(windows)]
+    #[test]
+    fn dir_bytes_skips_junction() {
+        let root = std::env::temp_dir().join("udt-v184-junction");
+        let _ = std::fs::remove_dir_all(&root);
+        let lib = root.join("lib");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&lib).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(lib.join("real.bin"), vec![0u8; 100]).unwrap();
+        // 库目录里塞一个指回自己的 junction：跟随后会无限递归，按 lstat 语义应直接跳过
+        let link = lib.join("loop");
+        let st = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&lib)
+            .status();
+        let made = matches!(&st, Ok(s) if s.success()) && link.exists();
+        if !made {
+            eprintln!("跳过：当前环境建不出 junction");
+            let _ = std::fs::remove_dir_all(&root);
+            return;
+        }
+        // 外层 100 B 真实文件 + junction 指向的大文件都不该算进来
+        std::fs::write(outside.join("big.bin"), vec![0u8; 10_000]).unwrap();
+        assert_eq!(dir_bytes(&lib), 100, "junction 被算进体积了");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

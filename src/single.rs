@@ -34,6 +34,7 @@ pub enum Acquire {
 }
 
 #[link(name = "kernel32")]
+// SAFETY: kernel32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn CreateMutexW(attr: *const c_void, owner: i32, name: *const u16) -> Handle;
     fn CloseHandle(h: Handle) -> i32;
@@ -41,6 +42,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "user32")]
+// SAFETY: user32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn EnumWindows(cb: Option<unsafe extern "system" fn(Handle, isize) -> i32>, l: isize) -> i32;
     fn GetWindowTextW(w: Handle, buf: *mut u16, n: i32) -> i32;
@@ -71,14 +73,18 @@ fn mutex_name(root: &Path) -> String {
 /// 尝试成为唯一实例
 pub fn acquire(root: &Path) -> Acquire {
     let name = wide(&mutex_name(root));
+    // SAFETY: `name` 是以 NUL 结尾的宽字符串（`wide()` 产出，调用期间存活），其余参数取默认值。
     let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
     if h.is_null() {
+        // SAFETY: `GetLastError` 无指针参数，只读本线程的错误码。
         return Acquire::Failed(format!("CreateMutexW 失败（错误码 {}）", unsafe {
             GetLastError()
         }));
     }
+    // SAFETY: 同上，读本线程错误码判断是否已有同名实例。
     if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
         // 这个句柄也要关，否则会多留一个引用
+        // SAFETY: `h` 是 `CreateMutexW` 刚返回的有效句柄，此时还没有别的持有者。
         unsafe { CloseHandle(h) };
         return Acquire::Busy;
     }
@@ -88,6 +94,7 @@ pub fn acquire(root: &Path) -> Acquire {
 impl Drop for Guard {
     fn drop(&mut self) {
         if !self.handle.is_null() {
+            // SAFETY: `handle` 是 `Drop` 里的自有句柄，判空后关闭一次，不会重复关闭。
             unsafe { CloseHandle(self.handle) };
         }
     }
@@ -96,22 +103,28 @@ impl Drop for Guard {
 /// 把已经开着的窗口拉到前台（第二个实例被拒时，让用户看见那一个而不是"什么都没发生"）
 pub fn focus_existing(title: &str) -> bool {
     let want: Vec<u16> = title.encode_utf16().collect();
+    // SAFETY: `&want` 作为 `l` 传给 `enum_cb`，EnumWindows 同步枚举期间 `want` 一直存活。
     let found = unsafe { EnumWindows(Some(enum_cb), &want as *const Vec<u16> as isize) };
     // 回调返回 0 表示"找到了、停止枚举"，所以 EnumWindows 返回 0
     found == 0
 }
 
+// SAFETY: `enum_cb` 由 EnumWindows 调用；`l` 是调用点传出的 `*const Vec<u16>`。
 unsafe extern "system" fn enum_cb(h: Handle, l: isize) -> i32 {
+    // SAFETY: `h` 由系统给出，`IsWindowVisible` 只读它。
     if unsafe { IsWindowVisible(h) } == 0 {
         return 1;
     }
+    // SAFETY: `l` 就是调用点传的 `&want`（`*const Vec<u16>`），同步枚举期间有效且不再被改。
     let want = unsafe { &*(l as *const Vec<u16>) };
     let mut buf = [0u16; 512];
+    // SAFETY: `buf` 是本地 512 长数组，`GetWindowTextW` 按给定长度写入并返回实际字符数。
     let n = unsafe { GetWindowTextW(h, buf.as_mut_ptr(), buf.len() as i32) };
     if n <= 0 {
         return 1;
     }
     if &buf[..n as usize] == want.as_slice() {
+        // SAFETY: `h` 是标题匹配上的本进程窗口；`ShowWindow`/`SetForegroundWindow` 只作用于它。
         unsafe {
             ShowWindow(h, 9); // SW_RESTORE
             SetForegroundWindow(h);

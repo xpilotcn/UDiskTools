@@ -444,8 +444,9 @@ pub fn pick_windows(rel: &fetch::Release) -> Option<&fetch::Asset> {
 /// 它们体积往往比主程序还大——只按体积挑会挑到运行库安装器。所以这类"装依赖的 exe"
 /// 一律拉黑，剩下再按体积挑。
 pub(crate) fn pick_main_exe(dir: &Path) -> Option<PathBuf> {
-    let mut all: Vec<PathBuf> = Vec::new();
-    collect_exes(dir, 0, &mut all);
+    // v1.84：遍历统一走 `payload::collect`。以前这里自带一份只认 `.exe` 的收集器，
+    // 从 GitHub 导入 msi 项目时一个程序都找不到（`.msi` 在这条链路上等于不存在）。
+    let all: Vec<PathBuf> = crate::payload::collect(dir, 4, false);
     let bad = |p: &Path| {
         let n = p
             .file_name()
@@ -538,27 +539,6 @@ pub fn drop_partial_asset(root: &Path, repo: &str, asset: Option<&str>) {
         }
     }
     crate::log::info(format!("已清掉暂停的分片：{repo}"));
-}
-
-fn collect_exes(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 4 {
-        return;
-    }
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for e in rd.flatten() {
-        let p = e.path();
-        if p.is_dir() {
-            collect_exes(&p, depth + 1, out);
-        } else if p
-            .extension()
-            .map(|x| x.eq_ignore_ascii_case("exe"))
-            .unwrap_or(false)
-        {
-            out.push(p);
-        }
-    }
 }
 
 /// 从 release 正文里提炼一句简介：取第一段非空、非标题、非徽章、非表格的文字，压到 120 字内。

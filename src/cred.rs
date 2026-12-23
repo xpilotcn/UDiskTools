@@ -13,6 +13,7 @@ struct DataBlob {
 }
 
 #[link(name = "crypt32")]
+// SAFETY: crypt32 官方导出（DPAPI），签名照 windows.h。
 unsafe extern "system" {
     fn CryptProtectData(
         data_in: *const DataBlob,
@@ -35,6 +36,7 @@ unsafe extern "system" {
 }
 
 #[link(name = "kernel32")]
+// SAFETY: kernel32 官方导出，签名照 windows.h。
 unsafe extern "system" {
     fn LocalFree(mem: *mut c_void) -> *mut c_void;
 }
@@ -50,7 +52,9 @@ fn take_blob(b: DataBlob) -> Vec<u8> {
     if b.pb_data.is_null() || b.cb_data == 0 {
         return Vec::new();
     }
+    // SAFETY: `pb_data` 指向 DPAPI 用 `LocalAlloc` 分配的缓冲区、`cb_data` 是其字节数；判空已在前一行完成。
     let out = unsafe { std::slice::from_raw_parts(b.pb_data, b.cb_data as usize).to_vec() };
+    // SAFETY: 同一块 `LocalAlloc` 缓冲区只在这里释放一次，随后不再使用。
     unsafe {
         LocalFree(b.pb_data as *mut c_void);
     }
@@ -68,6 +72,7 @@ pub fn protect(plain: &[u8]) -> Result<Vec<u8>, String> {
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
     };
+    // SAFETY: 输入借用本地 `&[u8]`，出参是本地 `DataBlob`，缓冲区由系统分配、由 `take_blob` 释放。
     let ok = unsafe {
         CryptProtectData(
             &input,
@@ -95,6 +100,7 @@ pub fn unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
         cb_data: 0,
         pb_data: std::ptr::null_mut(),
     };
+    // SAFETY: 输入 blob 借用本地 `&[u8]`，出参是本地 `DataBlob`，缓冲区由系统分配、由 `take_blob` 释放。
     let ok = unsafe {
         CryptUnprotectData(
             &input,

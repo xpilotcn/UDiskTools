@@ -187,6 +187,7 @@ mod imp {
     use std::os::windows::ffi::OsStrExt;
 
     #[link(name = "user32")]
+    // SAFETY: user32 官方导出（MessageBox），签名照 windows.h。
     unsafe extern "system" {
         fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, ty: u32) -> i32;
     }
@@ -205,6 +206,7 @@ mod imp {
     pub fn msgbox(title: &str, text: &str) {
         let t = wide(text);
         let c = wide(title);
+        // SAFETY: `t`/`c` 是 `wide()` 产出的 NUL 结尾宽字符串，调用期间存活。
         unsafe {
             MessageBoxW(
                 0,
