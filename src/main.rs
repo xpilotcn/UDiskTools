@@ -288,6 +288,8 @@ fn main() -> eframe::Result {
     let mut show_lib = false;
     // v1.67：只跑一次"软件库版本检查"并打印每包结果（只读、真联网，排查限流用）
     let mut check_lib = false;
+    // v1.68：真更新一个包（真下载、真替换、真写清单），排查"下载成功但版本没变"
+    let mut upd_pkg: Option<String> = None;
     let mut fake_queue = 0usize;
     let mut fake_fail = 0usize;
     let mut fake_lib = 0usize;
@@ -521,6 +523,10 @@ fn main() -> eframe::Result {
             "--check-lib" => {
                 check_lib = true;
                 i += 1;
+            }
+            "--upd-pkg" => {
+                upd_pkg = args.get(i + 1).cloned();
+                i += 2;
             }
             "--fake-queue" => {
                 fake_queue = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(1);
@@ -883,6 +889,10 @@ fn main() -> eframe::Result {
     // v1.67：软件库版本检查（只读、真联网）；用来核对 GitHub 限流是否已绕开
     if check_lib {
         std::process::exit(run_check_lib(&root, json_out));
+    }
+    // v1.68：真更新一个包（写盘）；用来核对"下载成功但版本没变"这类落盘问题
+    if let Some(id) = upd_pkg.as_deref() {
+        std::process::exit(run_upd_pkg(&root, id));
     }
     if apply_update {
         let code = run_apply_update(&root, &url, only_pkg.as_deref(), force, max_mb);
@@ -1825,6 +1835,99 @@ fn run_self_check() -> i32 {
         Err(e) => {
             eprintln!("查询失败：{e}");
             2
+        }
+    }
+}
+
+/// v1.68：真更新一个包（真下载、真替换、真写清单），不开窗口。
+///
+/// 修的是「下载成功但版本没变」：那类问题只在落盘环节，界面上看不出差别，
+/// 又没有可脚本化的入口，只能靠人反复点。这个入口把整条链路跑完并把
+/// 每一步的判定打出来（替换了哪些文件、最终写到清单的版本是多少）。
+fn run_upd_pkg(root: &std::path::Path, pkg_id: &str) -> i32 {
+    let (mut cat, _, _) = model::Catalog::load(root);
+    let prefs = settings::Settings::load(root);
+    let token = cred::load_token(root);
+    println!(
+        "凭据：{}",
+        match &token {
+            Some(t) => format!("已加载（{}）", cred::mask(t)),
+            None => "未配置".to_string(),
+        }
+    );
+    let Some(p) = cat.packages.iter().find(|p| p.id == pkg_id) else {
+        println!("清单里没有「{pkg_id}」");
+        return 1;
+    };
+    println!("包：{}  本地 {}  目录 {}", p.name, p.version, p.dir);
+    for prog in &p.programs {
+        println!("  · 程序 {}（exe={}）", prog.name, prog.exe);
+    }
+
+    let t0 = std::time::Instant::now();
+    let mut shown = 0u64;
+    let mut progress = |n: u64, total: u64| {
+        if total == 0 {
+            return;
+        }
+        let pct = n * 100 / total;
+        if pct >= shown + 10 {
+            shown = pct;
+            println!("  … {pct}%（{n} / {total} 字节）");
+        }
+    };
+    let mut report = |s: &str| println!("  · {s}");
+
+    let r = install::update_package(
+        root,
+        &mut cat,
+        pkg_id,
+        token.as_deref(),
+        false,
+        512 << 20,
+        &prefs.mirrors,
+        false,
+        net::Halt::none(),
+        &mut progress,
+        true,
+        prefs.keep_old,
+        &mut report,
+    );
+    match r {
+        Ok(o) => {
+            println!(
+                "\n结果：{}  {} → {}  用时 {:.1}s",
+                o.status.label(),
+                o.from,
+                o.to,
+                t0.elapsed().as_secs_f32()
+            );
+            println!("说明：{}", o.message);
+            if o.replaced.is_empty() {
+                println!("替换文件：无");
+            } else {
+                println!("替换文件：{}", o.replaced.join("、"));
+            }
+            if !o.kept.is_empty() {
+                println!("保留未动：{}", o.kept.join("；"));
+            }
+            if let Some(b) = &o.backup {
+                println!("备份目录：{}", b.display());
+            }
+            // 回读清单，确认版本真的落盘了
+            let (after, _, _) = model::Catalog::load(root);
+            if let Some(q) = after.packages.iter().find(|q| q.id == pkg_id) {
+                println!("清单回读：{} 版本 {}", q.name, q.version);
+            }
+            if matches!(o.status, install::OutStat::Updated) {
+                0
+            } else {
+                2
+            }
+        }
+        Err(e) => {
+            println!("\n失败：{e}");
+            1
         }
     }
 }

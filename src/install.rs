@@ -563,7 +563,15 @@ fn run_groups(
                         d
                     }
                 };
+                // v1.68：`exe` 可能带子目录（`current/rustyfiles.exe`），
+                // 备份目录里也要有对应层级，否则 copy 报「找不到指定的路径」。
                 let b = bdir.join(exe);
+                if let Some(par) = b.parent()
+                    && let Err(e) = std::fs::create_dir_all(par)
+                {
+                    let _ = rollback(&journal);
+                    return Err(format!("创建备份子目录失败：{e}"));
+                }
                 std::fs::copy(&target, &b).map_err(|e| {
                     let _ = rollback(&journal);
                     format!("备份 {exe} 失败：{e}")
@@ -574,6 +582,13 @@ fn run_groups(
             };
 
             let tmp = pkg_dir.join(format!("{exe}.udt-new"));
+            // 新装到子目录（`current/xxx.exe`）时父目录可能还不存在
+            if let Some(par) = tmp.parent()
+                && let Err(e) = std::fs::create_dir_all(par)
+            {
+                let _ = rollback(&journal);
+                return Err(format!("创建目标子目录失败：{e}"));
+            }
             if let Err(e) = std::fs::copy(&src, &tmp) {
                 let _ = rollback(&journal);
                 return Err(format!("写入 {exe} 失败：{e}"));

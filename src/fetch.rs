@@ -1505,18 +1505,58 @@ pub fn unpack(archive: &Path, work: &Path) -> Result<(), String> {
 
 /// 在解压结果里找目标 exe（限深 3 层）。
 ///
-/// 返回 `(路径, 是否精确匹配文件名)`：上游偶尔会带版本号命名，
-/// 若整个压缩包里只有一个 exe，就认它并按清单里的名字落盘。
+/// 返回 `(路径, 是否名字精确匹配)`。匹配优先级：
+/// 1. **相对路径完全一致**——清单里写 `current/rustyfiles.exe`，包里也有 `current/rustyfiles.exe`；
+/// 2. 文件名一致（忽略目录）；
+/// 3. 文件名一致但有多处 → 取**体积最大**的；
+/// 4. 整个包里只有一个 exe → 认它并按清单名落盘。
+///
+/// v1.68 修复：以前只做第 2 步（拿 `file_name()` 去比**整串** `current/rustyfiles.exe`）
+/// 和第 4 步。清单里带子目录的 exe 永远匹配不上，而 Velopack 这类包根部还有一个
+/// 707 KB 的启动器同名 exe，`all.len() == 1` 也不成立 → 返回 None → 每个文件都
+/// "上游包里没找到同名 exe，保留原文件" → 什么都没替换却报"更新完成"，
+/// 下次检查照旧提示有新版（RustyFiles 1.3.2 反复更新不动的直接原因）。
 pub fn locate_exe(work: &Path, exe_name: &str) -> Option<(PathBuf, bool)> {
     let mut all: Vec<PathBuf> = Vec::new();
     collect_exes(work, 0, &mut all);
-    if let Some(p) = all.iter().find(|p| {
-        p.file_name()
-            .map(|n| n.to_string_lossy().eq_ignore_ascii_case(exe_name))
-            .unwrap_or(false)
-    }) {
-        return Some((p.clone(), true));
+    let want = exe_name.replace('\\', "/");
+    let want_base = want.rsplit('/').next().unwrap_or(&want).to_string();
+
+    // 1) 相对路径完全一致：最可信
+    for p in &all {
+        if let Ok(rel) = p.strip_prefix(work)
+            && rel
+                .to_string_lossy()
+                .replace('\\', "/")
+                .eq_ignore_ascii_case(&want)
+        {
+            return Some((p.clone(), true));
+        }
     }
+
+    // 2/3) 只比文件名；多处同名时取最大的那个（真身 vs 启动器）
+    let hit = {
+        let mut same: Vec<&PathBuf> = all
+            .iter()
+            .filter(|p| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().eq_ignore_ascii_case(&want_base))
+                    .unwrap_or(false)
+            })
+            .collect();
+        if same.is_empty() {
+            None
+        } else {
+            same.sort_by_key(|p| {
+                std::cmp::Reverse(std::fs::metadata(p).map(|m| m.len()).unwrap_or(0))
+            });
+            Some(same[0].clone())
+        }
+    };
+    if let Some(p) = hit {
+        return Some((p, true));
+    }
+
     if all.len() == 1 {
         return Some((all.remove(0), false));
     }
@@ -1597,6 +1637,58 @@ mod tests {
         assert!(!t.is_empty() && t != "latest", "tag={t}");
         let t2 = latest_tag_web("Koimsurai/Arke", 15_000).expect("第二个仓库也应成功");
         assert!(!t2.is_empty() && t2 != "latest", "tag={t2}");
+    }
+
+    /// v1.68：清单里带子目录的 exe（`current/rustyfiles.exe`）必须能定位到。
+    /// RustyFiles「反复更新却一直停在 1.3.2」的回归测试。
+    #[test]
+    fn locate_exe_matches_nested_and_picks_biggest() {
+        // 1) 包内结构与清单完全一致
+        let d = tmp_dir("locate");
+        std::fs::create_dir_all(d.join("current")).unwrap();
+        std::fs::write(d.join("current/rustyfiles.exe"), vec![0u8; 200]).unwrap();
+        let (p, exact) = locate_exe(&d, "current/rustyfiles.exe").expect("应命中 current/");
+        assert!(exact, "路径完全一致应算精确");
+        assert_eq!(p, d.join("current/rustyfiles.exe"));
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 2) 上游把子目录摊平了：根部同名 exe 就是真身
+        let d = tmp_dir("locate-flat");
+        std::fs::write(d.join("rustyfiles.exe"), vec![0u8; 300]).unwrap();
+        let (p, exact) = locate_exe(&d, "current/rustyfiles.exe").expect("摊平也该命中");
+        assert!(exact, "同名就算精确，不能报「上游改名」");
+        assert_eq!(p, d.join("rustyfiles.exe"));
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 3) 同名多处、根部没有（都在子目录）→ 取体积最大的
+        let d = tmp_dir("locate-two");
+        std::fs::create_dir_all(d.join("stub")).unwrap();
+        std::fs::create_dir_all(d.join("current")).unwrap();
+        std::fs::write(d.join("stub/rustyfiles.exe"), vec![0u8; 40]).unwrap();
+        std::fs::write(d.join("current/rustyfiles.exe"), vec![0u8; 999]).unwrap();
+        let (p, exact) = locate_exe(&d, "rustyfiles.exe").expect("应命中");
+        assert!(exact);
+        assert_eq!(
+            p,
+            d.join("current/rustyfiles.exe"),
+            "多处同名要选体积最大的"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 4) 老行为：包里只有一个 exe 且名字不同 → 认它但 exact=false
+        let d = tmp_dir("locate-one");
+        std::fs::write(d.join("other.exe"), vec![0u8; 10]).unwrap();
+        let (p, exact) = locate_exe(&d, "y.exe").expect("单个 exe 兜底");
+        assert!(!exact);
+        assert_eq!(p, d.join("other.exe"));
+        let _ = std::fs::remove_dir_all(&d);
+
+        // 5) 多个 exe 且都不叫这名 → 不猜
+        let d = tmp_dir("locate-none");
+        std::fs::write(d.join("a.exe"), b"1").unwrap();
+        std::fs::write(d.join("b.exe"), b"2").unwrap();
+        assert!(locate_exe(&d, "c.exe").is_none());
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
