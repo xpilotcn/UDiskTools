@@ -323,6 +323,10 @@ pub struct LaunchArgs {
     pub dpi: Option<f32>,
     /// v1.25：假导入进度百分比（截图/自测用，不联网不写盘）
     pub fake_dl: u8,
+    /// v1.69：把 `--fake-dl` 那条假导入直接摆成"已完成并登记"，用来目检完成态卡片
+    pub fake_done: bool,
+    /// v1.69：`--fake-queue` 的假任务在 N 毫秒后自动收尾，用来验收"下完自动收起下载中心"
+    pub fake_ms: u64,
     /// v1.58：假"软件库更新"任务进度百分比（截图/自测用，验证下载中心进度条，不联网不写盘）
     pub fake_updjob: u8,
     /// v1.59：假"一批更新任务"（3 条：在跑/暂停/总量未知，截图用来看批量总进度与逐项按钮）
@@ -473,6 +477,13 @@ pub struct App {
     dl: Vec<DlJob>,
     /// v1.25 下载详情窗口是否展开
     show_dl: bool,
+    /// v1.69：下载中心"上一帧还有活干"的标记——只在有活干 → 全干完的边沿上自动关窗，
+    /// 免得用户手动打开看历史记录时被立刻关掉
+    dl_prev_active: usize,
+    /// v1.69：已经排上的自动关窗时刻（`None` = 没排）
+    dl_close_at: Option<Instant>,
+    /// v1.69：`--fake-ms` 的假任务收尾时刻（调试用）
+    fake_finish_at: Option<Instant>,
     /// v1.30：详情页"其他版本"列表的后台拉取（包 id + 结果通道）
     var_list_rx: VarListRx,
     /// v1.31：版本清单的会话内缓存（包 id → 清单 + 拉取时刻）。
@@ -925,6 +936,23 @@ pub enum UpdState {
     Failed(String),
 }
 
+/// v1.69：下载中心自动关窗的边沿判定，返回 (新的"上一帧还有活干"标记, 是否该排关闭)。
+///
+/// - 还有活干（或有人暂停着）→ 记下有活，不关；暂停时窗口得留着让人点「继续」。
+/// - 全干完了、且上一帧确实有活干 → 这是收尾的边沿，关（`show_dl` 为假就不必排）。
+/// - 全干完但上一帧也没活（用户手动打开看历史记录）→ 不关。
+///
+/// 抽成自由函数是为了能直接单测：`App` 有一百多个字段，测试里造不出来。
+fn autoclose_step(prev_active: usize, act: usize, any_pause: bool, show_dl: bool) -> (usize, bool) {
+    if act > 0 || any_pause {
+        return (act.max(1), false);
+    }
+    if prev_active > 0 {
+        return (0, show_dl);
+    }
+    (0, false)
+}
+
 /// v1.66：把一批更新折算成 (已结束包数, 总包数, 0..1)。
 ///
 /// 入参是每条任务的关键信息：(所属批次, 是否已结束, 是否暂停, 已下字节, 总字节)。
@@ -1114,6 +1142,9 @@ impl App {
             readonly: false,
             dl: Vec::new(),
             show_dl: false,
+            dl_prev_active: 0,
+            dl_close_at: None,
+            fake_finish_at: None,
             var_list_rx: None,
             var_cache: std::collections::HashMap::new(),
             var: Vec::new(),
@@ -1291,7 +1322,23 @@ impl App {
             let live = std::sync::Arc::new(ghimport::Live::new());
             let total = 60_072_448u64;
             let got = total * args.fake_dl.min(100) as u64 / 100;
-            live.set(ghimport::Phase::Download, got, total, "镜像 ghfast.top");
+            // v1.69：`--fake-done` 复现"已导入但 hint 还挂着已解压"的那张图，
+            // 用来验收"完成态不再显示来源 hint"
+            let hint = if args.fake_done {
+                "已解压，等待登记"
+            } else {
+                "镜像 ghfast.top"
+            };
+            live.set(
+                if args.fake_done {
+                    ghimport::Phase::Unpack
+                } else {
+                    ghimport::Phase::Download
+                },
+                if args.fake_done { total } else { got },
+                total,
+                hint.to_string(),
+            );
             let (_tx, rx) = std::sync::mpsc::channel();
             app.dl.push(DlJob {
                 id: 1,
@@ -1304,7 +1351,11 @@ impl App {
                 t0: Instant::now(),
                 prev: (Instant::now(), got),
                 speed: 5_860_000.0,
-                done: None,
+                done: if args.fake_done {
+                    Some(Ok("ray-lea/argus".to_string()))
+                } else {
+                    None
+                },
                 fake: true,
                 journal: None,
                 paused: false,
@@ -1328,7 +1379,11 @@ impl App {
                     total,
                     format!("镜像 ghfast.top · demo/proj{}", i + 1),
                 );
-                let (_tx, rx) = std::sync::mpsc::channel();
+                let (tx, rx) = std::sync::mpsc::channel::<Result<ghimport::Imported, String>>();
+                // v1.69：发送端必须活到进程结束。以前 `_tx` 出块即 drop，`rx` 立刻
+                // 断开，`poll_dls` 把假任务判成"后台任务意外结束"，`--fake-ms`
+                // 想验的"跑完 → 自动收起"根本走不到。
+                std::mem::forget(tx);
                 app.dl.push(DlJob {
                     id: 10 + i as u64,
                     repo: format!("demo/proj{}", i + 1),
@@ -1341,7 +1396,9 @@ impl App {
                     prev: (Instant::now(), got),
                     speed: 3_200_000.0 + i as f64 * 900_000.0,
                     done: None,
-                    fake: true,
+                    // v1.69：配合 `--fake-ms` 时当成真任务参与"进行中"统计，
+                    // 这样收尾时 act 才会真的从 >0 掉到 0，才能验收自动收起
+                    fake: args.fake_ms == 0,
                     journal: None,
                     paused: false,
                     direct: None,
@@ -1349,6 +1406,10 @@ impl App {
             }
             app.task_seq = 20 + args.fake_queue as u64;
             app.show_dl = true;
+            if args.fake_ms > 0 {
+                app.fake_finish_at =
+                    Some(Instant::now() + std::time::Duration::from_millis(args.fake_ms));
+            }
         }
         // v1.58：假的"软件库更新"任务，用来目检「全选更新」那条路径的字节进度条
         // （这条路径以前 total 恒为 0，进度条画不出来；自测时能一眼看出有没有）
@@ -3801,6 +3862,61 @@ impl App {
         (act, fin, frac)
     }
 
+    /// v1.69：`--fake-ms` 的假任务到点收尾（只服务于"目检自动收起下载中心"）。
+    fn poll_fake_finish(&mut self, ctx: &egui::Context) {
+        let Some(t) = self.fake_finish_at else {
+            return;
+        };
+        let now = Instant::now();
+        if now < t {
+            ctx.request_repaint_after(t - now);
+            return;
+        }
+        self.fake_finish_at = None;
+        for j in self.dl.iter_mut().filter(|j| j.done.is_none()) {
+            let sn = j.live.snap();
+            j.live.set(
+                ghimport::Phase::Unpack,
+                sn.total,
+                sn.total,
+                "已解压，等待登记".to_string(),
+            );
+            j.done = Some(Ok(format!("demo/proj{}", j.id)));
+        }
+        crate::log::info("假任务收尾（--fake-ms）");
+    }
+
+    /// v1.69：下载全部结束就自动收起下载中心。
+    ///
+    /// 只在**边沿**上触发（这一帧从「还有活干」变成「全干完」）：否则用户手动打开
+    /// 下载中心看历史记录时会被立刻关掉。未收尾的暂停任务不算"干完"——暂停时
+    /// 窗口得留着让人点「继续」。留 1.2 s 缓冲，让「已导入 / 已更新」这行看得见。
+    fn poll_dl_autoclose(&mut self, ctx: &egui::Context) {
+        let any_pause = self.dl.iter().any(|j| j.paused)
+            || self.var.iter().any(|j| j.paused)
+            || self.upds.iter().any(|j| j.paused);
+        let (act, _, _) = self.dl_summary(true);
+        let (prev, arm) = autoclose_step(self.dl_prev_active, act, any_pause, self.show_dl);
+        self.dl_prev_active = prev;
+        if arm {
+            crate::log::info("下载收尾：1.2 s 后自动收起下载中心");
+            self.dl_close_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
+        } else if act > 0 || any_pause {
+            // 又开新活了：撤销还没到点的关闭
+            self.dl_close_at = None;
+        }
+        if let Some(t) = self.dl_close_at {
+            let now = Instant::now();
+            if now >= t {
+                self.show_dl = false;
+                self.dl_close_at = None;
+                crate::log::info("下载全部结束，自动收起下载中心");
+            } else {
+                ctx.request_repaint_after(t - now);
+            }
+        }
+    }
+
     /// v1.46：顶栏下载角标要提示的"失败数"（用户主动取消的不算，免得吓人）。
     ///
     /// 以前角标在没有进行中的任务时会显示"已完成条数"，于是全部下完之后
@@ -4817,7 +4933,11 @@ impl App {
                     line.push_str(&format!(" · 剩 {}", human_dur(left as u64)));
                 }
             }
-            if !sn.hint.is_empty() {
+            // v1.69：任务已结束（已导入/失败/取消）或暂停时不再挂 hint——
+            // 否则会出现「已导入 · 清单里已出现 X」下面还写着「来源 已解压，等待登记」
+            // 这种自相矛盾的残留（hint 是最后一步设的，收尾后没人清）。
+            let live_hint = j.done.is_none() && !j.paused && !j.live.cancelled();
+            if live_hint && !sn.hint.is_empty() {
                 if !line.is_empty() {
                     line.push_str(" · ");
                 }
@@ -4961,7 +5081,10 @@ impl App {
                     line.push_str(&format!(" · 剩 {}", human_dur(left as u64)));
                 }
             }
-            if j.done.is_none() && !sn.hint.is_empty() {
+            // v1.69：任务收尾后 `hint` 没人清（最后一步定的是"已解压，等待登记"），
+            // 会和「已导入」自相矛盾，只在进行中显示
+            let live_hint = j.done.is_none() && !j.paused && !j.live.cancelled();
+            if live_hint && !sn.hint.is_empty() {
                 if !line.is_empty() {
                     line.push_str(" · ");
                 }
@@ -7677,6 +7800,8 @@ impl eframe::App for App {
         self.poll_stars();
         self.poll_var_dl(ui.ctx());
         self.poll_upds(ui.ctx());
+        self.poll_fake_finish(ui.ctx());
+        self.poll_dl_autoclose(ui.ctx());
         // v1.34：托盘图标事件（左键回窗口 / 右键菜单）
         self.poll_tray(ui.ctx());
         // v1.34：开了"关闭时收进托盘"就把关闭改成隐藏，真退出走托盘菜单
@@ -18026,6 +18151,23 @@ mod tests {
         // 全选
         let all = egui::text::CCursorRange::select_all_str(text);
         assert_eq!(sel_bytes(text, &all), (Some((0, text.len())), 0));
+    }
+
+    #[test]
+    fn autoclose_step_fires_only_on_finish_edge() {
+        // 有活干：记下有活，先不关
+        assert_eq!(autoclose_step(0, 3, false, true), (3, false));
+        // 从有活 → 全干完：这是边沿，排关闭
+        assert_eq!(autoclose_step(3, 0, false, true), (0, true));
+        // 还在跑（只是少了一条）→ 仍算有活，不关
+        assert_eq!(autoclose_step(4, 1, false, true), (1, false));
+        // 全干完但上一帧也没活（用户手动打开看历史、或关闭已触发过）→ 不关
+        assert_eq!(autoclose_step(0, 0, false, true), (0, false));
+        // 窗口本来就关着 → 不必排
+        assert_eq!(autoclose_step(2, 0, false, false), (0, false));
+        // 暂停着不算干完：窗口要留着让人点「继续」
+        assert_eq!(autoclose_step(2, 0, true, true), (1, false));
+        assert_eq!(autoclose_step(0, 0, true, true), (1, false));
     }
 
     /// v1.66 回归：总进度只统计当前这一批。

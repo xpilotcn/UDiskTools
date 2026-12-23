@@ -217,6 +217,8 @@ fn main() -> eframe::Result {
             "  --gh-variant URL --asset NAME --pkg ID [--gh-cat X]  下载指定版本原样保存（--pkg 不给则用仓库名）"
         );
         println!("  --fake-dl N       假装一键导入进行到 N%（截图/自测用，不联网）");
+        println!("  --fake-done       配合 --fake-dl：摆成\"已完成并登记\"，目检完成态卡片");
+        println!("  --fake-ms N       假队列 N 毫秒后自动收尾，验收\"下完自动收起下载中心\"");
         println!("  --show-dl          启动即打开下载中心（截图/自测用）");
         println!("  --show-update     启动即打开更新面板并拉取（文档截图用）");
         println!("  --show-settings   启动即打开设置面板（文档截图用）");
@@ -327,6 +329,8 @@ fn main() -> eframe::Result {
     let mut gh_pkg = String::new();
     // v1.25：假导入进度（截图 / 自测用，不联网不写盘）
     let mut fake_dl = 0u8;
+    let mut fake_done = false;
+    let mut fake_ms = 0u64;
     // v1.58：假装一条软件库更新任务下到 N%（目检下载中心进度条）
     let mut fake_updjob = 0u8;
     let mut fake_updbatch = false;
@@ -430,6 +434,17 @@ fn main() -> eframe::Result {
             "--show-dl" => {
                 show_dl = true;
                 i += 1;
+            }
+            // v1.69：把 `--fake-dl` 那条假导入直接摆成"已完成并登记"，用来目检
+            // 完成态卡片（以前只有进行中能截，完成态文案没法看）
+            "--fake-done" => {
+                fake_done = true;
+                i += 1;
+            }
+            // v1.69：假队列在 N 毫秒后自动收尾，用来验收"下完自动收起下载中心"
+            "--fake-ms" => {
+                fake_ms = args.get(i + 1).and_then(|v| v.parse().ok()).unwrap_or(3000);
+                i += 2;
             }
             "--remove-only" => {
                 remove_only = true;
@@ -976,6 +991,8 @@ fn main() -> eframe::Result {
                 shot_frame,
                 dpi,
                 fake_dl,
+                fake_done,
+                fake_ms,
                 fake_updbatch,
                 fake_updjob,
                 show_dl,
