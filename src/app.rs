@@ -4797,24 +4797,12 @@ impl App {
                         };
 
                         // ---- 工具行：扫描进度 + 全部更新 / 重新检查
+                        // v1.86：进度条换成"浅绿轨道 + 深绿填充"，并从行首一路铺到「全部更新」
+                        // 左边（以前固定 180 px，右侧留一大片空白）。实现上把整行交给
+                        // right_to_left：先摆右边的按钮，再摆条子，剩下的宽度自动全归条子；
+                        // 条上的数字自己画——未走过的底色是浅绿，用深绿字，走过的深绿段里
+                        // 换成白字（按填充宽度裁一刀），两头都清楚。
                         ui.horizontal(|ui| {
-                            if total > 0 {
-                                let frac = done as f32 / total as f32;
-                                ui.add(
-                                    egui::ProgressBar::new(frac)
-                                        .desired_width(180.0)
-                                        .fill(p.accent_dark)
-                                        .text(
-                                            egui::RichText::new(format!("{done}/{total}"))
-                                                .size(theme::fs(10.0))
-                                                .color(egui::Color32::WHITE),
-                                        ),
-                                );
-                            } else {
-                                ui.label(
-                                    egui::RichText::new("还没检查").size(theme::fs(10.5)).color(p.muted),
-                                );
-                            }
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
@@ -4874,6 +4862,70 @@ impl App {
                                         {
                                             update_all = true;
                                         }
+                                    }
+
+                                    // 进度条：按钮摆完后剩下的宽度全是它的。
+                                    // 不用 egui 的 ProgressBar——它在 0% 时会留一截
+                                    // min_width 的填充色（一个小方块），"浅绿空槽"就不干净了；
+                                    // 这里四层自己画：轨道 → 填充 → 描边 → 数字。
+                                    if total > 0 {
+                                        let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+                                        let h = ui.spacing().interact_size.y;
+                                        let (r, bar_resp) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), h),
+                                            egui::Sense::hover(),
+                                        );
+                                        let cr = egui::CornerRadius::same(4);
+                                        let pnt = ui.painter();
+                                        pnt.rect_filled(r, cr, p.accent_weak);
+                                        let filled = r.width() * frac;
+                                        if filled > 0.5 {
+                                            pnt.rect_filled(
+                                                egui::Rect::from_min_size(
+                                                    r.min,
+                                                    egui::vec2(filled, r.height()),
+                                                ),
+                                                cr,
+                                                p.accent_dark,
+                                            );
+                                        }
+                                        pnt.rect_stroke(
+                                            r,
+                                            cr,
+                                            egui::Stroke::new(1.0, p.accent_light),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        let label = format!("{done}/{total}");
+                                        let font = egui::FontId::proportional(theme::fs(10.0));
+                                        let dim = if p.dark { p.text } else { p.on_accent_light };
+                                        pnt.text(
+                                            r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            &label,
+                                            font.clone(),
+                                            dim,
+                                        );
+                                        // 已走过的那一段把同一个字裁出来重画成白色
+                                        if filled > 1.0 {
+                                            let clip = egui::Rect::from_min_max(
+                                                r.min,
+                                                egui::pos2(r.min.x + filled, r.max.y),
+                                            );
+                                            pnt.with_clip_rect(clip).text(
+                                                r.center(),
+                                                egui::Align2::CENTER_CENTER,
+                                                &label,
+                                                font,
+                                                egui::Color32::WHITE,
+                                            );
+                                        }
+                                        bar_resp.on_hover_text(format!("已检查 {done} / 共 {total} 个包"));
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("还没检查")
+                                                .size(theme::fs(10.5))
+                                                .color(p.muted),
+                                        );
                                     }
                                 },
                             );
