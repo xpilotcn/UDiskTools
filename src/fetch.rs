@@ -74,7 +74,7 @@ pub fn repo_stat(repo: &str, token: Option<&str>, timeout_ms: u32) -> Result<Rep
         auth = format!("Bearer {t}");
         headers.push(("Authorization", &auth));
     }
-    let resp = net::get(&url, &headers, timeout_ms)?;
+    let resp = get_api_json(&url, &headers, timeout_ms, token.is_none())?;
     match resp.status {
         200 => parse_repo_stat(&resp.body, repo),
         404 => Err(format!("{repo} 查不到（改名 / 转私有 / 已删除）")),
@@ -109,7 +109,7 @@ pub fn latest(repo: &str, token: Option<&str>, timeout_ms: u32) -> Result<Releas
         auth = format!("Bearer {t}");
         headers.push(("Authorization", &auth));
     }
-    let resp = net::get(&url, &headers, timeout_ms)?;
+    let resp = get_api_json(&url, &headers, timeout_ms, token.is_none())?;
     match resp.status {
         200 => parse_release(&resp.body, repo),
         404 => Err(format!("{repo} 没有发布 release（或仓库不存在/无权限）")),
@@ -226,25 +226,99 @@ pub fn latest_tag_web(repo: &str, timeout_ms: u32) -> Result<String, String> {
         // 二次元：有的 CDN 对没有 Accept-Language 的请求给英文页，解析不影响，但保持一致更好
         ("Accept-Language", "en-US,en;q=0.9"),
     ];
-    let resp = net::get(&url, &headers, timeout_ms)?;
-    match resp.status {
-        200 => {
-            // `exchange` 把自动跟随重定向后的地址塞成了伪头（v1.61 为直链判定加的）
-            let landed = resp.header("X-UDT-Final-Url").unwrap_or_default();
-            if let Some(tag) = tag_from_url(&landed).or_else(|| tag_from_body(&resp.body)) {
-                return Ok(tag);
+    // v1.85：本机实测直连 github.com 是"能连上、收不到字节"，12 s 才超时；
+    // 而镜像 fastgit.cc 1.8 s（gzip 后 0.8 s）就能把整页吐回来。
+    // 所以这里改成"先镜像、后直连"，并且每路只给 6 秒预算，别让一个包占住 20 秒。
+    let budget = timeout_ms.clamp(2_500, 6_000);
+    let mut last = String::new();
+    for cand in crate::ghchan::html_candidates(&url, &[]) {
+        let host = crate::ghchan::host_of(&cand);
+        match net::get_meta(&cand, &headers, budget) {
+            Ok(r) if r.status == 200 => {
+                // 直连时能拿到"落到哪个 tag 页"，那是最省事的答案；镜像不保留重定向信息，
+                // 就退回正文解析（`<title>Release vX · owner/repo</title>` 或首条 `/releases/tag/`）
+                let landed = r.header("X-UDT-Final-Url").unwrap_or_default();
+                match tag_from_url(&landed).or_else(|| tag_from_body(&r.body)) {
+                    Some(tag) => {
+                        crate::ghchan::note(&cand, true);
+                        crate::log::info(format!("ghchan: {repo} 网页通道命中 {host} → {tag}"));
+                        return Ok(tag);
+                    }
+                    // 200 但不是 release 页（某些镜像对网页回自己的落地页）
+                    None => {
+                        crate::ghchan::note(&cand, false);
+                        last = format!("{host} 返回的不是 release 页");
+                    }
+                }
             }
-            Err(format!(
-                "{repo} 的 release 页里没找到 tag（多半是这个仓库没有任何 release）"
-            ))
+            Ok(r) if r.status == 404 => {
+                crate::ghchan::note(&cand, true);
+                return Err(format!("{repo} 没有发布 release（或仓库不存在/已转私有）"));
+            }
+            Ok(r) => {
+                crate::ghchan::note(&cand, false);
+                last = format!("{host} HTTP {}", r.status);
+            }
+            Err(e) => {
+                crate::ghchan::note(&cand, false);
+                last = format!("{host}：{e}");
+            }
         }
-        404 => Err(format!("{repo} 没有发布 release（或仓库不存在/已转私有）")),
-        403 | 429 => Err(format!(
-            "{repo} 网页通道也被限流（HTTP {}），稍后再试",
-            resp.status
-        )),
-        s => Err(format!("{repo} 网页通道查询失败：HTTP {s}")),
     }
+    Err(format!("{repo} 网页通道都不通（{last}）"))
+}
+
+/// v1.85：JSON 通道（`api.github.com`）的取数——匿名时挂镜像兜底。
+///
+/// 有 PAT 时**只走直连**：`Authorization` 一旦发到第三方代理就等于把凭据交出去。
+/// 匿名时 API 镜像（`gh-proxy.com` 等）实测 0.6 s 且出口 IP 与直连不同，
+/// 顺带还能绕开"这台机器的 60 次/小时用完"。
+///
+/// 返回 `Ok` 的只有三种状态：2xx、404、以及 403/429（限流也是明确答复，
+/// 由调用方按 `X-RateLimit-*` 翻译成人话）。
+fn get_api_json(
+    url: &str,
+    headers: &[(&str, &str)],
+    timeout_ms: u32,
+    allow_mirror: bool,
+) -> Result<net::Response, String> {
+    let budget = timeout_ms.clamp(2_500, 8_000);
+    let mut last = String::new();
+    let mut limited: Option<net::Response> = None;
+    for cand in crate::ghchan::api_candidates(url, allow_mirror) {
+        let host = crate::ghchan::host_of(&cand);
+        match net::get_meta(&cand, headers, budget) {
+            Ok(r) => match r.status {
+                200..=299 | 404 => {
+                    crate::ghchan::note(&cand, true);
+                    crate::log::info(format!(
+                        "ghchan: API 命中 {host} → HTTP {}（{} 字节）",
+                        r.status,
+                        r.body.len()
+                    ));
+                    return Ok(r);
+                }
+                403 | 429 => {
+                    // 限流不算"这条路坏了"：换条出口 IP 也许还有额度
+                    if limited.is_none() {
+                        limited = Some(r);
+                    }
+                }
+                s => {
+                    crate::ghchan::note(&cand, false);
+                    last = format!("{host} HTTP {s}");
+                }
+            },
+            Err(e) => {
+                crate::ghchan::note(&cand, false);
+                last = format!("{host}：{e}");
+            }
+        }
+    }
+    if let Some(r) = limited {
+        return Ok(r);
+    }
+    Err(format!("API 通道都不通（{last}）"))
 }
 
 /// 从 `…/releases/tag/<tag>` 里抠 tag（含 `%XX` 解码）。
@@ -261,33 +335,69 @@ fn tag_from_url(u: &str) -> Option<String> {
     }
 }
 
-/// 网页通道的兜底：页面里第一条 `/releases/tag/<tag>`，或 `<title>Release v1.2.3 · owner/repo</title>`。
+/// 网页通道的兜底：`og:url` → 第一条像样的 `/releases/tag/<tag>` → `<title>Release …`。
 ///
-/// 注意这里不能直接复用 [`tag_from_url`]：body 是一整篇 HTML，
-/// tag 后面紧跟的是 `"` / `<` 之类的标记而不是 URL 的结尾。
+/// v1.85 顺序调过：
+/// - GitHub 的页面里有一条 JS 模板 `releases/tag/*name` 排在真实链接前面，先扫裸链接会拿到
+///   `*name`（曾把 17 个包全判成这个）；
+/// - `<title>` 里是 **release 名字**，不一定等于 tag（`Release 3000 v1.7.17` 的 tag 是 `v1.7.17`），
+///   所以它只能兜底，且带空格的标题一律不认。
 fn tag_from_body(body: &[u8]) -> Option<String> {
     let s = String::from_utf8_lossy(body);
+    // 1) <meta property="og:url" content="/owner/repo/releases/tag/v1.2.3">
+    for key in ["og:url\" content=\"", "og:url' content='"] {
+        if let Some(i) = s.find(key) {
+            let rest = &s[i + key.len()..];
+            let end = rest.find(['"', '\'']).unwrap_or(rest.len());
+            if let Some(tag) = tag_from_url(&rest[..end])
+                && is_tag_like(&tag)
+            {
+                return Some(tag);
+            }
+        }
+    }
+    // 2) 第一条像样的 /releases/tag/<tag>
     const MARK: &str = "/releases/tag/";
-    if let Some(i) = s.find(MARK) {
+    let mut at = 0usize;
+    while let Some(rel) = s[at..].find(MARK) {
+        let i = at + rel;
         let rest = &s[i + MARK.len()..];
         let end = rest
             .find(['"', '\'', '<', '>', ' ', '?', '#'])
             .unwrap_or(rest.len());
         let tag = pct_decode(&rest[..end]);
-        if !tag.is_empty() && !tag.contains('/') {
+        if is_tag_like(&tag) {
             return Some(tag);
         }
+        at = i + MARK.len();
     }
-    let i = s.find("<title>")? + "<title>".len();
-    let j = i + s[i..].find("</title>")?;
-    let title = s[i..j].trim();
-    let t = title.strip_prefix("Release ")?;
-    let t = t.split('·').next().unwrap_or("").trim();
-    if t.is_empty() {
-        None
-    } else {
-        Some(t.to_string())
+    // 3) <title>Release v1.2.3 · owner/repo · GitHub</title>
+    if let Some(i) = s.find("<title>") {
+        let i = i + "<title>".len();
+        if let Some(len) = s[i..].find("</title>") {
+            let title = s[i..i + len].trim();
+            if let Some(t) = title.strip_prefix("Release ") {
+                let t = t.split('·').next().unwrap_or("").trim();
+                if is_tag_like(t) {
+                    return Some(t.to_string());
+                }
+            }
+        }
     }
+    None
+}
+
+/// 像不像一个 tag：非空、不含路径分隔符与空白，且不是 `*name` / `{tag}` 这类模板占位符。
+fn is_tag_like(t: &str) -> bool {
+    let t = t.trim();
+    !t.is_empty()
+        && !t.contains('/')
+        && !t.contains('*')
+        && !t.contains('{')
+        && !t.contains('}')
+        && !t.contains('$')
+        && !t.chars().any(char::is_whitespace)
+        && !t.eq_ignore_ascii_case("tag")
 }
 
 /// `%E4%B8%AD` → 中文；非法的 `%` 原样留着。
@@ -1603,8 +1713,25 @@ mod tests {
         assert_eq!(tag_from_body(b"<title>o/r: something</title>"), None);
     }
 
-    /// v1.67：真网跑一遍网页通道（`cargo test web_latest_live -- --ignored`）。
+    /// v1.85：镜像整页返回时，页面里 JS 模板 `releases/tag/*name` 排在真实链接前面，
+    /// 必须先认 `<title>`，不能把模板当 tag（曾把 17 个包全判成 "*name"）。
+    #[test]
+    fn tag_from_body_prefers_title_over_template_noise() {
+        let body = "<html><head><title>Release v2.3.4 \u{00b7} o/r \u{00b7} GitHub</title></head>\
+                    <body><script>const u=\"/o/r/releases/tag/*name\";</script>\
+                    <a href=\"/o/r/releases/tag/v2.3.4\">v2.3.4</a></body></html>";
+        assert_eq!(tag_from_body(body.as_bytes()).as_deref(), Some("v2.3.4"));
+
+        // 只有模板、没有真 tag：宁可返回 None，也不能吐出 `*name`
+        let only_template = "<script>x=\"/o/r/releases/tag/*name\"</script>";
+        assert_eq!(tag_from_body(only_template.as_bytes()), None);
+
+        // 标题缺失时用 og:url
+        let og = "<meta property=\"og:url\" content=\"/o/r/releases/tag/v7.1.0\">";
+        assert_eq!(tag_from_body(og.as_bytes()).as_deref(), Some("v7.1.0"));
+    }
     /// 平时忽略，避免离线环境/CI 卡住。
+    /// v1.67：真网跑一遍网页通道（`cargo test web_latest_live -- --ignored --nocapture`）。
     #[test]
     #[ignore]
     fn web_latest_live() {

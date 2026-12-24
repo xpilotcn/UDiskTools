@@ -98,6 +98,16 @@ const QUERY_RAW_HEADERS_CRLF: u32 = 22;
 const OPTION_REDIRECT_POLICY: u32 = 110;
 /// v1.61：WINHTTP_OPTION_URL —— 自动跟随重定向后实际命中的地址
 const OPTION_URL: u32 = 34;
+/// v1.85：WINHTTP_OPTION_DECOMPRESSION —— 让 WinHTTP 自己解 gzip/deflate。
+///
+/// 国内链路上 `github.com` 的 release 页 155 KB、压完 30 KB，差 5 倍；
+/// 反正 JSON/HTML 都要整份读进内存，解压交给系统比自带 inflate 省事也省体积。
+const OPTION_DECOMPRESSION: u32 = 118;
+/// WINHTTP_DECOMPRESSION_FLAG_GZIP | WINHTTP_DECOMPRESSION_FLAG_DEFLATE
+///
+/// 注意位值：GZIP 是 0x1、DEFLATE 是 0x2（v1.85 第一版按 0x4 写，服务器照发 gzip、
+/// 系统却不给解，JSON 解析直接炸——`--gh-assets` 报 "expected value at line 1"）。
+const DECOMPRESSION_ANY: u32 = 0x1 | 0x2;
 
 /// v1.61：sink 返回它表示"我要的字节已经够了"，`exchange` 照常收尾并返回响应头。
 ///
@@ -273,6 +283,33 @@ pub fn head(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> Result<Resp
     request("HEAD", url, headers, None, timeout_ms)
 }
 
+/// v1.85：元信息请求——短连接预算 + 自动 gzip。
+///
+/// 与 [`get`] 的区别只在超时切分与解压：`get` 是"用户主动发起的一次网络动作"，
+/// 愿意等；这里是"更新检查顺手打的一枪"，一个死域名不该占住 20 秒。
+pub fn get_meta(url: &str, headers: &[(&str, &str)], timeout_ms: u32) -> Result<Response, String> {
+    let mut body_out: Vec<u8> = Vec::new();
+    let mut sink = |_s: u32, c: &[u8]| -> Result<(), String> {
+        body_out.extend_from_slice(c);
+        Ok(())
+    };
+    let (status, headers_str) = exchange(
+        "GET",
+        url,
+        headers,
+        None,
+        Timing::meta(timeout_ms),
+        MAX_JSON,
+        &mut sink,
+    )?;
+    drop(sink);
+    Ok(Response {
+        status,
+        headers: headers_str,
+        body: body_out,
+    })
+}
+
 /// v1.61：只取响应体**开头最多 `limit` 字节**就主动断开。
 ///
 /// 给直链更新判定做首尾采样用：`Range: bytes=0-65535` 正常只回 64 KB；
@@ -411,6 +448,12 @@ type Sink<'a> = &'a mut dyn FnMut(u32, &[u8]) -> Result<(), String>;
 struct Timing {
     total: u32,
     recv: u32,
+    /// v1.85：DNS + TCP + TLS 的预算。以前四段超时都等于 `total`（20 s），
+    /// 国内一个被墙/被 DNS 污染的域名会把整条候选链拖成 20 s × N；
+    /// 现在连接段单独压到 3.5 s，死路快速失败。
+    connect: u32,
+    /// v1.85：要不要让 WinHTTP 解 gzip/deflate（只给 JSON/HTML 用，下载绝不开）
+    decode: bool,
 }
 
 impl Timing {
@@ -419,6 +462,18 @@ impl Timing {
         Timing {
             total: ms,
             recv: ms,
+            connect: ms,
+            decode: false,
+        }
+    }
+
+    /// v1.85：元信息请求（HTML / JSON）——短连接预算 + 自动解压。
+    fn meta(ms: u32) -> Timing {
+        Timing {
+            total: ms,
+            recv: ms,
+            connect: ms.min(3_500),
+            decode: true,
         }
     }
 
@@ -427,6 +482,8 @@ impl Timing {
         Timing {
             total: ms,
             recv: ms.min(RECV_TICK),
+            connect: ms,
+            decode: false,
         }
     }
 }
@@ -463,6 +520,22 @@ fn exchange(
     }
     let hdr_w = wide(&hdr);
 
+    // v1.85：`decode` 模式自动带 `Accept-Encoding`（调用方显式给了就不重复加）
+    let mut hdr2 = hdr.clone();
+    if tm.decode
+        && !headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("accept-encoding"))
+    {
+        hdr2.push_str("Accept-Encoding: gzip, deflate\r\n");
+    }
+    let hdr_w = if hdr2.len() == hdr.len() {
+        hdr_w
+    } else {
+        wide(&hdr2)
+    };
+    let hdr = hdr2;
+
     // SAFETY: 这一段创建的句柄/缓冲区都在本函数内逐一关闭（见后面的 `WinHttpCloseHandle`），指针只在本调用期间交给系统。
     unsafe {
         let session = WinHttpOpen(
@@ -484,8 +557,8 @@ fn exchange(
         // 取消/暂停最迟一个 tick 就生效。
         let _ = WinHttpSetTimeouts(
             session,
-            tm.total as i32,
-            tm.total as i32,
+            tm.connect as i32,
+            tm.connect as i32,
             tm.total as i32,
             tm.recv as i32,
         );
@@ -524,6 +597,18 @@ fn exchange(
             &policy as *const u32 as *mut c_void,
             4,
         );
+
+        // v1.85：让系统解压（前提是上面带了 `Accept-Encoding`；下载不开，免得字节数与
+        // `Content-Length` 对不上，把体积预检和续传判断带偏）
+        if tm.decode {
+            let flags: u32 = DECOMPRESSION_ANY;
+            let _ = WinHttpSetOption(
+                req,
+                OPTION_DECOMPRESSION,
+                &flags as *const u32 as *mut c_void,
+                4,
+            );
+        }
 
         let (opt_ptr, opt_len, total_len) = match &body {
             Some(b) => (b.as_ptr() as *const c_void, b.len() as u32, b.len() as u32),

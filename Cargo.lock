@@ -2063,7 +2063,7 @@ checksum = "35ce68ad442924d0ecb5b35745e9f6c4acff2825ebb76cfccafacef9eed5315f"
 
 [[package]]
 name = "udisktools"
-version = "1.84.0"
+version = "1.85.0"
 dependencies = [
  "eframe",
  "serde",

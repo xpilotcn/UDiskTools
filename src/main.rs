@@ -12,6 +12,7 @@ mod compare;
 mod cred;
 mod direct;
 mod fetch;
+mod ghchan;
 mod ghimport;
 mod hash;
 mod icon;

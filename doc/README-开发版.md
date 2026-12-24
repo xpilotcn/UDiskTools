@@ -72,6 +72,29 @@ apps/
 
 `unsafe` 一处一条 `// SAFETY:`，写的是**为什么这样用是安全的**（指针从哪来、生命周期谁保证），不是"这里不安全"。CI（`.github/workflows/ci.yml`）跑 `fmt --check` / `clippy -D warnings` / `test --release`。
 
+## 国内网络：GitHub 两条通道（v1.85）
+
+不带任何代理软件时，本机实测（2026-12-24 上午）：
+
+| 目标 | 直连 | 镜像 |
+|---|---|---|
+| `github.com/<repo>/releases/latest`（查版本，零配额） | 12 s 超时，时通时不通 | `fastgit.cc` 1.8 s / 155 KB，开 gzip **0.8 s / 30 KB** |
+| `api.github.com/...`（资产清单，匿名 60 次/小时） | **0.6~0.8 s** | `gh-proxy.com` 0.58 s（出口 IP 不同，等于另一份额度） |
+
+所以 `src/ghchan.rs` 只干两件事：给候选顺序、记健康度。
+
+- **网页通道**（`html_candidates`）：用户镜像 → `fastgit.cc` → `xsadwsd.kdns.fr` → 原地址。整页 30 KB 拿回来解析 tag，不吃 API 配额。
+- **API 通道**（`api_candidates`）：直连优先，匿名时才挂 `gh-proxy.com` / `gh-proxy.org`。**配了 PAT 就只走直连**——`Authorization` 发到第三方代理等于把凭据送人。
+- **死路记忆**：试过不通的主机记 10 分钟，同一轮 17 个包不再各自重付超时；最近成功的主机自动排到最前（进程内，重启即清）。
+- **超时切分**：`net::Timing { total, recv, connect }`，元信息请求连接段 3.5 s、单路 6~8 s。原来四段都等于 20 s，一个死域名就吃掉 20 秒。
+- **gzip**：`WINHTTP_OPTION_DECOMPRESSION` + 自动 `Accept-Encoding`，只给 JSON/HTML 开（下载不开，免得字节数和 `Content-Length` 对不上）。
+
+自测开关：`set UDT_GH_NO_DIRECT=1` 后所有查询只走镜像，用来验证"墙得最狠"时的表现。
+
+实测（同一台机器、同一 17 包、串行 `--check-lib`）：**v1.84 32.8 s → v1.85 8~13 s**；强制只走镜像 17.8 s。界面里匿名检查开 6 路并发，配了 PAT 仍 4 路（避免二级限流）。
+
+镜像的取舍来自实测，不是拍脑袋：`ghproxy.cc` DNS 已失效、`gh.llkk.cc` 连接超时、`tvv.tw` 回 403、`github.ednovas.xyz` 回 502、`gh-proxy.com` 对**网页**回落地页（所以只进 API 名单）。`fastgit.cc` 不代理 `api.github.com`（404），也各归各位。
+
 ## 命令行
 
 发布版是 **GUI 子系统**：双击只出主界面，不带控制台窗口。所有命令行参数请**在 pwsh / cmd 里执行**，程序会自动附着到当前终端输出结果。
@@ -118,7 +141,7 @@ cargo clippy --release
 cargo test --release
 ```
 
-`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,487,424 B（≈8.09 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**151 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别与单文件载荷识别（`.exe` / `.msi` 都不解压）、包目录扫描把 msi 也算程序（`scan_exes` 排序与子目录路径）、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份、GitHub 网页通道取 tag（重定向目标 / 页面首条 `/releases/tag/` / `<title>Release vX`，含 `%XX` 解码）、限流文案按 `X-RateLimit-Remaining` 区分"额度耗尽"与"请求过频"、带子目录的 exe 定位优先级（相对路径一致 / 同名取大）与同名子目录的备份落盘、下载收尾自动收起下载中心的边沿判定（有活 / 全干完 / 暂停 / 窗口本来关着）、"更新时间"取 `updated_at` 优先 / 退回 `added_at`、详情页只截到天的 `fmt_day`、线程没回传结果时的提示是否带上了仓库名（`disconnected_msg`）。
+`[profile.release]` 为 `opt-level=3 + strip + panic=abort`（v1.26 起不再用 `opt-level="z"` 与 fat LTO：体积不是首要目标，换来更快构建），产物单文件 8,514,560 B（≈8.12 MB，无第三方 DLL，TLS 走系统 WinHTTP）。**158 个单元测试**覆盖版本归一、通配匹配、镜像候选、分类合并、分类增删改与排序、备份自愈、空间估算、`GetOpenFileNameW` 结构体布局（152 字节）、Markdown 行内解析与表格判定、启动参数切分、来源链校验（bundle 无上游被拒 / 有上游放行 / manual 无需上游）、拼音首字母（23 个常用字逐字断言 + 混排）、整树复制、压缩包识别与单文件载荷识别（`.exe` / `.msi` 都不解压）、包目录扫描把 msi 也算程序（`scan_exes` 排序与子目录路径）、`shell` 路径斜杠归一与 `/select` 参数拼装、GitHub 一键导入的 repo 解析 / 资产挑选（x64、剔非 Windows）/ 包名取法、`TextEdit` 接受框架 `Event::Paste`、远端源地址到 raw 的兜底映射、引用模式标记的序列化往返、直链来源识别与指纹判定（ETag 优先 / lm+len 退化 / 四态 verdict）、`updater::diff` 与直链补录不重复计条、多平台/多形态识别（apk→Android、dmg→macOS、AppImage→Linux、几百 KB 的 setup 判成在线引导器）、按"平台→位宽→形态"排序、落点目录名（`_android` / `_macos` / `_linux`，v1.31 起 Windows 还分 `_win-arm64` / `_win32`）、架构识别（`x86_64` 不会落到 32 位档）、导入队列落盘（顺序保持 / 同 repo 去重 / 同 repo 不同资产保留 / 坏文件留证）、下载清单的选择记忆（键归一 / 空选择不记 / 记忆优先 / 记忆过期退回推荐）、搬包目录连同变体目录与"目标已存在拒绝"、程序自更新（release JSON 解析 / 无 exe 拒绝 / 版本比较 / 摘要剥离 / 替换与回滚）、坏主文件不覆盖好备份、GitHub 网页通道取 tag（重定向目标 / 页面首条 `/releases/tag/` / `<title>Release vX`，含 `%XX` 解码）、限流文案按 `X-RateLimit-Remaining` 区分"额度耗尽"与"请求过频"、带子目录的 exe 定位优先级（相对路径一致 / 同名取大）与同名子目录的备份落盘、下载收尾自动收起下载中心的边沿判定（有活 / 全干完 / 暂停 / 窗口本来关着）、"更新时间"取 `updated_at` 优先 / 退回 `added_at`、详情页只截到天的 `fmt_day`、线程没回传结果时的提示是否带上了仓库名（`disconnected_msg`）。
 
 `build.rs` 只用系统自带的 `rc.exe`（Windows Kits）把 `res/app.rc` 编成资源，把 `assets/udisktools.ico` 嵌进 exe——**不引 winres/embed-resource**；本机找不到 `rc.exe` 时只打印 warning，编译照常通过（只是 exe 没有图标）。
 
@@ -134,6 +157,7 @@ cargo test --release
 - **四路分片只在"体积已知 + 剩余 ≥ 8 MB + 每段 ≥ 2 MB"时发生**（v1.65）：对同一条候选开 4 条连接、各取闭合 Range，全部齐了再拼；回 200（不认 Range）的镜像整体回退单连接。拼坏的可能已经写进 `dest`，所以失败时会把 `dest` 截回分片前那截再续传——**不会**出现"看着像进度、其实错位"的文件
 - **不集成 aria2**（v1.62 评估结论）：`aria2c.exe` 约 4–5 MB，会把 exe 从 8.01 MB 推到 12–13 MB，还要处理 GPLv2 许可、外部进程与 `.aria2` 控制文件和现有 `staging`/`resume` 的并存。当前瓶颈是镜像对单连接的限速而非"缺一个下载器"。「候选并行测速择优」（v1.63）、「首块 256 KB 赛跑」（v1.64）、「四路 Range 分片」（v1.65）都已落地，零体积增量，实测 8.3 MB 包 17~20 s → 6~9 s；再往下是"按镜像分片"（不同镜像各下一段再拼），但拼错时无法判定谁的字节是错的，暂不做
 - 镜像清单上限 10 条（含内置兜底），全挂时最坏要等约 2 分钟才报错
+- **更新检查走的是另一套镜像**（`src/ghchan.rs` 的 `HTML_MIRRORS` / `API_MIRRORS`，与下载镜像无关）：失效主机被跳过 10 分钟，两边都挂才回落直连；直连也不通就如实报「查不到版本」，不做假「已最新」
 - **只支持 Windows x86_64**
 - 主窗口首次启动默认 1200×800，之后按上次关闭时的尺寸/位置恢复（`data/settings.json` 的 `window`）；记录值恰好是旧默认 1152×678 时按"没动过"处理
 - 界面字号只放大字体与随字走的尺寸，不改窗口大小：字号越大，一屏能放的内容越少（详细列表会自动少列）

@@ -4434,7 +4434,10 @@ impl App {
         }
         let total = tasks.len();
         let (tx, rx) = std::sync::mpsc::channel();
-        let workers = 4.min(total.max(1));
+        // v1.85：匿名（没配 PAT）时查询走的是镜像网页，不吃配额、单请求 ~1 s，
+        // 开到 6 路能把 17 个包的整轮检查压到 3~4 s；配了 PAT 时 API 有二级限流
+        //（并发太密会 403 secondary rate limit），维持 4 路。
+        let workers = if token.is_some() { 4 } else { 6 }.min(total.max(1));
         let mut chunks: Vec<Vec<LibTask>> = (0..workers).map(|_| Vec::new()).collect();
         for (i, t) in tasks.into_iter().enumerate() {
             chunks[i % workers].push(t);
