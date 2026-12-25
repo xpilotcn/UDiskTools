@@ -9,9 +9,12 @@ use crate::net;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-/// 默认源：私有库的 contents API（FR-13.4）。公开库可换成 raw 地址
+/// 默认源：仓库的 contents API（FR-13.4）。公开库可换成 raw 地址。
+///
+/// v1.88 修正：不再钉死 `?ref=main`——本仓库的默认分支是 `master`，钉死 main 会 404
+/// 并一路降级到缓存。不写 ref 时 GitHub 按默认分支取，改分支名（master↔main）不用改代码。
 pub const DEFAULT_URL: &str =
-    "https://api.github.com/repos/xpilotcn/UDiskTools/contents/appsource.json?ref=main";
+    "https://api.github.com/repos/xpilotcn/UDiskTools/contents/appsource.json";
 
 /// 源元信息（`data/appsource.meta.json`）
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -59,7 +62,8 @@ pub fn fetch_doc(root: &Path, repo: &str, path: &str) -> Result<String, String> 
         return Err("这个包没有声明上游仓库，无法加载源内说明".to_string());
     }
     let path = path.trim_start_matches('/');
-    let url = format!("https://api.github.com/repos/{repo}/contents/{path}?ref=main");
+    // v1.88：不写 `?ref=`，按仓库默认分支取（上游有的用 master、有的用 main）
+    let url = format!("https://api.github.com/repos/{repo}/contents/{path}");
     let token = crate::cred::load_token(root);
     let auth = token.map(|t| format!("Bearer {t}"));
     let mut headers: Vec<(&str, &str)> = vec![("Accept", "application/vnd.github.raw")];

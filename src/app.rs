@@ -378,6 +378,16 @@ pub struct App {
     apps_at: Option<Instant>,
     /// v1.84：「刷新」时后台重扫每包体积的结果通道（`(id → 字节), 变化数, 缺目录数`）
     rescan_rx: Option<std::sync::mpsc::Receiver<RescanMsg>>,
+    /// v1.88：批量「把简介刷成 GitHub 仓库 About」的后台任务（见 `start_desc_sync`）
+    desc_sync: Option<DescSync>,
+    /// v1.88：本会话里已经自动补过简介的包（同一个包别反复联网）
+    desc_asked: std::collections::HashSet<String>,
+    /// v1.88：本轮要发起的简介同步（`true` = 全部包，`Some(id)` = 只这一个）。
+    ///
+    /// 走标记而不是就地起线程：触发点多在 `poll_lib` / `detail_body` 的借用区里，
+    /// 统一在 `ui()` 收尾前落地，借用关系最简单。
+    desc_want_all: bool,
+    desc_want_one: Option<String>,
     /// v1.84：详情说明区的分页缓存：`(包 id, 显示行数, 正文指纹, 总行数, 截好的正文)`。
     ///
     /// 以前每帧都在做 `lines().count()` + `collect::<Vec<_>>().join()`，40 KB 的
@@ -405,6 +415,8 @@ pub struct App {
     shot_fired: bool,
     t0: Instant,
     frames: u32,
+    /// v1.88：标题栏上一次报出去的包数（变了才重发 `ViewportCommand::Title`）
+    title_n: Option<usize>,
     printed: bool,
     // ---- M3：远程源 / 检查更新
     /// 远程源地址
@@ -815,6 +827,21 @@ type LibTask = (String, String, String, Vec<String>, Vec<AssetRule>);
 /// 资产规则：(仓库, asset_include, asset_excludes)
 pub(crate) type AssetRule = (String, String, Vec<String>);
 
+/// v1.88：把「简介」刷成 GitHub 仓库 About（`GET /repos/{repo}` 的 `description`）的后台任务。
+///
+/// 需求：详情抽屉的「简介」要显示 GitHub 项目「关于」那段话，并且每次「软件库更新」、
+/// 单独更新某个软件时都重新读一遍。网络请求不能在界面线程做（19 个包 ≈ 19 次请求），
+/// 所以起一条线程逐个取、取一个发一个，界面这边 `poll_desc_sync` 收。
+struct DescSync {
+    rx: std::sync::mpsc::Receiver<(String, Option<String>)>,
+    /// 这一批要取几个包
+    total: usize,
+    /// 已经收到几个（含失败）
+    done: usize,
+    /// 简介真的变了的条数（收尾时写状态栏用；没变就静默）
+    changed: usize,
+}
+
 /// v1.45：软件库更新的一次扫描（逐包查上游 GitHub 最新 release）。
 struct LibScan {
     rx: std::sync::mpsc::Receiver<LibMsg>,
@@ -939,6 +966,17 @@ fn sync_desc_after_update(
     }
     cat.packages[idx].description = desc;
     true
+}
+
+/// v1.88：这条简介算不算"还不是真简介"，值得去 GitHub 重取一遍。
+///
+/// 三种都算：① 空；② 一键导入留下的占位（`从 owner/repo 导入（v1.2.3）`）；
+/// ③ 导入时拿程序体积凑的那串（`X.exe：8,421,888 B（≈ 8.03 MB）`，用户截图里就是它）。
+fn desc_is_placeholder(d: &str) -> bool {
+    let t = d.trim();
+    t.is_empty()
+        || (t.starts_with("从 ") && t.contains(" 导入（"))
+        || (t.contains(".exe：") && t.contains(" B（≈ "))
 }
 
 /// v1.75：核对"这个 tag 真的有能装的 Windows 资产"，避免面板里给出必失败的「更新」按钮。
@@ -1255,6 +1293,10 @@ impl App {
             apps_rx: None,
             apps_at: None,
             rescan_rx: None,
+            desc_sync: None,
+            desc_asked: std::collections::HashSet::new(),
+            desc_want_all: false,
+            desc_want_one: None,
             l2_page: None,
             // v1.84：`--stats` 才装 observer，平时是 None，零开销
             stats: if args.stats {
@@ -1281,6 +1323,7 @@ impl App {
             shot_fired: false,
             t0: args.t0,
             frames: 0,
+            title_n: None,
             printed: false,
             source_url: {
                 let a = args.source_url.trim();
@@ -4642,6 +4685,9 @@ impl App {
                 return;
             }
             self.pending_check = None;
+            // v1.88：软件库更新查完，顺手把每个有 GitHub 仓库的包的简介刷成上游「关于」，
+            // 用户要求"每次更新软件库都读取这段 GitHub 信息更新到简介"。
+            self.desc_want_all = true;
             lib.rows.sort_by(|a, b| a.name.cmp(&b.name));
             lib.noasset.sort_by(|a, b| a.0.cmp(&b.0));
             let n = lib.rows.len();
@@ -7258,6 +7304,32 @@ impl eframe::App for App {
         }
         self.poll_update(ui.ctx());
         self.poll_lib(ui.ctx());
+        // v1.88：简介同步——先收上一批的结果，再把标记式请求落地
+        self.poll_desc_sync();
+        // 详情抽屉开着、而简介还是空 / 占位时，补一次上游「关于」（一个包一会话只补一次；
+        // 放在这里而不是 `open_detail`，`--show-detail` 这类直接摆详情态的路径也能覆盖到）
+        {
+            let ask = self.detail.as_ref().and_then(|d| {
+                let pk = self.catalog.packages.iter().find(|p| p.id == d.pkg_id)?;
+                (!pkg_asset_rules(pk).is_empty()
+                    && desc_is_placeholder(&pk.description)
+                    && !self.desc_asked.contains(&pk.id))
+                .then(|| pk.id.clone())
+            });
+            if let Some(id) = ask {
+                self.desc_asked.insert(id.clone());
+                if self.desc_want_one.is_none() {
+                    self.desc_want_one = Some(id);
+                }
+            }
+        }
+        if self.desc_sync.is_none() {
+            if let Some(id) = self.desc_want_one.take() {
+                self.start_desc_sync(ui.ctx(), Some(&id));
+            } else if std::mem::take(&mut self.desc_want_all) {
+                self.start_desc_sync(ui.ctx(), None);
+            }
+        }
         // v1.52 迁移：拉清单 / 补下载两条链路各自收一次结果
         self.poll_list(ui.ctx());
         self.poll_fill(ui.ctx());
@@ -7303,12 +7375,19 @@ impl eframe::App for App {
                 ui.ctx().request_repaint_after(Duration::from_millis(200));
             }
         }
-        if self.frames == 1 {
+        // v1.88：标题栏报「软件名 · N 个包 · 版本 · 本版发布日期」——版本号和日期从正文
+        // 顶栏挪到这里（用户要求在"最上面的包数量"后面）；包数变化时（新建 / 删除 / 拉清单）跟着刷。
+        let title_n = self.catalog.packages.len();
+        if self.title_n != Some(title_n) {
+            self.title_n = Some(title_n);
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::Title(format!(
-                    "UDiskTools · {} 个包",
-                    self.catalog.packages.len()
+                    "UDiskTools · {title_n} 个包 · v{} · {}",
+                    crate::BUILD_DATE_VER,
+                    crate::BUILD_DATE
                 )));
+        }
+        if self.frames == 1 {
             // FR-06.7：设了"启动后最小化"就在首帧把窗口收进任务栏
             if self.minimize_pending {
                 self.minimize_pending = false;
@@ -7545,39 +7624,24 @@ impl App {
         let mut prefs_changed = false;
         let mut lib_check = false;
 
-        // 第一行：品牌 + 当前位置 + 右侧动作（v1.50 起不再有「首页 / 软件库」胶囊）
-        // v1.51：标题右边不再挂"· 9 个包"（v1.50 第 3 条），改成**当前位置 + 鲜艳圆圈包数**——
-        // 一行同时回答"我在哪个分类 / 这里有多少个软件"，翻页时也不用低头看状态栏。
+        // 第一行：旁边就是窗口标题栏，品牌那块不再画第二遍（v1.88）
+        // v1.88：标题栏已经报了「U 图标 + UDiskTools · N 个包 · 版本 · 日期」，
+        // 这里原本又画一遍 logo + "UDiskTools"（截图里的重复元素），改成直接报当前分类；
+        // 版本号与日期也一并挪进标题栏，正文不再重复。
         ui.add_space(2.0);
         ui.horizontal(|ui| {
             let p = theme::pal(ui);
-            brand_badge(ui, p);
-            ui.add_space(3.0);
-            ui.label(
-                egui::RichText::new("UDiskTools")
-                    .size(theme::fs(15.5))
-                    .color(p.text),
-            );
-            ui.add_space(10.0);
             let (place, place_n) = self.cur_place();
             ui.label(
                 egui::RichText::new(place)
-                    .size(theme::fs(13.5))
+                    .size(theme::fs(17.0))
                     .strong()
-                    .color(p.accent_dark),
+                    .color(p.text),
             );
             if let Some(n) = place_n {
-                ui.add_space(4.0);
+                ui.add_space(6.0);
                 count_badge(ui, p, n, true);
             }
-            // v1.87：数量后面补「当前版本 · 发布日期」，不用翻设置/关于页才知道自己跑的是哪一版
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new(format!("v{} · {}", crate::BUILD_DATE_VER, crate::BUILD_DATE))
-                    .size(theme::fs(10.5))
-                    .color(p.muted),
-            )
-            .on_hover_text("当前版本 · 本版发布（构建）日期");
             ui.add_space(16.0);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8695,6 +8759,108 @@ impl App {
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => self.apps_rx = None,
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+
+    /// v1.88：起一批「简介 ← GitHub 仓库 About」的后台同步。
+    ///
+    /// `only = Some(id)` 只刷这一个包（详情页「同步」按钮 / 打开详情时补一次）；
+    /// `None` 刷全部有 GitHub 仓库的包（软件库更新检查收尾时）。
+    /// 已有一批在跑就不叠（`desc_sync` 非空直接返回），免得两批一起回写清单。
+    fn start_desc_sync(&mut self, ctx: &egui::Context, only: Option<&str>) {
+        if self.desc_sync.is_some() {
+            return;
+        }
+        let mut targets: Vec<(String, String)> = Vec::new();
+        for pk in &self.catalog.packages {
+            if only.is_some_and(|id| pk.id != id) {
+                continue;
+            }
+            // 仓库口径与「软件库更新」一致：这个包第一条资产规则的 repo
+            let Some(repo) = pkg_asset_rules(pk).first().map(|r| r.0.clone()) else {
+                continue;
+            };
+            targets.push((pk.id.clone(), repo));
+        }
+        if targets.is_empty() {
+            if let Some(id) = only {
+                self.status = "这个包没有 GitHub 来源，简介没法从上游取".to_string();
+                crate::log::info(format!("简介同步跳过（无 GitHub 来源）：{id}"));
+            }
+            return;
+        }
+        let total = targets.len();
+        let root = self.root.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            for (id, repo) in targets {
+                let d = crate::source::repo_description(&root, &repo);
+                // 界面已经退出（接收端没了）就别再往下查，省得白烧 API 配额
+                if tx.send((id, d)).is_err() {
+                    return;
+                }
+                ctx2.request_repaint();
+            }
+        });
+        self.desc_sync = Some(DescSync {
+            rx,
+            total,
+            done: 0,
+            changed: 0,
+        });
+        crate::log::info(format!(
+            "简介同步开始：{total} 个包{}",
+            only.map(|id| format!("（单包 {id}）")).unwrap_or_default()
+        ));
+    }
+
+    /// v1.88：收简介同步的结果——写回清单、有变化就落盘
+    fn poll_desc_sync(&mut self) {
+        let Some(job) = self.desc_sync.as_mut() else {
+            return;
+        };
+        let mut changed = 0usize;
+        let mut closed = false;
+        loop {
+            match job.rx.try_recv() {
+                Ok((id, d)) => {
+                    job.done += 1;
+                    // 取不到（限流 / 没填 description / 网络）就保持本地原样
+                    let Some(d) = d else { continue };
+                    let Some(pk) = self.catalog.packages.iter_mut().find(|p| p.id == id) else {
+                        continue;
+                    };
+                    if pk.description.trim() == d {
+                        continue;
+                    }
+                    pk.description = d;
+                    changed += 1;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        job.changed += changed;
+        job.done = job.done.min(job.total);
+        let done = closed || job.done >= job.total;
+        if changed > 0
+            && let Err(e) = self.catalog.save(&self.root)
+        {
+            crate::log::warn(format!("简介同步写清单失败：{e}"));
+        }
+        if done {
+            let (n, total) = (job.changed, job.total);
+            self.desc_sync = None;
+            if n > 0 {
+                self.status = format!("简介已从 GitHub 同步：{n}/{total} 个包跟着上游更新");
+                crate::log::info(format!("简介同步完成：{n}/{total} 个包有变化"));
+            } else {
+                crate::log::info(format!("简介同步完成：{total} 个包都没有变化"));
+            }
         }
     }
 
@@ -10360,6 +10526,8 @@ impl App {
         });
         // v1.43：顺手把 ★ 拉起来（有缓存就立刻显示，没有就先画「★ …」）
         self.start_stars();
+        // v1.88：简介是空 / 占位（导入时的「从 x 导入（v1.2）」或程序体积串）时，
+        // 由 `ui()` 里统一去 GitHub 补一次真简介——`--show-detail` 那条路径不经过这里。
     }
 
     fn note_path(&self, idx: usize) -> PathBuf {
@@ -11423,6 +11591,8 @@ impl App {
             .unwrap_or("")
             .trim()
             .to_string();
+        // v1.88：这个包有没有 GitHub 上游——「简介」能不能从仓库「关于」取，就看它
+        let has_upstream = !pkg_asset_rules(&pkg).is_empty();
 
         let mut close = false;
         let mut start_prog: Option<usize> = None;
@@ -11613,20 +11783,56 @@ impl App {
                 if std::mem::take(&mut self.doc_scroll_top) {
                     ui.scroll_to_cursor(Some(egui::Align::TOP));
                 }
-                // ---- L1 简介
-                section(ui, p, "简介");
+                // ---- L1 简介（v1.88：正文来自 GitHub 仓库的「关于」，可手动同步）
+                let mut want_desc = false;
+                let syncing = self.desc_sync.is_some();
+                ui.horizontal(|ui| {
+                    section(ui, p, "简介");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if act_button(
+                            ui,
+                            p,
+                            Some(Icon::Refresh),
+                            if syncing { "同步中…" } else { "同步简介" },
+                            ActKind::Link,
+                            "从 GitHub 重新读这个项目的「关于」文字，覆盖本地简介",
+                        )
+                        .clicked()
+                        {
+                            want_desc = true;
+                        }
+                    });
+                });
+                if want_desc {
+                    self.desc_want_one = Some(pkg.id.clone());
+                }
                 if pkg.description.trim().is_empty() {
                     ui.label(
                         egui::RichText::new("（没有简介）")
                             .size(theme::fs(11.5))
                             .color(p.muted),
                     );
+                    if has_upstream {
+                        ui.label(
+                            egui::RichText::new("点右上「同步简介」从 GitHub 读取项目「关于」")
+                                .size(theme::fs(10.8))
+                                .color(p.muted),
+                        );
+                    }
                 } else {
                     ui.label(
                         egui::RichText::new(pkg.description.trim())
                             .size(theme::fs(11.8))
                             .color(p.text2),
                     );
+                    // 占位简介（导入时留下的）再加一句提示，告诉用户这里本该是项目自述
+                    if has_upstream && desc_is_placeholder(&pkg.description) {
+                        ui.label(
+                            egui::RichText::new("（这条是导入时自动填的，点右上「同步简介」换成 GitHub 项目自述）")
+                                .size(theme::fs(10.5))
+                                .color(p.muted),
+                        );
+                    }
                 }
                 ui.add_space(8.0);
 
@@ -13406,18 +13612,8 @@ impl App {
 
 // ------------------------------------------------------------ 视觉小部件（参考 LightC 的卡片风）
 
-/// 品牌角标：绿色圆角方块 + 白色 U
-fn brand_badge(ui: &mut egui::Ui, p: theme::Palette) {
-    let (r, _) = ui.allocate_exact_size(egui::vec2(24.0, 24.0), Sense::hover());
-    ui.painter().rect_filled(r, CornerRadius::same(7), p.accent);
-    ui.painter().text(
-        r.center(),
-        Align2::CENTER_CENTER,
-        "U",
-        FontId::proportional(14.0),
-        Color32::WHITE,
-    );
-}
+// v1.88：`brand_badge`（绿色圆角方块 + 白 U）已删除——顶栏第二行不再画 logo，
+// 窗口/任务栏图标仍然由 `icon.rs` 现画（它按 `s * 0.29` 的圆角与这里原来的 7/24 对齐）。
 
 #[derive(Clone, Copy)]
 enum Glyph {
@@ -17120,6 +17316,17 @@ mod tests {
                 .iter()
                 .any(|r| r.0 == "a/b" && r.1 == "*-setup.exe" && r.2.is_empty())
         );
+    }
+
+    /// v1.88：占位简介的判定——空 / 导入占位 / 程序体积串都要去 GitHub 重取，真简介不动
+    #[test]
+    fn desc_placeholder_detection() {
+        assert!(desc_is_placeholder(""));
+        assert!(desc_is_placeholder("   "));
+        assert!(desc_is_placeholder("从 xpilotcn/UDiskTools 导入（v1.87.0）"));
+        assert!(desc_is_placeholder("UDiskTools.exe：8,421,888 B（≈ 8.03 MB）"));
+        assert!(!desc_is_placeholder("Rust + GPUI 的现代 Windows 任务管理器"));
+        assert!(!desc_is_placeholder("从 0 到 1 的折腾记录")); // 不是导入占位
     }
 
     #[test]
