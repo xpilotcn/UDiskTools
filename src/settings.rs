@@ -17,20 +17,19 @@ pub enum View {
     /// ② 小图标 + 简介：网格，图标 + 名称 + 两行简介
     Small,
     /// ③ 详细列表：多列，可点表头排序
+    /// v1.87：「紧凑列表」已删除，老配置里的 compact 也按详细列表读
+    #[serde(alias = "compact")]
     Detail,
-    /// ④ 紧凑列表：单行密集
-    Compact,
 }
 
 impl View {
-    pub const ALL: [View; 4] = [View::Large, View::Small, View::Detail, View::Compact];
+    pub const ALL: [View; 3] = [View::Large, View::Small, View::Detail];
 
     pub fn label(self) -> &'static str {
         match self {
             View::Large => "大图标",
             View::Small => "图标+简介",
             View::Detail => "详细列表",
-            View::Compact => "紧凑列表",
         }
     }
 
@@ -39,7 +38,6 @@ impl View {
             "large" | "大图标" => Some(View::Large),
             "small" | "简介" => Some(View::Small),
             "detail" | "详细" => Some(View::Detail),
-            "compact" | "紧凑" => Some(View::Compact),
             _ => None,
         }
     }
@@ -219,6 +217,10 @@ pub struct Settings {
     /// v1.54 离线本地源文件：绝对路径，或相对 root 的路径（空 = 没选）
     #[serde(default)]
     pub source_file: String,
+    /// v1.87 软件包保存目录（apps 根）。空 = 默认 `<数据目录>/apps`。
+    /// 清单里的 `dir` 仍写逻辑路径 `apps/<分类>/<包id>`，解析时按它替换前缀。
+    #[serde(default)]
+    pub apps_dir: String,
     #[serde(flatten)]
     pub extra: serde_json::Map<String, serde_json::Value>,
 }
@@ -325,6 +327,7 @@ impl Default for Settings {
             source_mode: SourceMode::Network,
             source_url: String::new(),
             source_file: String::new(),
+            apps_dir: String::new(),
             extra: serde_json::Map::new(),
         }
     }
@@ -369,6 +372,14 @@ impl Settings {
 
     /// 读偏好；文件不存在或损坏一律回落到默认值（不阻塞启动、不弹错）
     pub fn load(root: &Path) -> Self {
+        let s = Settings::load_raw(root);
+        // v1.87：apps 根全局单值就在这一处落定——所有 `paths::resolve` 之后都按它解析，
+        // 于是"改保存目录"只需让这里的值变一下，全仓路径自动跟着走。
+        crate::paths::set_root(crate::paths::from_pref(root, &s.apps_dir));
+        s
+    }
+
+    fn load_raw(root: &Path) -> Self {
         let p = Settings::path(root);
         let Ok(bytes) = std::fs::read(&p) else {
             return Settings::default();

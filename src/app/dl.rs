@@ -137,7 +137,8 @@ impl App {
                 frac,
                 live: j.done.is_none() && !j.paused,
                 bad,
-                dir: Some(self.root.join("data").join("staging")),
+                // v1.87：「打开目录」要指向软件的**实际保存目录**，临时区只是过路的地方
+                dir: Some(crate::paths::apps_root(&self.root)),
                 queued: false,
                 qpos: None,
                 paused: j.paused,
@@ -387,7 +388,7 @@ impl App {
                 frac,
                 live: j.done.is_none() && !j.paused,
                 bad,
-                dir: Some(self.root.clone()),
+                dir: Some(crate::paths::apps_root(&self.root)),
                 queued: false,
                 qpos: None,
                 paused: j.paused && j.done.is_none(),
@@ -426,7 +427,7 @@ impl App {
                 frac,
                 live: true,
                 bad: false,
-                dir: Some(self.root.clone()),
+                dir: Some(crate::paths::apps_root(&self.root)),
                 queued: false,
                 qpos: None,
                 paused: false,
@@ -521,12 +522,11 @@ impl App {
                                         Some(Icon::Folder),
                                         "",
                                         ActKind::Link,
-                                        "打开下载目录（下载与解压的临时区）",
+                                        "打开软件保存目录（下载/更新的成品都落在这里）",
                                     )
                                     .clicked()
                                     {
-                                        open_path =
-                                            Some(self.root.join("data").join("staging"));
+                                        open_path = Some(crate::paths::apps_root(&self.root));
                                     }
                                 },
                             );

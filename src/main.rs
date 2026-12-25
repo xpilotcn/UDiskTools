@@ -22,6 +22,7 @@ mod md;
 mod model;
 mod net;
 mod netpkg;
+mod paths;
 mod payload;
 mod picker;
 mod picks;
@@ -45,6 +46,14 @@ use eframe::egui;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
+
+/// v1.87：构建当天日期（`build.rs` 注入）。顶栏显示 `v1.87.0 · 2026-12-25`，
+/// 每个版本都是当天构建当天发，所以它就是发布（Release）日期。
+pub const BUILD_DATE: &str = env!("UDT_BUILD_DATE");
+
+/// 当前版本号（`Cargo.toml`），顶栏与「关于」共用同一处来源。
+pub const BUILD_DATE_VER: &str = env!("CARGO_PKG_VERSION");
+
 
 /// 控制台接驳：GUI 子系统下标准句柄默认无效，命令行模式的输出会石沉大海。
 /// 这里的策略是——有控制台就附着（从 pwsh/cmd 里跑 `--check-update` 能直接看到结果），
@@ -171,7 +180,7 @@ fn main() -> eframe::Result {
         );
         println!("                    配合 --json 输出结构化结果；退出码 0=一致 1=有差异 2=读失败");
         println!(
-            "  --view NAME       large | small | detail | compact（本次运行覆盖偏好，不写盘）"
+            "  --view NAME       large | small | detail（本次运行覆盖偏好，不写盘）"
         );
         println!("  --page NAME       home = 启动就在硬件信息页；wall = 全部软件（默认，不写盘）");
         println!("  --icon-size N     大图标视图档位 64 | 48 | 32");
@@ -1108,9 +1117,9 @@ fn run_delete(root: &Path, id: &str, remove_only: bool) -> i32 {
     };
     let pkg = cat.packages[idx].clone();
     let base = if pkg.dir.is_empty() {
-        root.join("apps").join(&pkg.id)
+        crate::paths::resolve(root, &format!("apps/{}", pkg.id))
     } else {
-        root.join(&pkg.dir)
+        crate::paths::resolve(root, &pkg.dir)
     };
     let mut to = PathBuf::new();
     // v1.31：变体目录（`_macos` / `_win-arm64` …）与包目录同一个 stamp，一起进回收站
@@ -1327,7 +1336,7 @@ fn run_gh_variant(
         );
         return 1;
     };
-    let base = root.join("apps").join(cat).join(pkg);
+    let base = crate::paths::resolve(root, &format!("apps/{cat}/{pkg}"));
     let dir = variants::dir_for(&base, v.platform, v.arch);
     if let Err(e) = std::fs::create_dir_all(&dir) {
         println!("建目录失败：{e}");

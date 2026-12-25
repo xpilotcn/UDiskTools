@@ -527,6 +527,51 @@ impl App {
                     );
                 });
                 ui.add_space(4.0);
+                // v1.87：软件保存目录（默认 <数据目录>/apps，可换到别的盘）
+                // 换目录 = 把已有软件拷过去并删旧目录，所以要确认 + 进度窗口。
+                let apps_now = crate::paths::apps_root(&self.root);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("软件保存目录");
+                    ui.label(
+                        egui::RichText::new(apps_now.display().to_string())
+                            .small()
+                            .color(weak),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .button("更改…")
+                        .on_hover_text(
+                            "把软件包目录换到别的盘或别的文件夹；已有软件会被迁移过去（逐个文件拷贝，耗时视体积而定）",
+                        )
+                        .clicked()
+                        && let Some(p) = crate::picker::pick_dir(
+                            "选择软件保存目录（软件会全部迁移到这里）",
+                        )
+                    {
+                        self.ask_migrate(p);
+                    }
+                    if !self.prefs.apps_dir.trim().is_empty()
+                        && ui
+                            .button("恢复默认")
+                            .on_hover_text(format!("改回 {}", self.root.join("apps").display()))
+                            .clicked()
+                    {
+                        self.ask_migrate(self.root.join("apps"));
+                    }
+                });
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(
+                            "下载与更新都先落到临时目录，校验通过后再搬进这个目录；改目录会先确认再迁移，迁移期间请先别关软件",
+                        )
+                        .small()
+                        .color(weak),
+                    )
+                    .wrap(),
+                );
+
+                ui.add_space(4.0);
                 ui.horizontal_wrapped(|ui| {
                     if ui
                         .button("检查软件源清单")

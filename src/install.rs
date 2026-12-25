@@ -155,10 +155,11 @@ pub fn update_package(
     let pkg_name = catalog.packages[idx].name.clone();
     let cur_version = catalog.packages[idx].version.clone();
     let rel_dir = catalog.packages[idx].dir.clone();
+    // v1.87：apps 根可配置，统一走 paths::resolve
     let pkg_dir = if rel_dir.is_empty() {
-        root.join("apps").join(pkg_id)
+        crate::paths::resolve(root, &format!("apps/{pkg_id}"))
     } else {
-        root.join(&rel_dir)
+        crate::paths::resolve(root, &rel_dir)
     };
     if !pkg_dir.is_dir() {
         return Err(format!(
@@ -729,9 +730,9 @@ pub fn drop_ghost_programs(
         return Vec::new();
     };
     let dir = if pkg.dir.is_empty() {
-        root.join("apps").join(pkg_id)
+        crate::paths::resolve(root, &format!("apps/{pkg_id}"))
     } else {
-        root.join(&pkg.dir)
+        crate::paths::resolve(root, &pkg.dir)
     };
     let mut dropped = Vec::new();
     pkg.programs.retain(|p| {

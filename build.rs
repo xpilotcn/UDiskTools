@@ -13,6 +13,10 @@ fn main() {
     println!("cargo:rerun-if-changed=assets/udisktools.ico");
     println!("cargo:rerun-if-env-changed=RC");
 
+    // v1.87：把构建当天日期编进程序，顶栏「包数量」后面显示 `v1.87.0 · 2026-12-25`。
+    // 每个版本都是当天构建当天发，构建日期即发布（Release）日期，不额外维护一份常量。
+    println!("cargo:rustc-env=UDT_BUILD_DATE={}", today());
+
     let Some(rc) = find_rc() else {
         println!("cargo:warning=未找到 rc.exe（Windows SDK），跳过 exe 文件图标");
         return;
@@ -77,4 +81,30 @@ fn find_rc() -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 今天（本地时间按 UTC+8 近似）的 `YYYY-MM-DD`：不引 chrono，自己从 Unix 天数换算公历。
+fn today() -> String {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    // 构建机在 CST（UTC+8），直接偏移；只为界面显示，跨时区的误差可以接受
+    let days = (secs + 8 * 3600).div_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Howard Hinnant 的 `civil_from_days`：Unix 天数 → (年, 月, 日)
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }

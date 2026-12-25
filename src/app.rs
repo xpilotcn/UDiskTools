@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 /// v1.84：界面按窗口拆文件，这里只留子模块声明。
 /// `app/dl.rs`：下载中心面板（`dl_center`，原 1269 行）。
+mod confirm;
 mod dl;
 /// `app/settings_window.rs`：设置窗口（`settings_window`，原 1047 行）。
 mod settings_window;
@@ -23,7 +24,6 @@ mod settings_window;
 /// 图标显示边长（逻辑点），各视图的档位
 const ICON_SMALL_VIEW: f32 = 40.0;
 const ICON_ROW_DETAIL: f32 = 24.0;
-const ICON_ROW_COMPACT: f32 = 16.0;
 
 /// FR-14.7：删除后的撤销窗口（秒）
 const UNDO_SECS: f32 = 10.0;
@@ -571,6 +571,10 @@ pub struct App {
     /// v1.83：右键「检测更新」锁定的单个包 id。后台检查回来后只对这一个包动手，
     /// 不波及清单里的其它包；一次性字段，取走即清。
     pending_check: Option<String>,
+    /// v1.87：通用二次确认弹窗（删除 / 仅移出清单 / 迁移软件保存目录）
+    confirm: Option<confirm::Confirm>,
+    /// v1.87：软件保存目录迁移任务（进度窗口 + 迁移期间禁止关闭）
+    migrate: Option<confirm::MigrateJob>,
 }
 
 /// v1.56：程序自更新的界面状态。
@@ -1364,6 +1368,8 @@ impl App {
             selfup_rx: None,
             selfup_dl_rx: None,
             pending_check: None,
+            confirm: None,
+            migrate: None,
         };
         app.rebuild();
         // 截图/自测专用：预置一段假进度，用来目检进度条与按钮排版（不碰磁盘）
@@ -4286,8 +4292,45 @@ impl App {
                 self.show_dl = false;
                 self.dl_close_at = None;
                 crate::log::info("下载全部结束，自动收起下载中心");
+                // v1.87：临时区只用来下载，活干完就清——各任务自己也会清，这里兜底扫一遍
+                // 空目录与超过 6 小时的残渣（暂停续传的分片在 6 小时内不会被碰）
+                self.sweep_staging();
             } else {
                 ctx.request_repaint_after(t - now);
+            }
+        }
+    }
+
+    /// v1.87：清掉下载临时区（`data/staging`）里的空目录与过期残渣。
+    ///
+    /// 成品搬进 apps 之后，各任务自己的清理逻辑已经会删掉自己的目录；这里只兜底处理
+    /// "删漏的"，规则保守：**只删空目录**，以及最后修改超过 6 小时的条目——
+    /// 正在下载 / 暂停等续传的分片都在 6 小时内，绝不会被误删。
+    fn sweep_staging(&self) {
+        let root = self.root.join("data").join("staging");
+        let Ok(rd) = std::fs::read_dir(&root) else {
+            return;
+        };
+        let now = std::time::SystemTime::now();
+        for e in rd.flatten() {
+            let p = e.path();
+            let old = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| now.duration_since(t).ok())
+                .is_some_and(|d| d.as_secs() > 6 * 3600);
+            let is_dir = p.is_dir();
+            let empty_dir = is_dir
+                && std::fs::read_dir(&p)
+                    .map(|mut i| i.next().is_none())
+                    .unwrap_or(false);
+            if empty_dir || old {
+                let _ = if is_dir {
+                    std::fs::remove_dir_all(&p)
+                } else {
+                    std::fs::remove_file(&p)
+                };
             }
         }
     }
@@ -6887,7 +6930,7 @@ impl App {
         };
         let rel = format!("apps/{cat_dir}/{}", pkg.id);
         let from = self.pkg_dir(pkg_idx);
-        let to = self.root.join(&rel);
+        let to = crate::paths::resolve(&self.root, &rel);
         let reference = pkg.ref_path().is_some();
 
         // 包目录 + 它的变体兄弟目录（`_macos` / `_win-arm64` …）都要一起搬，
@@ -7241,6 +7284,13 @@ impl eframe::App for App {
                 .send_viewport_cmd(egui::ViewportCommand::Visible(false));
             crate::log::info("关闭窗口 → 收进托盘（tray_on_close）");
         }
+        // v1.87：迁移软件保存目录期间禁止关闭软件——拷到一半退出会留下半套文件，
+        // 所以直接拦掉关闭请求，并在状态栏告诉用户为什么关不掉。
+        if self.migrate.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.status = "正在迁移软件保存目录，先别关软件（完成后会自动放开）".to_string();
+        }
         // FR-14.7：撤销条 10 秒后自动消失（会话内有效，过期仍可从回收站还原）
         if self.undo.is_some() {
             if self
@@ -7406,6 +7456,10 @@ impl eframe::App for App {
         // v1.37：一个下载中心收拢导入 / 其他版本 / 更新三类任务
         self.dl_center(ui.ctx());
 
+        // v1.87：二次确认弹窗 + 迁移进度窗口（都画在最上层，最后画才不被遮住）
+        self.confirm_ui(ui.ctx());
+        self.migrate_ui(ui.ctx());
+
         // v1.83：全局反馈条（顶栏「刷新」这类没有落点的动作靠它说话）
         self.draw_toast(ui.ctx());
 
@@ -7516,6 +7570,14 @@ impl App {
                 ui.add_space(4.0);
                 count_badge(ui, p, n, true);
             }
+            // v1.87：数量后面补「当前版本 · 发布日期」，不用翻设置/关于页才知道自己跑的是哪一版
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(format!("v{} · {}", crate::BUILD_DATE_VER, crate::BUILD_DATE))
+                    .size(theme::fs(10.5))
+                    .color(p.muted),
+            )
+            .on_hover_text("当前版本 · 本版发布（构建）日期");
             ui.add_space(16.0);
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -8214,7 +8276,7 @@ impl App {
                     Ok(dir) => {
                         // 目录只在"空了"的前提下删，删不掉（被占用）也不影响清单
                         if !dir.trim().is_empty() {
-                            let p = self.root.join("apps").join(&dir);
+                            let p = crate::paths::resolve(&self.root, &format!("apps/{dir}"));
                             if p.is_dir() {
                                 let _ = std::fs::remove_dir(&p);
                             }
@@ -8592,7 +8654,7 @@ impl App {
 
     /// 后台统计 `apps/` 的总字节与文件数（不阻塞界面）
     fn start_apps_stat(&mut self, ctx: &egui::Context) {
-        let dir = self.root.join("apps");
+        let dir = crate::paths::apps_root(&self.root);
         let (tx, rx) = std::sync::mpsc::channel();
         self.apps_rx = Some(rx);
         let ctx2 = ctx.clone();
@@ -8712,7 +8774,7 @@ impl App {
             View::Large => self.prefs.icon_size as f32,
             View::Small => ICON_SMALL_VIEW,
             View::Detail => ICON_ROW_DETAIL,
-            View::Compact => ICON_ROW_COMPACT,
+
         };
         let px = extract_px(disp, ppp);
         let visible = self.visible.clone();
@@ -8787,9 +8849,9 @@ impl App {
                     self.open_editor(idx);
                 }
             }
-            Some(WallAction::Delete(pos, meta_only)) => {
+            Some(WallAction::AskDelete(pos, meta_only)) => {
                 if let Some(&idx) = self.visible.get(pos) {
-                    self.delete_package(idx, meta_only);
+                    self.ask_delete(idx, meta_only);
                 }
             }
             Some(WallAction::ClearSearch) => {
@@ -9133,11 +9195,11 @@ impl App {
                     };
                     let rel = format!("apps/{cat_dir}/{}", old.id);
                     let from = if old.dir.is_empty() {
-                        self.root.join("apps").join(&old.id)
+                        crate::paths::resolve(&self.root, &format!("apps/{}", old.id))
                     } else {
-                        self.root.join(&old.dir)
+                        crate::paths::resolve(&self.root, &old.dir)
                     };
-                    let to = self.root.join(&rel);
+                    let to = crate::paths::resolve(&self.root, &rel);
                     if from.exists() && from != to {
                         if to.exists() {
                             ed.err = format!("目标目录已存在：{}", to.display());
@@ -9478,7 +9540,7 @@ impl App {
                 };
                 match self.catalog.add_category(&name, &dir) {
                     Ok(_) => {
-                        let p = self.root.join("apps").join(dir.trim());
+                        let p = crate::paths::resolve(&self.root, &format!("apps/{}", dir.trim()));
                         if let Err(e) = std::fs::create_dir_all(&p) {
                             fail(self, ce, format!("建目录失败：{e}"));
                             return;
@@ -13623,6 +13685,11 @@ enum Icon {
     Note,
     Doc,
     Chevron,
+    /// v1.87：右键菜单用
+    Star,
+    Trash,
+    Minus,
+    Gear,
 }
 
 /// 细进度条（4 px 自绘）：Edge 下载面板那种"贴着文字的轻量条"，
@@ -13836,6 +13903,82 @@ fn paint_glyph(painter: &egui::Painter, ctr: egui::Pos2, r: f32, kind: Icon, c: 
                 ],
                 st,
             ));
+        }
+        Icon::Star => {
+            // 五角星：十个顶点轮流在外半径 / 内半径上
+            let mut pts = Vec::with_capacity(10);
+            for i in 0..10 {
+                let a = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::PI / 5.0;
+                let rad = if i % 2 == 0 { r * 1.0 } else { r * 0.44 };
+                pts.push(ctr + egui::vec2(rad * a.cos(), rad * a.sin()));
+            }
+            painter.add(egui::Shape::closed_line(pts, st));
+        }
+        Icon::Trash => {
+            // 桶盖 + 提手 + 桶身 + 两道竖纹
+            painter.line_segment(
+                [
+                    ctr + egui::vec2(-r * 0.95, -r * 0.62),
+                    ctr + egui::vec2(r * 0.95, -r * 0.62),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    ctr + egui::vec2(-r * 0.34, -r * 0.62),
+                    ctr + egui::vec2(-r * 0.34, -r * 0.92),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    ctr + egui::vec2(r * 0.34, -r * 0.62),
+                    ctr + egui::vec2(r * 0.34, -r * 0.92),
+                ],
+                st,
+            );
+            painter.line_segment(
+                [
+                    ctr + egui::vec2(-r * 0.34, -r * 0.92),
+                    ctr + egui::vec2(r * 0.34, -r * 0.92),
+                ],
+                st,
+            );
+            let body = Rect::from_min_max(
+                ctr + egui::vec2(-r * 0.74, -r * 0.40),
+                ctr + egui::vec2(r * 0.74, r * 0.98),
+            );
+            painter.line_segment([body.left_top(), body.left_bottom()], st);
+            painter.line_segment([body.left_bottom(), body.right_bottom()], st);
+            painter.line_segment([body.right_bottom(), body.right_top()], st);
+            for dx in [-r * 0.24, r * 0.24] {
+                painter.line_segment(
+                    [
+                        ctr + egui::vec2(dx, -r * 0.12),
+                        ctr + egui::vec2(dx, r * 0.66),
+                    ],
+                    Stroke::new(st.width * 0.8, c),
+                );
+            }
+        }
+        Icon::Minus => {
+            // 圆圈里一道横线 = "移出清单"
+            painter.circle_stroke(ctr, r * 0.88, st);
+            painter.line_segment(
+                [
+                    ctr + egui::vec2(-r * 0.46, 0.0),
+                    ctr + egui::vec2(r * 0.46, 0.0),
+                ],
+                st,
+            );
+        }
+        Icon::Gear => {
+            painter.circle_stroke(ctr, r * 0.50, st);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::PI / 4.0;
+                let d = egui::vec2(a.cos(), a.sin());
+                painter.line_segment([ctr + d * r * 0.66, ctr + d * r * 1.02], st);
+            }
         }
     }
 }
@@ -15072,8 +15215,8 @@ enum WallAction {
     Sort(Sort),
     /// FR-08.10：右键菜单改条目级更新策略（pos 为 visible 下标，key 为策略值）
     SetPolicy(usize, &'static str),
-    /// FR-14.5：删除条目；第二项为"只清清单、保留文件"
-    Delete(usize, bool),
+    /// v1.87：删除 / 仅移出清单——先弹二次确认，确认后才真动手
+    AskDelete(usize, bool),
     /// 右键打开包所在目录
     OpenDir(usize),
     /// FR-09.3：为这个包记录 SHA256 聚合摘要
@@ -15157,6 +15300,72 @@ enum CatAct {
     Delete(String),
 }
 
+/// v1.87：右键菜单的一行 = 左侧几何图标 + 右侧菜单按钮。
+///
+/// 菜单项多了以后纯文字不好扫，所以每项前面带一个固定尺寸的图标槽位；
+/// 槽位宽度一致，图标就能在纵向严格对齐。返回整行是否被点击。
+fn menu_row(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    icon: Icon,
+    label: &str,
+    w: f32,
+    hint: Option<&str>,
+) -> bool {
+    let s = theme::scale();
+    let g = 20.0 * s;
+    let row_h = 23.0 * s;
+    // 整行自绘：图标槽固定 20，文字固定从 30 起——button 居中排版会让文字跑偏，
+    // 图标和文字之间留一大块空白，看着很散
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), Sense::click());
+    if ui.is_rect_visible(rect) {
+        if resp.hovered() {
+            ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+        }
+        let ic = egui::pos2(rect.left() + 6.0 * s + g / 2.0, rect.center().y);
+        paint_glyph(ui.painter(), ic, 6.4 * s, icon, p.text2);
+        ui.painter().text(
+            egui::pos2(rect.left() + 30.0 * s, rect.center().y),
+            Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(theme::fs(12.5)),
+            p.text,
+        );
+    }
+    if let Some(h) = hint {
+        let resp = resp.clone().on_hover_text(h);
+        return resp.clicked();
+    }
+    resp.clicked()
+}
+
+/// v1.87：右键菜单里"展开子菜单"的一行（更新策略 / 移动到分类）。
+///
+/// 和普通菜单项用同一套坐标：图标槽固定 20、文字从 30 起。egui 的 `menu_button`
+/// 在菜单里会铺满整宽并把文字居中，所以这里把它的可用宽度压到"文字宽 + 内边距"，
+/// 按钮就贴着图标，视觉上和左对齐的普通项一致，点击/悬停展开仍用原生行为。
+fn menu_sub(
+    ui: &mut egui::Ui,
+    p: theme::Palette,
+    icon: Icon,
+    label: &str,
+    _w: f32,
+    add: impl FnOnce(&mut egui::Ui),
+) {
+    let s = theme::scale();
+    let fs = theme::fs(12.5);
+    let tw = text_w(label, fs);
+    ui.horizontal(|ui| {
+        let (ir, _) = ui.allocate_exact_size(egui::vec2(20.0 * s, 20.0 * s), Sense::hover());
+        paint_glyph(ui.painter(), ir.center(), 6.4 * s, icon, p.text2);
+        // 宽度刚好装下文字 + 按钮内边距 + 右端箭头，居中就等于靠左
+        ui.scope(|ui| {
+            ui.set_max_width(tw + 34.0 * s);
+            ui.menu_button(egui::RichText::new(label).size(fs), add);
+        });
+    });
+}
+
 /// FR-08.10 + FR-14.5 的界面入口：任意视图右键一张卡片/一行，
 /// 可打开包目录、改条目级更新策略、删除（进回收站 / 只清清单）。
 fn card_menu(
@@ -15167,47 +15376,64 @@ fn card_menu(
     action: &mut Option<WallAction>,
 ) {
     let cur = policy_of(pkg);
+    let s = theme::scale();
+    // 菜单统一宽度：图标槽 + 文字，行与行之间才对得齐
+    let mw = 250.0 * s;
     resp.context_menu(|ui| {
-        if ui
-            .button("检测更新")
-            .on_hover_text("仅检查并更新这一个软件包，不影响其它包")
-            .clicked()
-        {
+        let p = theme::pal(ui);
+        if menu_row(
+            ui,
+            p,
+            Icon::Refresh,
+            "检测更新",
+            mw,
+            Some("仅检查并更新这一个软件包，不影响其它包"),
+        ) {
             *action = Some(WallAction::CheckUpdate(pos));
             ui.close();
         }
         ui.separator();
-        if ui
-            .button(if pkg.favorite {
-                "取消收藏"
-            } else {
-                "加入收藏"
-            })
-            .clicked()
-        {
+        if menu_row(
+            ui,
+            p,
+            Icon::Star,
+            if pkg.favorite { "取消收藏" } else { "加入收藏" },
+            mw,
+            None,
+        ) {
             *action = Some(WallAction::ToggleFav(pos));
             ui.close();
         }
-        if ui.button("打开所在目录").clicked() {
+        if menu_row(
+            ui,
+            p,
+            Icon::Folder,
+            "打开所在目录",
+            mw,
+            Some("在资源管理器打开这个软件包所在的目录"),
+        ) {
             *action = Some(WallAction::OpenDir(pos));
             ui.close();
         }
-        if ui
-            .button(if pkg.extra.get("sha256").is_some() {
+        if menu_row(
+            ui,
+            p,
+            Icon::Target,
+            if pkg.extra.get("sha256").is_some() {
                 "重算校验值（SHA256）"
             } else {
                 "记录校验值（SHA256）"
-            })
-            .on_hover_text(
-                "对包目录里所有文件算一个聚合摘要，之后可用「扫描损坏文件」发现改动或缺失",
-            )
-            .clicked()
-        {
+            },
+            mw,
+            Some("对包目录里所有文件算一个聚合摘要，之后可用「扫描损坏文件」发现改动或缺失"),
+        ) {
             *action = Some(WallAction::Stamp(pos));
             ui.close();
         }
         ui.separator();
-        ui.menu_button("更新策略", |ui| {
+        // 子菜单标题也用 menu_sub：图标/文字与普通菜单项同一套坐标，
+        // 里面的子菜单按钮留空标签、铺满整行，所以文字是左对齐的
+        menu_sub(ui, p, Icon::Gear, "更新策略", mw, |ui| {
             for key in ["inherit", "auto", "manual", "ignore"] {
                 if ui.selectable_label(cur == key, policy_label(key)).clicked() {
                     *action = Some(WallAction::SetPolicy(pos, key));
@@ -15216,7 +15442,7 @@ fn card_menu(
             }
         });
         // v1.56：分类记错了（或新建时选错）不用重建包——直接挪，文件也跟着走
-        ui.menu_button("移动到分类", |ui| {
+        menu_sub(ui, p, Icon::Folder, "移动到分类", mw, |ui| {
             let mut shown = 0;
             for c in cats {
                 if c.id == pkg.category_id {
@@ -15232,21 +15458,35 @@ fn card_menu(
                 ui.label(egui::RichText::new("还没有别的分类").small());
             }
         });
-        if ui.button("查看详情").clicked() {
+        if menu_row(ui, p, Icon::Doc, "查看详情", mw, None) {
             *action = Some(WallAction::Detail(pos));
             ui.close();
         }
-        if ui.button("编辑…").clicked() {
+        if menu_row(ui, p, Icon::Note, "编辑…", mw, None) {
             *action = Some(WallAction::Edit(pos));
             ui.close();
         }
         ui.separator();
-        if ui.button("删除（移入回收站，可撤销）").clicked() {
-            *action = Some(WallAction::Delete(pos, false));
+        if menu_row(
+            ui,
+            p,
+            Icon::Trash,
+            "删除（移入回收站，可撤销）",
+            mw,
+            None,
+        ) {
+            *action = Some(WallAction::AskDelete(pos, false));
             ui.close();
         }
-        if ui.button("仅从清单移除（保留文件）").clicked() {
-            *action = Some(WallAction::Delete(pos, true));
+        if menu_row(
+            ui,
+            p,
+            Icon::Minus,
+            "仅从清单移除（保留文件）",
+            mw,
+            None,
+        ) {
+            *action = Some(WallAction::AskDelete(pos, true));
             ui.close();
         }
     });
@@ -15413,7 +15653,6 @@ const DETAIL_SORT: [Option<Sort>; 7] = [
     Some(Sort::Launched),
 ];
 const ROW_PAD_L: f32 = 8.0;
-const ROW_ICON_W: f32 = 26.0;
 
 /// 四种视图的只读渲染：不碰 `&mut App`，动作通过返回值交给调用方
 /// FR-05.6：空状态引导卡。空列表最容易让人不知道下一步干什么，
@@ -15694,12 +15933,13 @@ fn draw_wall(
                 // ③ 详细列表：多列，表头可点排序
                 View::Detail => {
                     let total = ui.available_width();
-                    let left = (ROW_PAD_L + ROW_ICON_W + 8.0) * s;
+                    // 与 list_row 同源：左边距 + 图标宽（用的是已按视图取到的 disp=ICON_ROW_DETAIL）+ 图标后 8px
+                    let left = (ROW_PAD_L + 8.0) * s + ICON_ROW_DETAIL;
                     let fixed: f32 = DETAIL_COLS.iter().map(|c| c.1 * s).sum();
                     // 名称列吃剩余宽度，但设上限，避免超宽窗口下各列被拉得过散
-                    let name_w = (total - fixed - left - 8.0).clamp(110.0 * s, 360.0 * s);
+                    let name_w = (total - fixed - left - 8.0 * s).clamp(110.0 * s, 360.0 * s);
                     // 高缩放下逻辑宽度变小，放不下的列直接不画，避免截断
-                    let mut avail = total - left - name_w - 8.0;
+                    let mut avail = total - left - name_w - 8.0 * s;
                     let mut n_cols = 0usize;
                     for c in DETAIL_COLS.iter() {
                         // 列宽按字号放大：放不下的列直接不画（200% 时通常只剩两三列）
@@ -15711,62 +15951,66 @@ fn draw_wall(
                         }
                     }
 
-                    // 表头：自己占位 + 自绘文本 + interact 命中，
-                    // 不用 Button（Button/scope_builder 会把 cursor 拉回文字宽度，导致表头与数据列错位）
-                    ui.horizontal(|ui| {
-                        ui.add_space(left);
-                        let heads: Vec<(Option<Sort>, &str, f32)> =
-                            std::iter::once((Some(Sort::Name), "名称", name_w))
-                                .chain(
-                                    DETAIL_COLS
-                                        .iter()
-                                        .zip(DETAIL_SORT.iter())
-                                        .take(n_cols)
-                                        .map(|((l, w), sk)| (*sk, *l, *w * s)),
-                                )
-                                .collect();
-                        for (key, label, w) in heads {
-                            let mark = match key {
-                                Some(k) if k == sort => {
-                                    if sort_desc {
-                                        " ▼"
-                                    } else {
-                                        " ▲"
-                                    }
-                                }
-                                _ => "",
-                            };
-                            let (rect, _) =
-                                ui.allocate_exact_size(Vec2::new(w, 20.0 * s), Sense::hover());
-                            let hp = theme::pal(ui);
-                            let color = match key {
-                                Some(k) if k == sort => hp.accent_dark,
-                                Some(_) => hp.text2,
-                                None => hp.muted,
-                            };
-                            if let Some(k) = key {
-                                let r = ui.interact(
-                                    rect,
-                                    ui.scope_id().with(("head", label)),
-                                    Sense::click(),
-                                );
-                                if r.hovered() {
-                                    ui.painter()
-                                        .rect_filled(rect, CornerRadius::same(6), hp.hover);
-                                }
-                                if r.clicked() {
-                                    action = Some(WallAction::Sort(k));
+                    // 表头：整行一次性占位，然后按与 list_row **完全相同**的 x 偏移自绘。
+                    // v1.87：以前用 ui.horizontal 每列 allocate 一次，列间会被 item_spacing（8px）顶开，
+                    // 再加上文本 +2.0 的偏移，表头就整体和数据行错位；现在两边共用同一套坐标。
+                    let heads: Vec<(Option<Sort>, &str, f32)> =
+                        std::iter::once((Some(Sort::Name), "名称", name_w))
+                            .chain(
+                                DETAIL_COLS
+                                    .iter()
+                                    .zip(DETAIL_SORT.iter())
+                                    .take(n_cols)
+                                    .map(|((l, w), sk)| (*sk, *l, *w * s)),
+                            )
+                            .collect();
+                    let (hdr, _) =
+                        ui.allocate_exact_size(Vec2::new(total, 22.0 * s), Sense::hover());
+                    let mut hx = hdr.left() + left;
+                    for (key, label, w) in heads {
+                        let mark = match key {
+                            Some(k) if k == sort => {
+                                if sort_desc {
+                                    " ▼"
+                                } else {
+                                    " ▲"
                                 }
                             }
-                            ui.painter().text(
-                                egui::pos2(rect.left() + 2.0, rect.center().y),
-                                Align2::LEFT_CENTER,
-                                format!("{label}{mark}"),
-                                FontId::proportional(theme::fs(11.5)),
-                                color,
+                            _ => "",
+                        };
+                        let rect = Rect::from_min_size(
+                            egui::pos2(hx, hdr.top()),
+                            Vec2::new(w, hdr.height()),
+                        );
+                        hx += w;
+                        let hp = theme::pal(ui);
+                        let color = match key {
+                            Some(k) if k == sort => hp.accent_dark,
+                            Some(_) => hp.text2,
+                            None => hp.muted,
+                        };
+                        if let Some(k) = key {
+                            let r = ui.interact(
+                                rect,
+                                ui.scope_id().with(("head", label)),
+                                Sense::click(),
                             );
+                            if r.hovered() {
+                                ui.painter()
+                                    .rect_filled(rect, CornerRadius::same(6), hp.hover);
+                            }
+                            if r.clicked() {
+                                action = Some(WallAction::Sort(k));
+                            }
                         }
-                    });
+                        ui.painter().text(
+                            egui::pos2(rect.left(), rect.center().y),
+                            Align2::LEFT_CENTER,
+                            format!("{label}{mark}"),
+                            FontId::proportional(theme::fs(11.5)),
+                            color,
+                        );
+                    }
                     ui.separator();
 
                     for (pos, &idx) in visible.iter().enumerate() {
@@ -15801,8 +16045,6 @@ fn draw_wall(
                             &cols[..n_cols.min(cols.len())],
                             name_w,
                             sel == Some(pos),
-                            pos % 2 == 1,
-                            false,
                             updated.contains(&pkg.id),
                         );
                         if resp.double_clicked() {
@@ -15815,46 +16057,6 @@ fn draw_wall(
                     }
                 }
 
-                // ④ 紧凑列表：单行密集
-                View::Compact => {
-                    let total = ui.available_width();
-                    let name_w = (total * 0.45).max(120.0 * s);
-                    for (pos, &idx) in visible.iter().enumerate() {
-                        let pkg = &catalog.packages[idx];
-                        let tex = icons.get(&(idx, px)).and_then(|o| o.as_ref());
-                        let meta = format!(
-                            "{} · {} 个程序 · {}",
-                            if pkg.version.is_empty() {
-                                "—"
-                            } else {
-                                pkg.version.as_str()
-                            },
-                            pkg.programs.len(),
-                            fmt_size(pkg_size(pkg))
-                        );
-                        let resp = list_row(
-                            ui,
-                            21.0 * s,
-                            disp,
-                            &pkg.name,
-                            &pkg.id,
-                            tex,
-                            &[meta],
-                            name_w,
-                            sel == Some(pos),
-                            pos % 2 == 1,
-                            true,
-                            updated.contains(&pkg.id),
-                        );
-                        if resp.double_clicked() {
-                            action = Some(WallAction::Launch(pos));
-                        } else if resp.clicked() {
-                            action = Some(WallAction::Select(pos));
-                        }
-                        paint_ref_badge(ui, resp.rect, pkg);
-                        card_menu(resp, pos, pkg, &catalog.categories, &mut action);
-                    }
-                }
             }
 
             ui.add_space(10.0);
@@ -15876,7 +16078,7 @@ fn icon_card(
     fav: bool,
     selected: bool,
     tex: Option<&egui::TextureHandle>,
-    updated: bool,
+    _updated: bool,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -15938,16 +16140,8 @@ fn icon_card(
                 Color32::from_rgb(240, 190, 60),
             );
         }
-        // FR-08.15：本次运行内刚更新过，名称下方标一行小字（重启即消失）
-        if updated {
-            ui.painter().text(
-                egui::pos2(rect.center().x, rect.bottom() - 2.0 * s),
-                Align2::CENTER_BOTTOM,
-                "已更新",
-                FontId::proportional(theme::fs(9.0)),
-                p.accent_dark,
-            );
-        }
+        // v1.87：原先在这里给刚更新过的包画一行「已更新」小字，压住了名称。
+        // 需求方要求取消这行字样——更新结果在状态行与下载中心里看得见，卡片保持干净。
     }
     resp
 }
@@ -15981,7 +16175,7 @@ fn desc_card(
     fav: bool,
     selected: bool,
     tex: Option<&egui::TextureHandle>,
-    updated: bool,
+    _updated: bool,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -16065,16 +16259,7 @@ fn desc_card(
                 Color32::from_rgb(240, 190, 60),
             );
         }
-        // FR-08.15：右下角一行小字标记（避开右上角的程序数角标）
-        if updated {
-            ui.painter().text(
-                egui::pos2(rect.right() - 10.0 * s, rect.bottom() - 8.0 * s),
-                Align2::RIGHT_CENTER,
-                "已更新",
-                FontId::proportional(theme::fs(9.5)),
-                p.accent_dark,
-            );
-        }
+        // v1.87：右下角的「已更新」小字一并取消，避免与简介/名称打架
     }
     resp
 }
@@ -16091,9 +16276,7 @@ fn list_row(
     cols: &[String],
     name_w: f32,
     selected: bool,
-    striped: bool,
-    compact: bool,
-    updated: bool,
+    _updated: bool,
 ) -> egui::Response {
     let s = theme::scale();
     let w = ui.available_width();
@@ -16105,9 +16288,6 @@ fn list_row(
         } else if resp.hovered() {
             ui.painter()
                 .rect_filled(rect, 3.0, v.widgets.hovered.weak_bg_fill);
-        } else if striped && compact {
-            ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_white_alpha(4));
         }
 
         let icon_rect = Rect::from_min_size(
@@ -16117,9 +16297,8 @@ fn list_row(
         paint_icon(ui, icon_rect, name, id, tex);
 
         let mut x = icon_rect.right() + 8.0 * s;
-        let font = theme::fs(if compact { 12.0 } else { 13.0 });
+        let font = theme::fs(13.0);
         let name_txt = fit(name, name_w - 4.0, font);
-        let shown_w = text_w(&name_txt, font);
         ui.painter().text(
             egui::pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
@@ -16127,32 +16306,11 @@ fn list_row(
             FontId::proportional(font),
             v.text_color(),
         );
-        // FR-08.15：名称后面紧跟一行"已更新"（只在本次运行内出现）
-        if updated {
-            ui.painter().text(
-                egui::pos2(x + shown_w + 6.0, rect.center().y),
-                Align2::LEFT_CENTER,
-                "已更新",
-                FontId::proportional(theme::fs(9.5)),
-                theme::pal(ui).accent_dark,
-            );
-        }
+        // v1.87：名称后面的「已更新」字样取消（会压住名称列，与右侧列也不齐）
         x += name_w;
 
         let col_font = theme::fs(11.5);
         for (i, c) in cols.iter().enumerate() {
-            // 紧凑视图的单行 meta 靠右对齐，避免中间大片留白
-            if compact && cols.len() == 1 {
-                let mw = text_w(c, col_font).min(rect.right() - x - 8.0);
-                ui.painter().text(
-                    egui::pos2(rect.right() - 10.0 * s - mw, rect.center().y),
-                    Align2::LEFT_CENTER,
-                    fit(c, rect.right() - x - 12.0, col_font),
-                    FontId::proportional(col_font),
-                    v.weak_text_color(),
-                );
-                continue;
-            }
             // 多列按固定列宽（同样按字号放大，才能和表头对齐），最后一列吃掉剩余空间
             let cw = DETAIL_COLS
                 .get(i)
@@ -16301,9 +16459,10 @@ fn pkg_dir_of(root: &std::path::Path, pkg: &Package) -> PathBuf {
         return p;
     }
     if pkg.dir.is_empty() {
-        root.join("apps").join(&pkg.id)
+        // v1.87：apps 根可配置，这里必须走统一解析（会按设置里的目录替换 `apps/` 前缀）
+        crate::paths::resolve(root, &format!("apps/{}", pkg.id))
     } else {
-        root.join(&pkg.dir)
+        crate::paths::resolve(root, &pkg.dir)
     }
 }
 
@@ -16773,18 +16932,12 @@ fn view_btn(ui: &mut egui::Ui, v: View, on: bool) -> egui::Response {
                 bar(5.0, y, 11.0, 2.2);
             }
         }
-        View::Compact => {
-            for y in [1.0, 5.5, 10.0, 14.5] {
-                bar(0.0, y, 16.0, 2.0);
-            }
-        }
     }
     // 提示文字：不只重复按钮名，顺手说清这个视图长什么样
     resp.on_hover_text(match v {
         View::Large => "大图标\n只显示图标与名称（尺寸在设置里调）",
         View::Small => "图标+简介\n图标 + 名称 + 两行简介",
         View::Detail => "详细列表\n多列并排，可点表头排序",
-        View::Compact => "紧凑列表\n单行密集，一屏看更多",
     })
 }
 
