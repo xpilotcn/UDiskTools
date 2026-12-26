@@ -718,6 +718,10 @@ struct DlJob {
     /// v1.60：网络孤版任务——存整条第三方地址。`Some` 时这条任务的 worker 是
     /// `netpkg::fetch`，恢复/取消都要按直链处理，不能当 GitHub 仓库看待。
     direct: Option<String>,
+    /// v1.89：导入成功后落成的包 id。下载中心的「打开目录」靠它指到
+    /// **这个软件自己的目录**（`apps/<分类>/<id>`），而不是整个 apps 根。
+    /// 任务还没登记成功时为 None（此时只能退到分类目录 / apps 根）。
+    pkg_id: Option<String>,
 }
 
 /// v1.30：版本清单的后台通道（包 id + 结果）
@@ -1608,6 +1612,7 @@ impl App {
                 journal: None,
                 paused: false,
                 direct: None,
+                pkg_id: None,
             });
             app.task_seq = 1;
         }
@@ -1650,6 +1655,7 @@ impl App {
                     journal: None,
                     paused: false,
                     direct: None,
+                    pkg_id: None,
                 });
             }
             app.task_seq = 20 + args.fake_queue as u64;
@@ -1792,6 +1798,7 @@ impl App {
                     journal: None,
                     paused: false,
                     direct: None,
+                    pkg_id: None,
                 });
             }
             if app.task_seq < 40 + args.fake_fail as u64 {
@@ -3065,8 +3072,16 @@ impl App {
         }
         for (i, got) in ready {
             let (cat, title) = (self.dl[i].cat.clone(), self.dl[i].title.clone());
+            // v1.89：这条任务最终落成的包 id（失败/暂停时保持 None）
+            let mut new_pkg_id: Option<String> = None;
             let res = match got {
-                Ok(imp) => self.commit_import(imp, &cat),
+                Ok(imp) => match self.commit_import(imp, &cat) {
+                    Ok((id, name)) => {
+                        new_pkg_id = Some(id);
+                        Ok(name)
+                    }
+                    Err(e) => Err(e),
+                },
                 Err(e) => Err(e),
             };
             // v1.42：暂停不是失败——保留 staging 分片与续传记录，卡片挂成"已暂停"等用户点继续
@@ -3095,6 +3110,8 @@ impl App {
                 });
                 j.done = Some(res.clone());
                 j.speed = 0.0;
+                // v1.89：记下落成的包 id——下载中心的「打开目录」据此指到这个包的目录
+                j.pkg_id = new_pkg_id.take();
                 // v1.39：任务有了明确结果（成功 / 失败 / 取消），续传记录就该消失；
                 // 只有"进程被直接杀掉"这种代码跑不到的情况才会留下记录
                 if let Some(t) = j.journal.clone() {
@@ -4110,6 +4127,7 @@ impl App {
             journal: Some(journal),
             paused: false,
             direct: Some(url.clone()),
+            pkg_id: None,
         });
         self.show_dl = true;
         self.status = format!("正在从 {} 拉取软件包…", crate::netpkg::host_of(&url));
@@ -4177,6 +4195,7 @@ impl App {
             journal: Some(journal),
             paused: false,
             direct: None,
+            pkg_id: None,
         });
         self.show_dl = true;
         self.status = format!("正在从 GitHub 拉取 {repo} …");
@@ -4189,7 +4208,12 @@ impl App {
     ///
     /// 真正的落盘在 `ghimport::add_imported`（CLI `--gh-add` 走同一份代码），
     /// 这里只补界面侧的状态：来源标记、图标缓存、列表重建。
-    fn commit_import(&mut self, imp: ghimport::Imported, cat_id: &str) -> Result<String, String> {
+    /// v1.89：返回 `(包 id, 包名)`——包 id 给下载中心定位「打开目录」用。
+    fn commit_import(
+        &mut self,
+        imp: ghimport::Imported,
+        cat_id: &str,
+    ) -> Result<(String, String), String> {
         if self.readonly {
             return Err("只读模式，不能写入".to_string());
         }
@@ -4205,8 +4229,8 @@ impl App {
         self.origin = Origin::Local;
         self.icons.clear();
         self.rebuild();
-        self.just_updated.insert(id);
-        Ok(name)
+        self.just_updated.insert(id.clone());
+        Ok((id, name))
     }
 
     /// v1.25：下载详情窗口（点状态栏进度条弹出）。

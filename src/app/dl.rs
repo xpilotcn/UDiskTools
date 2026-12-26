@@ -9,6 +9,31 @@
 use super::*;
 
 impl App {
+    /// v1.89：一条下载/更新任务的「打开目录」该开哪儿。
+    ///
+    /// - 有包 id 且清单里找得到 → **这个包自己的目录**（`apps/<分类>/<id>`）
+    /// - 任务还没登记成功（没有包 id）→ 它的目标分类目录（目录可能还没建）
+    /// - 连分类都没有 → apps 根
+    ///
+    /// 不再一律指向 apps 根：那样三条任务点「打开目录」开的都是同一个总目录，
+    /// 用户还得自己再找一层。
+    fn dl_task_dir(&self, pkg_id: Option<&str>, cat: &str) -> Option<PathBuf> {
+        if let Some(id) = pkg_id
+            && let Some(pkg) = self.catalog.packages.iter().find(|p| p.id == id)
+        {
+            return Some(pkg_dir_of(&self.root, pkg));
+        }
+        let root = crate::paths::apps_root(&self.root);
+        let cat = cat.trim();
+        if !cat.is_empty() {
+            let d = root.join(cat);
+            if d.is_dir() {
+                return Some(d);
+            }
+        }
+        Some(root)
+    }
+
     /// v1.37：Edge 风格的下载中心（顶栏下载按钮、状态栏进度条都打开这里）。
     ///
     /// 以前 GitHub 导入、其他版本下载、整包更新各自为政：前两个各有一个弹窗，
@@ -138,7 +163,9 @@ impl App {
                 live: j.done.is_none() && !j.paused,
                 bad,
                 // v1.87：「打开目录」要指向软件的**实际保存目录**，临时区只是过路的地方
-                dir: Some(crate::paths::apps_root(&self.root)),
+                // v1.89：进一步指到**这个软件自己的目录**（apps/<分类>/<id>）；
+                // 任务还没登记成功（没有包 id）就先退到它的目标分类目录
+                dir: self.dl_task_dir(j.pkg_id.as_deref(), &j.cat),
                 queued: false,
                 qpos: None,
                 paused: j.paused,
@@ -388,7 +415,8 @@ impl App {
                 frac,
                 live: j.done.is_none() && !j.paused,
                 bad,
-                dir: Some(crate::paths::apps_root(&self.root)),
+                // v1.89：更新任务的「打开目录」指到这个包自己的目录
+                dir: self.dl_task_dir(Some(&j.pkg_id), ""),
                 queued: false,
                 qpos: None,
                 paused: j.paused && j.done.is_none(),
@@ -472,6 +500,9 @@ impl App {
         let mut pause_all_upd = false;
         let mut resume_all_upd = false;
         let mut open_path: Option<PathBuf> = None;
+        // v1.89：点了「更改保存目录」——目录选择器是阻塞式 Win32 对话框，
+        // 不能在这个闭包里开（会打断这一帧的绘制），先记下、出闭包再处理
+        let mut pick_new_dir = false;
 
         egui::Area::new(egui::Id::unique("dl_center"))
             .order(egui::Order::Foreground)
@@ -514,7 +545,21 @@ impl App {
                                     {
                                         close = true;
                                     }
-                                    // v1.46：打开下载目录挪到标题行，底部那一排就不用挤了
+                                    // v1.89：文件夹图标右侧的「更改软件保存目录」文字链接
+                                    // （复用设置里那套：选目录 → 体检 → 确认 → 进度窗 → 迁移）
+                                    ui.add_space(2.0);
+                                    if act_button(
+                                        ui,
+                                        p,
+                                        None,
+                                        "更改保存目录",
+                                        ActKind::Link,
+                                        "把软件保存目录换到别的盘或文件夹；已有软件会全部迁移过去（逐个文件拷贝，耗时视体积而定）",
+                                    )
+                                    .clicked()
+                                    {
+                                        pick_new_dir = true;
+                                    }
                                     ui.add_space(2.0);
                                     if act_button(
                                         ui,
@@ -1282,6 +1327,14 @@ impl App {
         }
         if let Some(d) = open_path {
             let _ = crate::shell::open_dir(&d);
+        }
+        // v1.89：下载面板里的「更改保存目录」走和设置页完全相同的一条路
+        // （选目录 → 同路径/包含关系/只读/容量预检 → 确认弹窗 → 进度窗 → 整库迁移）
+        if pick_new_dir
+            && let Some(p) =
+                crate::picker::pick_dir("选择软件保存目录（软件会全部迁移到这里）")
+        {
+            self.ask_migrate(p);
         }
         if close {
             self.show_dl = false;
