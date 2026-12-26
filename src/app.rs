@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 /// `app/dl.rs`：下载中心面板（`dl_center`，原 1269 行）。
 mod confirm;
 mod dl;
+/// v1.90：软件保存目录迁移（统计 / 拷贝 / 切换 / 清理 + 断点续做）。
+mod migrate_ui;
 /// `app/settings_window.rs`：设置窗口（`settings_window`，原 1047 行）。
 mod settings_window;
 
@@ -290,6 +292,10 @@ impl CmpPanel {
 
 /// 一次性启动参数（命令行 + 偏好）
 pub struct LaunchArgs {
+    /// v1.90 自测用：--migrate-now DIR 启动即迁移到该目录（跳过确认，验证崩溃续做）
+    pub migrate_now: Option<PathBuf>,
+    /// v1.90 自测用：--migrate-ask DIR 走到确认弹窗前停住（截图核验耗时/确认文案）
+    pub migrate_ask: Option<PathBuf>,
     /// 假装更新进行中：>0 时预置一个 N 包的假进度（截图/自测，不写盘）
     pub fake_apply: usize,
     /// 假装"检查完发现有 N 个包可更新"（截图/自测用，不联网、不写盘）
@@ -585,8 +591,12 @@ pub struct App {
     pending_check: Option<String>,
     /// v1.87：通用二次确认弹窗（删除 / 仅移出清单 / 迁移软件保存目录）
     confirm: Option<confirm::Confirm>,
-    /// v1.87：软件保存目录迁移任务（进度窗口 + 迁移期间禁止关闭）
-    migrate: Option<confirm::MigrateJob>,
+    /// v1.90：软件保存目录迁移任务（进度窗 + 迁移期间锁界面 / 禁止关闭）
+    migrate: Option<migrate_ui::MigrateJob>,
+    /// v1.90：迁移前的体积与文件数统计（后台线程，量完才弹确认）
+    mig_check: Option<migrate_ui::MigCheck>,
+    /// v1.90：自测用——`--migrate-now DIR` 免确认直接迁移（正式交互里恒为 false）
+    mig_auto: bool,
 }
 
 /// v1.56：程序自更新的界面状态。
@@ -1417,6 +1427,8 @@ impl App {
             pending_check: None,
             confirm: None,
             migrate: None,
+            mig_check: None,
+            mig_auto: false,
         };
         app.rebuild();
         // 截图/自测专用：预置一段假进度，用来目检进度条与按钮排版（不碰磁盘）
@@ -1808,6 +1820,13 @@ impl App {
         }
         // 记住的窗口几何，用作"未变化"初值，避免首帧误判
         app.geom = app.read_geom(ctx);
+        // v1.90：上次迁移如果没跑完，这里接着收尾（或问用户要不要继续）
+        // 自测钩子 --migrate-now DIR：置 mig_auto 后照样走续做逻辑，只是不问直接跑
+        app.mig_auto = args.migrate_now.is_some();
+        app.resume_migration(ctx);
+        if let Some(to) = args.migrate_now.clone().or_else(|| args.migrate_ask.clone()) {
+            app.ask_migrate(to);
+        }
 
         // FR-13：启动后后台静默拉一次源，只提示不下载（Q14）；
         // bench / 一次性截图模式不联网，避免影响基线测时。--show-update 强制拉。
@@ -5989,6 +6008,14 @@ impl App {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
                 Some(crate::tray::MenuPick::Exit) => {
+                    // v1.90：迁移中不许从托盘退出（拷到一半退出 = 半套文件）
+                    if self.migrating() {
+                        self.status =
+                            "正在迁移软件保存目录，先别退出（迁移完成后自动解锁）".to_string();
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                        return;
+                    }
                     // 真退出：先摘图标，免得进程没了还留一个"僵尸图标"在通知区
                     self.tray = None;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -7382,7 +7409,7 @@ impl eframe::App for App {
         }
         // v1.87：迁移软件保存目录期间禁止关闭软件——拷到一半退出会留下半套文件，
         // 所以直接拦掉关闭请求，并在状态栏告诉用户为什么关不掉。
-        if self.migrate.is_some() && ui.ctx().input(|i| i.viewport().close_requested()) {
+        if self.migrating() && ui.ctx().input(|i| i.viewport().close_requested()) {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.status = "正在迁移软件保存目录，先别关软件（完成后会自动放开）".to_string();
@@ -7561,6 +7588,7 @@ impl eframe::App for App {
 
         // v1.87：二次确认弹窗 + 迁移进度窗口（都画在最上层，最后画才不被遮住）
         self.confirm_ui(ui.ctx());
+        self.poll_mig_check(ui.ctx());
         self.migrate_ui(ui.ctx());
 
         // v1.83：全局反馈条（顶栏「刷新」这类没有落点的动作靠它说话）

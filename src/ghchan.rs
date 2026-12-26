@@ -163,9 +163,20 @@ pub fn api_candidates(url: &str, allow_mirror: bool) -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// 这些用例共用全局 `HEALTH`（谁把哪个镜像标成"死路"），并行跑会互相污染：
+    /// 一个用例刚 `note(x,false)` 把镜像判死，另一个用例的候选列表就直接少一条。
+    /// 所以凡是碰健康记忆的用例都先拿这把锁，串行执行。
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 拿串行锁并清空健康记忆；返回的 guard 要在用例全程持有。
+    fn solo() -> std::sync::MutexGuard<'static, ()> {
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_health();
+        g
+    }
     #[test]
     fn html_candidates_put_mirrors_first_and_direct_last() {
-        reset_health();
+        let _g = solo();
         let url = "https://github.com/o/r/releases/latest";
         let c = html_candidates(url, &[]);
         assert!(c.len() >= 3, "至少两条内置镜像 + 原地址：{c:?}");
@@ -179,7 +190,7 @@ mod tests {
 
     #[test]
     fn user_mirror_comes_before_builtin() {
-        reset_health();
+        let _g = solo();
         let url = "https://github.com/o/r/releases/latest";
         let c = html_candidates(url, &["https://mine.example/{url}".to_string()]);
         assert_eq!(c[0], format!("https://mine.example/{url}"));
@@ -187,7 +198,7 @@ mod tests {
 
     #[test]
     fn api_candidates_hide_mirrors_when_token_present() {
-        reset_health();
+        let _g = solo();
         let url = "https://api.github.com/repos/o/r/releases/latest";
         let with_token = api_candidates(url, false);
         assert_eq!(with_token, vec![url.to_string()], "有凭据时绝不走第三方");
@@ -199,7 +210,7 @@ mod tests {
 
     #[test]
     fn dead_host_is_skipped_then_revived() {
-        reset_health();
+        let _g = solo();
         let url = "https://github.com/o/r/releases/latest";
         let first = html_candidates(url, &[]);
         let host = host_of(&first[0]);
@@ -220,7 +231,7 @@ mod tests {
 
     #[test]
     fn good_host_is_tried_first() {
-        reset_health();
+        let _g = solo();
         let url = "https://github.com/o/r/releases/latest";
         let list = html_candidates(url, &[]);
         let second = list[1].clone();
@@ -232,7 +243,7 @@ mod tests {
 
     #[test]
     fn no_direct_env_drops_github_hosts() {
-        reset_health();
+        let _g = solo();
         // SAFETY: 单元测试单线程改环境变量，只为覆盖这个诊断开关
         unsafe {
             std::env::set_var("UDT_GH_NO_DIRECT", "1");

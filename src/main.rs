@@ -19,6 +19,7 @@ mod icon;
 mod install;
 mod log;
 mod md;
+mod migrate;
 mod model;
 mod net;
 mod netpkg;
@@ -273,6 +274,8 @@ fn main() -> eframe::Result {
     let mut stats_on = false;
     let mut cjk_font: Option<String> = None;
     let mut root_override = None::<PathBuf>;
+    let mut migrate_now = None::<PathBuf>;
+    let mut migrate_ask = None::<PathBuf>;
     let mut shot = None::<PathBuf>;
     let mut view = None;
     let mut hw_start = false;
@@ -367,6 +370,16 @@ fn main() -> eframe::Result {
             }
             "--root" => {
                 root_override = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            // v1.90 自测钩子：--migrate-now DIR 免确认直接迁移（模拟崩溃 / 续做用）
+            "--migrate-now" => {
+                migrate_now = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            // v1.90 自测钩子：--migrate-ask DIR 停在确认弹窗前（截图核验文案 / 耗时用）
+            "--migrate-ask" => {
+                migrate_ask = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
             "--shot" => {
@@ -1008,6 +1021,8 @@ fn main() -> eframe::Result {
                 show_lib,
                 fake_lib,
                 fake_queue,
+                migrate_now,
+                migrate_ask,
                 fake_fail,
                 show_detail,
                 show_doc,

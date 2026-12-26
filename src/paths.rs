@@ -58,21 +58,29 @@ pub fn resolve(data_root: &Path, logical: &str) -> PathBuf {
     }
 }
 
-/// 目录总字节数（迁移前算总量用；跟着子目录递归，符号链接不追）。取不到就当 0。
-pub fn dir_bytes(dir: &Path) -> u64 {
-    let mut total = 0u64;
+/// 目录的 `(总字节, 文件数)`。
+///
+/// v1.90：迁移前要同时报"多大 / 多少个文件"——只有体积估不准耗时
+/// （几千个小文件的单文件开销能盖过带宽）。一次遍历一起数，别走两遍。
+/// （v1.87 的 `dir_bytes` 已被它取代。）
+pub fn dir_stats(dir: &Path) -> (u64, u64) {
+    let mut bytes = 0u64;
+    let mut files = 0u64;
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return 0;
+        return (0, 0);
     };
     for e in rd.flatten() {
         let Ok(ft) = e.file_type() else { continue };
         if ft.is_dir() {
-            total += dir_bytes(&e.path());
+            let (b, n) = dir_stats(&e.path());
+            bytes += b;
+            files += n;
         } else if ft.is_file() {
-            total += e.metadata().map(|m| m.len()).unwrap_or(0);
+            bytes += e.metadata().map(|m| m.len()).unwrap_or(0);
+            files += 1;
         }
     }
-    total
+    (bytes, files)
 }
 
 /// 递归拷贝整棵目录树，每拷完一个文件回调一次 `(相对路径, 该文件字节, 累计字节)`。
