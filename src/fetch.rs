@@ -733,6 +733,8 @@ struct SpeedGuard {
     /// 这路的基线速度（B/s）。首块赛跑赢家直接用赛跑实测值（见 `download_progress`），
     /// 其余情况留空，由第一个完整窗口自己算出来。
     base: Option<f64>,
+    /// v1.92 D：最近一个完整采样窗口的瞬时速度（B/s），供失败文案展示；未出窗口为 0。
+    last_bps: f64,
 }
 
 impl SpeedGuard {
@@ -755,6 +757,7 @@ impl SpeedGuard {
             return false;
         }
         let inst = (now - self.bytes) as f64 / dt;
+        self.last_bps = inst;
         self.at = Instant::now();
         self.bytes = now;
         match self.base {
@@ -1129,6 +1132,47 @@ const SEG_MIN_REMAIN: u64 = 8 * 1024 * 1024;
 const SEG_MIN_CHUNK: u64 = 2 * 1024 * 1024;
 /// 总进度这么久一点没动，就判卡死、退回单连接。
 const SEG_IDLE_MS: u64 = 20_000;
+/// v1.92 C：单候选第三方直链的激进分片门槛——几 MB 的小工具包也开多路。
+const DIRECT_SEG_MIN_REMAIN: u64 = 1024 * 1024;
+const DIRECT_SEG_MIN_CHUNK: u64 = 256 * 1024;
+/// v1.92 D：单候选直链低速/断连后，同一条 URL 最多自动断点重连几次（低速与断连共享预算）。
+const DIRECT_SAME_RETRY: usize = 1;
+
+/// 分片参数档：GitHub/多候选镜像链与第三方直链的并发敏感度不同。
+#[derive(Clone, Copy)]
+struct SegProfile {
+    /// 剩余体积低于此值不分片：每条连接都要重新握手一次，摊不开。
+    min_remain: u64,
+    /// 每段至少这么大，不够就少分几条。
+    min_chunk: u64,
+    /// 最多并发连接数。
+    lanes: usize,
+}
+
+impl SegProfile {
+    /// 公益镜像链：镜像对并发敏感，沿用 v1.65 保守门槛（≥8 MB、每段≥2 MB、4 路）。
+    const GITHUB: SegProfile = SegProfile {
+        min_remain: SEG_MIN_REMAIN,
+        min_chunk: SEG_MIN_CHUNK,
+        lanes: SEGS,
+    };
+    /// 第三方直链：单连接常被国际出口限速，本机实测 4 路 Range 可把 4.6 MB 的
+    /// geek.zip 从约 11 KB/s 拉到约 80 KB/s；门槛下调到 ≥1 MB、每段≥256 KB。
+    const DIRECT: SegProfile = SegProfile {
+        min_remain: DIRECT_SEG_MIN_REMAIN,
+        min_chunk: DIRECT_SEG_MIN_CHUNK,
+        lanes: SEGS,
+    };
+}
+
+/// 按候选形态选分片档：只有「单条且非镜像」的第三方直链用激进档，其余维持保守档。
+fn seg_profile_for(cands: &[(String, bool)]) -> SegProfile {
+    if cands.len() == 1 && !cands[0].1 {
+        SegProfile::DIRECT
+    } else {
+        SegProfile::GITHUB
+    }
+}
 
 /// 分片下载的三种结局。
 enum SegOutcome {
@@ -1158,12 +1202,13 @@ fn segmented(
     timeout_ms: u32,
     halt: Halt<'_>,
     progress: &mut dyn FnMut(u64, &str),
+    prof: SegProfile,
 ) -> SegOutcome {
     let remain = size.saturating_sub(have);
-    if remain < SEG_MIN_REMAIN {
+    if remain < prof.min_remain {
         return SegOutcome::Fallback;
     }
-    let lanes = SEGS.min((remain / SEG_MIN_CHUNK) as usize);
+    let lanes = prof.lanes.min((remain / prof.min_chunk) as usize);
     if lanes < 2 {
         return SegOutcome::Fallback;
     }
@@ -1279,7 +1324,16 @@ fn segmented(
         }
     }
     // 拼接：dest 已有 have 字节，按序追加，最后把长度钉死成 size
-    let mut out = match std::fs::OpenOptions::new().write(true).open(dest) {
+    // v1.92 修复：从零开始分片时 dest 可能还不存在——单候选直链不经过首块赛跑，不会
+    // 像 GitHub 多候选那样预写前 256 KB。这里必须 create，否则 4 段全部下完后拼接打不开
+    // 成品、整体回退单连接重下，分片加速对全新下载完全失效（have>0 时文件已存在，追加即可）。
+    let mut out = match std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        // 必须保留 dest 已有字节（have>0 的续传/赛跑预写），拼接时 seek End 追加各段。
+        .truncate(false)
+        .open(dest)
+    {
         Ok(f) => f,
         Err(_) => {
             wipe();
@@ -1379,6 +1433,9 @@ pub fn download_progress(
         }
     }
     let total = cands.len();
+    // v1.92 C/D：单条且非镜像 = 第三方直链（网络孤版）。它没有镜像可换：
+    // 分片用激进档，低速/断连时走同 URL 一次重连 + 人话错误。
+    let single_direct = total == 1 && !cands[0].1;
 
     let mut start = have;
     // 赛跑实测出来的速度（B/s），给主循环第一路当看门狗基线
@@ -1413,8 +1470,9 @@ pub fn download_progress(
     // 同时下——单连接被镜像限速到 60 KB/s 时，这才是唯一能真的把带宽吃满的办法。
     // 失败/不支持（回退单连接）时 `segmented` 已把 `dest` 截回 `start`，续传不会错位。
     if asset.size > 0 && (asset.size as f64) < max_bytes as f64 && !cands.is_empty() {
+        let prof = seg_profile_for(&cands);
         match segmented(
-            &cands[0], &headers, dest, start, asset.size, timeout_ms, halt, progress,
+            &cands[0], &headers, dest, start, asset.size, timeout_ms, halt, progress, prof,
         ) {
             SegOutcome::Done(n) => {
                 crate::log::info(format!(
@@ -1436,7 +1494,14 @@ pub fn download_progress(
     // 只在"还有别的候选"时切，且一条任务最多切 `MAX_SWITCH` 次，免得来回横跳。
     let switch = std::sync::atomic::AtomicBool::new(false);
     let mut switches = 0usize;
-    for (i, (url, mirrored)) in cands.into_iter().enumerate() {
+    // v1.92 D：单候选直链没有镜像可换，低速/断连时允许同一条 URL 带 Range 自动重连
+    // 一次（低速与断连共享这一个预算，避免无限重连）。
+    let mut same_retries = 0usize;
+    let mut last_reason = String::new();
+    let mut last_bps = 0.0f64;
+    let mut i = 0usize;
+    while i < cands.len() {
+        let (url, mirrored) = cands[i].clone();
         switch.store(false, std::sync::atomic::Ordering::Relaxed);
         // 换候选之前也看一眼：用户可能在上一段里已经点了暂停
         if let Some(s) = halt.stop() {
@@ -1457,18 +1522,24 @@ pub fn download_progress(
             timeout_ms
         };
         let has_next = i + 1 < total && switches < MAX_SWITCH;
+        // 单候选直链把"还能同 URL 重连"也视作可中止当前连接的条件，让看门狗放行判决
+        let can_same = single_direct && same_retries < DIRECT_SAME_RETRY;
+        let guard_has_next = has_next || can_same;
         // 第一路手里有赛跑实测速度就直接当基线，省掉一个窗口的观察期
         let base = if i == 0 { lead_bps } else { None };
+        let speed_cell = std::cell::Cell::new(0.0f64);
         let mut guard = SpeedGuard {
             at: Instant::now(),
             bytes: start,
-            has_next,
+            has_next: guard_has_next,
             base,
+            last_bps: 0.0,
         };
         let mut cb = |n: u64| {
             if guard.has_next && guard.verdict(n) {
                 switch.store(true, std::sync::atomic::Ordering::Relaxed);
             }
+            speed_cell.set(guard.last_bps);
             progress(n, hint.as_str());
         };
         let r = net::get_to_file_progress_from(
@@ -1482,16 +1553,40 @@ pub fn download_progress(
             &mut cb,
         );
         let switched = switch.load(std::sync::atomic::Ordering::Relaxed);
+        let measured_bps = speed_cell.get();
+        if measured_bps > 0.0 {
+            last_bps = measured_bps;
+        }
         match r {
             // v1.45：太慢被看门狗喊停——分片留着，下一个候选接着写
             _ if switched => {
                 start = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
-                switches += 1;
-                errs.push(format!("{tag}速度过慢已换源"));
-                crate::log::info(format!(
-                    "镜像太慢，自动切换下一个候选：{url}（已下 {:.1} MB，第 {switches} 次切换）",
-                    start as f64 / 1048576.0
-                ));
+                if has_next {
+                    switches += 1;
+                    errs.push(format!("{tag}速度过慢已换源"));
+                    crate::log::info(format!(
+                        "镜像太慢，自动切换下一个候选：{url}（已下 {:.1} MB，第 {switches} 次切换）",
+                        start as f64 / 1048576.0
+                    ));
+                    i += 1;
+                } else if can_same {
+                    // v1.92 D：第三方直链没有下一个候选，同地址断点重连一次
+                    same_retries += 1;
+                    last_reason = "速度过慢或连接停滞".to_string();
+                    crate::log::info(format!(
+                        "直链速度过慢，自动断点重连（第 {same_retries}/{DIRECT_SAME_RETRY} 次）：{url}（已下 {:.1} MB，约 {:.0} KB/s）",
+                        start as f64 / 1048576.0,
+                        measured_bps / 1024.0
+                    ));
+                    progress(start, "网络较慢，正在重新连接并断点续传…");
+                    // 不推进 i：同一候选再来一次
+                    continue;
+                } else {
+                    // 理论不可达：has_next 与 can_same 都为 false 时看门狗不会置 switch。
+                    // 保守按普通失败推进，避免死循环。
+                    errs.push(format!("{tag}速度过慢"));
+                    i += 1;
+                }
             }
             // v1.42：被暂停 / 取消——分片保留，别再拿下一个候选去覆盖它
             Ok(d) if d.stopped() => {
@@ -1515,10 +1610,14 @@ pub fn download_progress(
                 return Ok(Downloaded::Done(d.bytes));
             }
             Ok(d) => {
-                // 明确的 HTTP 错误（404/403/…）：响应体不是资产，分片也没意义
+                // 明确的 HTTP 错误（404/403/…）：响应体不是资产，分片也没意义；
+                // 同一地址重试无意义，不做同 URL 重连。
+                let code = d.status;
                 let _ = std::fs::remove_file(dest);
                 start = 0;
-                errs.push(format!("{tag}HTTP {}", d.status));
+                last_reason = format!("HTTP {code}");
+                errs.push(format!("{tag}HTTP {code}"));
+                i += 1;
             }
             Err(e) => {
                 // v1.62：用户点了取消 / 暂停时，读循环可能因为"接收超时 1.5 s"先返回一个
@@ -1529,12 +1628,35 @@ pub fn download_progress(
                 }
                 // 超时 / 断连：保留已写下的分片，下一个候选（或下次启动）接着写
                 start = std::fs::metadata(dest).map(|m| m.len()).unwrap_or(0);
+                if can_same {
+                    // v1.92 D：第三方直链传输中断（如 WinHTTP 12002 超时），同 URL 断点重连一次
+                    same_retries += 1;
+                    last_reason = e.clone();
+                    crate::log::info(format!(
+                        "直链连接中断（{e}），自动断点重连（第 {same_retries}/{DIRECT_SAME_RETRY} 次）：{url}（已下 {:.1} MB）",
+                        start as f64 / 1048576.0
+                    ));
+                    progress(start, "连接中断，正在断点重连…");
+                    // 不推进 i：同一候选再来一次
+                    continue;
+                }
                 errs.push(format!("{tag}{e}"));
+                last_reason = e;
+                i += 1;
             }
         }
     }
     // 全军覆没：分片留着只会变成"看着像完整包"的垃圾，删掉（下次从头下）
     let _ = std::fs::remove_file(dest);
+    if single_direct {
+        let url = cands.last().map(|(u, _)| u.as_str()).unwrap_or("");
+        return Err(direct_failure_message(
+            url,
+            &last_reason,
+            last_bps,
+            same_retries > 0,
+        ));
+    }
     Err(format!("下载失败：{}", errs.join("；")))
 }
 
@@ -1570,6 +1692,51 @@ fn short_host(url: &str, mirrored: bool) -> String {
     let rest = url.split("://").nth(1).unwrap_or(url);
     let host = rest.split('/').next().unwrap_or(rest);
     format!("镜像 {host}")
+}
+
+/// v1.92 D：从 URL 取主机名（去掉协议、路径与可能的 userinfo），供直链失败文案使用。
+fn host_of_url(url: &str) -> String {
+    let rest = url.split("://").nth(1).unwrap_or(url);
+    let authority = rest.split('/').next().unwrap_or(rest);
+    authority
+        .rsplit('@')
+        .next()
+        .unwrap_or(authority)
+        .to_string()
+}
+
+/// v1.92 D：第三方直链（单候选）彻底失败时的人话错误。
+///
+/// 传输类失败（超时/断连/低速）给出代理与手动下载建议；明确的 HTTP 状态码错误
+/// （404/403 等）重试同地址无意义，提示地址本身可能失效或需要浏览器访问。
+fn direct_failure_message(url: &str, reason: &str, bps: f64, retried: bool) -> String {
+    let host = host_of_url(url);
+    let host = if host.is_empty() {
+        "该站点"
+    } else {
+        host.as_str()
+    };
+    if let Some(code) = reason
+        .strip_prefix("HTTP ")
+        .and_then(|c| c.trim().parse::<u16>().ok())
+    {
+        return format!(
+            "下载失败：{host} 返回 HTTP {code}，这个下载地址可能已失效、需要浏览器访问或有防盗链，请核对链接后重试"
+        );
+    }
+    let speed = if bps > 0.0 {
+        format!("（近期速度约 {:.0} KB/s）", bps / 1024.0)
+    } else {
+        String::new()
+    };
+    let retry_note = if retried {
+        "已自动断点重连 1 次仍未恢复；"
+    } else {
+        ""
+    };
+    format!(
+        "下载失败：{host} 连接缓慢或中断{speed}，{retry_note}通常是当前网络到该站点较慢或被限流。建议开启系统代理后重试，或用浏览器/下载工具手动下载该文件，再通过「从本地文件新建」导入。原始错误：{reason}"
+    )
 }
 
 /// 把下载到的东西摊到 `work` 目录：zip 解压，其它（单 exe）直接复制
@@ -2145,6 +2312,7 @@ mod tests {
             10_000,
             Halt::new(&pause, &cancel),
             &mut |_, _| {},
+            SegProfile::GITHUB,
         );
         match r {
             SegOutcome::Done(n) => assert_eq!(n, len, "总长应等于资产体积"),
@@ -2191,6 +2359,7 @@ mod tests {
             10_000,
             Halt::new(&pause, &cancel),
             &mut |_, _| {},
+            SegProfile::GITHUB,
         );
         assert!(
             matches!(r, SegOutcome::Fallback),
@@ -2239,6 +2408,7 @@ mod tests {
             bytes,
             has_next,
             base,
+            last_bps: 0.0,
         }
     }
     const KB: f64 = 1024.0;
@@ -2449,6 +2619,315 @@ mod tests {
                 .any(|r| r == &format!("Range: bytes={got}-")),
             "续传必须带 Range: bytes={got}-，实际 {ranges:?}"
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // ---- v1.92 C/D：第三方直链分片 + 低速/断连重连 --------------------------------
+
+    #[test]
+    fn seg_profile_picks_direct_only_for_single_non_mirror() {
+        let direct = vec![("https://x.test/a.zip".to_string(), false)];
+        assert!(
+            matches!(seg_profile_for(&direct), p if p.min_remain == 1024 * 1024),
+            "单条非镜像直链用激进档"
+        );
+        let gh = vec![
+            ("https://mirror.test/a.zip".to_string(), true),
+            ("https://github.com/o/r/a.zip".to_string(), false),
+        ];
+        assert!(
+            matches!(seg_profile_for(&gh), p if p.min_remain == 8 * 1024 * 1024),
+            "多候选（镜像链）维持保守档"
+        );
+        // 只有一条但被标成镜像（理论上不会出现）也走保守档
+        let one_mirror = vec![("https://m.test/a.zip".to_string(), true)];
+        assert!(matches!(
+            seg_profile_for(&one_mirror),
+            p if p.min_remain == 8 * 1024 * 1024
+        ));
+    }
+
+    #[test]
+    fn host_of_url_strips_scheme_path_and_userinfo() {
+        assert_eq!(
+            host_of_url("https://geekuninstaller.com/geek.zip"),
+            "geekuninstaller.com"
+        );
+        assert_eq!(
+            host_of_url("http://user:pw@127.0.0.1:7897/a"),
+            "127.0.0.1:7897"
+        );
+        assert_eq!(host_of_url("not-a-url"), "not-a-url");
+    }
+
+    #[test]
+    fn direct_failure_message_distinguishes_transport_and_http() {
+        let transport = direct_failure_message(
+            "https://geekuninstaller.com/geek.zip",
+            "读取响应失败（WinHTTP 12002，请求超时）",
+            11.0 * 1024.0,
+            true,
+        );
+        assert!(transport.starts_with("下载失败"));
+        assert!(transport.contains("geekuninstaller.com"));
+        assert!(transport.contains("代理"));
+        assert!(transport.contains("重连 1 次"));
+        assert!(transport.contains("11 KB/s"), "应带实测速度：{transport}");
+
+        let http = direct_failure_message("https://x.test/a.zip", "HTTP 404", 0.0, false);
+        assert!(http.contains("HTTP 404"));
+        assert!(http.contains("失效"));
+        assert!(!http.contains("代理"), "明确 HTTP 错误不该建议代理：{http}");
+
+        let no_retry = direct_failure_message("https://x.test/a.zip", "连接被重置", 0.0, false);
+        assert!(!no_retry.contains("重连 1 次"));
+        assert!(no_retry.contains("代理"));
+    }
+
+    /// v1.92 C：5 MB 量级的小文件直链（单候选、非镜像）也应走 4 路 Range 分片。
+    /// 用连接数 == 4 区分"真分片"与"回退单连接"；dest 预先不存在（have=0、不经过赛跑
+    /// 预写），同时回归"从零分片拼接时必须 create 成品文件"的缺陷。
+    #[test]
+    fn direct_small_file_download_uses_four_segments() {
+        use std::sync::atomic::Ordering;
+        let body: Vec<u8> = (0..5 * 1024 * 1024).map(|i| (i % 251) as u8).collect();
+        let (url, hits) = serve_multi(std::sync::Arc::new(body.clone()), true, 8);
+        let d = tmp_dir("direct-seg");
+        let dest = d.join("geek.zip");
+        let asset = Asset {
+            name: "geek.zip".into(),
+            url,
+            size: body.len() as u64,
+        };
+        let got = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 30,
+            15_000,
+            &[],
+            Halt::none(),
+            &mut |_, _| {},
+        )
+        .expect("小文件直链应下载成功");
+        assert_eq!(got, Downloaded::Done(body.len() as u64));
+        assert_eq!(
+            std::fs::read(&dest).unwrap(),
+            body,
+            "分片拼接必须逐字节一致"
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 4, "应真的开 4 条 Range 连接");
+        let left: Vec<String> = std::fs::read_dir(&d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(".seg"))
+            .collect();
+        assert!(left.is_empty(), "分片临时件没清干净：{left:?}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 前 `drops` 个连接读完请求后不回响应直接关闭（模拟连接被重置/超时），
+    /// 之后正常返回完整 body（支持 Range）。返回 (url, 已接受连接数)。
+    fn serve_drop_first(
+        body: std::sync::Arc<Vec<u8>>,
+        drops: usize,
+    ) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let addr = l.local_addr().expect("取地址");
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        std::thread::spawn(move || {
+            let mut n = 0usize;
+            for s in l.incoming() {
+                let Ok(mut s) = s else { break };
+                n += 1;
+                h2.fetch_add(1, Ordering::SeqCst);
+                let drop_this = n <= drops;
+                let body = body.clone();
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => buf.extend_from_slice(&chunk[..k]),
+                        }
+                    }
+                    if drop_this {
+                        // 不回任何响应直接 drop(s)：客户端拿到传输层错误（Err 分支）
+                        return;
+                    }
+                    let text = String::from_utf8_lossy(&buf).to_string();
+                    let range = text.lines().find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("range")
+                            .then(|| v.trim().to_string())
+                    });
+                    let (code, payload, extra) = match range {
+                        Some(r) => {
+                            let spec = r.trim_start_matches("bytes=");
+                            let (a, b) = spec.split_once('-').expect("Range 形如 a-b");
+                            let a: usize = a.parse().expect("起点");
+                            let b: usize = if b.is_empty() {
+                                body.len() - 1
+                            } else {
+                                b.parse().expect("终点")
+                            };
+                            let b = b.min(body.len() - 1);
+                            (
+                                206u16,
+                                body[a..=b].to_vec(),
+                                format!("Content-Range: bytes {a}-{b}/{}\r\n", body.len()),
+                            )
+                        }
+                        None => (200, body.to_vec(), String::new()),
+                    };
+                    let head = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Length: {}\r\n{extra}Accept-Ranges: bytes\r\nConnection: close\r\n\r\n",
+                        payload.len()
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(&payload);
+                    let _ = s.flush();
+                });
+            }
+        });
+        (format!("http://{addr}/blob"), hits)
+    }
+
+    /// v1.92 D：直链传输层失败时自动同 URL 重连一次；仍失败则给人话错误且不无限重试。
+    #[test]
+    fn direct_transport_failure_retries_once_then_explains() {
+        use std::sync::atomic::Ordering;
+        let body = std::sync::Arc::new(vec![7u8; 4096]);
+        // 所有连接都在响应前被断开
+        let (url, hits) = serve_drop_first(body, usize::MAX);
+        let d = tmp_dir("direct-drop");
+        let dest = d.join("a.zip");
+        let asset = Asset {
+            name: "a.zip".into(),
+            url,
+            size: 0,
+        };
+        let e = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            3_000,
+            &[],
+            Halt::none(),
+            &mut |_, _| {},
+        )
+        .expect_err("持续断连必须报错");
+        assert!(e.starts_with("下载失败"), "前缀：{e}");
+        assert!(e.contains("代理"), "应给出代理/手动下载建议：{e}");
+        assert!(e.contains("重连 1 次"), "应说明已自动重连：{e}");
+        let n = hits.load(Ordering::SeqCst);
+        assert!(
+            (1..=4).contains(&n),
+            "应只重连有限次（底层可能内部重试），实际连接 {n}"
+        );
+        assert!(!dest.exists(), "失败后应清理分片");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// v1.92 D：第一次连接被断开、第二次恢复时，自动重连应能把文件下完整。
+    #[test]
+    fn direct_transport_drop_then_reconnect_succeeds() {
+        use std::sync::atomic::Ordering;
+        let body: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let (url, hits) = serve_drop_first(std::sync::Arc::new(body.clone()), 1);
+        let d = tmp_dir("direct-recover");
+        let dest = d.join("b.zip");
+        // 100 KB < 直链分片门槛 1 MB，分片阶段直接跳过，只走主循环单连接
+        let asset = Asset {
+            name: "b.zip".into(),
+            url,
+            size: body.len() as u64,
+        };
+        let got = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            5_000,
+            &[],
+            Halt::none(),
+            &mut |_, _| {},
+        )
+        .expect("首次断连后自动重连应成功");
+        assert_eq!(got, Downloaded::Done(body.len() as u64));
+        assert_eq!(std::fs::read(&dest).unwrap(), body);
+        assert!(
+            hits.load(Ordering::SeqCst) >= 2,
+            "应至少有首次失败 + 重连两次连接"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// 对每个请求返回固定状态码（用于 404 等明确 HTTP 错误）。
+    fn serve_status(code: u16) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定端口");
+        let addr = l.local_addr().expect("取地址");
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let h2 = hits.clone();
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { break };
+                h2.fetch_add(1, Ordering::SeqCst);
+                std::thread::spawn(move || {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 2048];
+                    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match s.read(&mut chunk) {
+                            Ok(0) | Err(_) => break,
+                            Ok(k) => buf.extend_from_slice(&chunk[..k]),
+                        }
+                    }
+                    let reason = if code == 404 { "Not Found" } else { "Error" };
+                    let head = format!(
+                        "HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.flush();
+                });
+            }
+        });
+        (format!("http://{addr}/missing.zip"), hits)
+    }
+
+    /// v1.92 D：明确的 HTTP 404 不做同 URL 重连（重试无意义），错误文案指向地址失效。
+    #[test]
+    fn direct_http_404_is_not_retried() {
+        use std::sync::atomic::Ordering;
+        let (url, hits) = serve_status(404);
+        let d = tmp_dir("direct-404");
+        let dest = d.join("c.zip");
+        let asset = Asset {
+            name: "c.zip".into(),
+            url,
+            size: 0,
+        };
+        let e = download_progress(
+            &asset,
+            &dest,
+            None,
+            1 << 20,
+            3_000,
+            &[],
+            Halt::none(),
+            &mut |_, _| {},
+        )
+        .expect_err("404 必须报错");
+        assert!(e.contains("HTTP 404"), "{e}");
+        assert!(!e.contains("代理"), "HTTP 错误不该建议代理：{e}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1, "404 不应自动重连");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

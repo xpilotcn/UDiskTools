@@ -55,7 +55,6 @@ pub const BUILD_DATE: &str = env!("UDT_BUILD_DATE");
 /// 当前版本号（`Cargo.toml`），顶栏与「关于」共用同一处来源。
 pub const BUILD_DATE_VER: &str = env!("CARGO_PKG_VERSION");
 
-
 /// 控制台接驳：GUI 子系统下标准句柄默认无效，命令行模式的输出会石沉大海。
 /// 这里的策略是——有控制台就附着（从 pwsh/cmd 里跑 `--check-update` 能直接看到结果），
 /// 没有就按需新开一个；纯双击（无参数）什么都不做，保持零窗口。
@@ -180,9 +179,7 @@ fn main() -> eframe::Result {
             "  --compare DIR     与另一块 U 盘的清单对比（DIR = 根目录或它的 data/catalog.json），只读"
         );
         println!("                    配合 --json 输出结构化结果；退出码 0=一致 1=有差异 2=读失败");
-        println!(
-            "  --view NAME       large | small | detail（本次运行覆盖偏好，不写盘）"
-        );
+        println!("  --view NAME       large | small | detail（本次运行覆盖偏好，不写盘）");
         println!("  --page NAME       home = 启动就在硬件信息页；wall = 全部软件（默认，不写盘）");
         println!("  --icon-size N     大图标视图档位 64 | 48 | 32");
         println!("  --dpi F           强制缩放系数（如 1.25 / 1.5 / 2.0），用于高 DPI 布局校验");
@@ -2116,6 +2113,19 @@ fn run_check_lib(root: &std::path::Path, json_out: bool) -> i32 {
     }
 }
 
+/// v1.94.0：打印被「停止升级」跳过的包（CLI 检查 / 应用各入口共用同一口径）
+fn print_stopped(stopped: &[(String, String)]) {
+    if stopped.is_empty() {
+        return;
+    }
+    let names = stopped
+        .iter()
+        .map(|(_, n)| n.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    println!("停止升级：已跳过 {} 个包（{names}）", stopped.len());
+}
+
 fn run_check_update(root: &std::path::Path, url: &str, json_out: bool) -> i32 {
     let extras = settings::Settings::load(root).extra_sources;
     let local = model::Catalog::load(root).0;
@@ -2199,6 +2209,8 @@ fn run_check_update(root: &std::path::Path, url: &str, json_out: bool) -> i32 {
                 println!("直链包：{added} 个有更新 / {based} 个记录基线 / {skipped} 个无法探测");
             }
             save_direct_baselines(root, &local, &baselines);
+            let stopped = updater::split_stopped_changes(&mut plan, &local.packages);
+            print_stopped(&stopped);
             print_plan(&plan, r.catalog.packages.len(), &r.origins)
         }
         Err(e) => {
@@ -2219,6 +2231,8 @@ fn run_check_update(root: &std::path::Path, url: &str, json_out: bool) -> i32 {
                 );
                 save_direct_baselines(root, &local, &baselines);
                 log::warn(format!("CLI 检查更新：源失败（{e}），改用直链探测"));
+                let stopped = updater::split_stopped_changes(&mut plan, &local.packages);
+                print_stopped(&stopped);
                 return print_plan(&plan, 0, &std::collections::HashMap::new());
             }
             let _ = (added, based);
@@ -2282,6 +2296,20 @@ fn run_apply_update(
         return 1;
     }
 
+    // v1.94.0：--only 指定的包若勾选「停止升级」，在任何联网拉源 / 直链探测 / 下载
+    // 之前直接跳过（--force 也不绕过；即使订阅源拉取失败，这条拦截也照常生效）。
+    if let Some(id) = only {
+        let stopped_one = local
+            .packages
+            .iter()
+            .find(|p| p.id == id)
+            .is_some_and(|p| p.stop_update());
+        if stopped_one {
+            println!("「{id}」已设置停止升级，已跳过；如需更新请先在编辑软件包中取消勾选。");
+            return 3;
+        }
+    }
+
     let token = cred::load_token(root);
     if let Some(t) = &token {
         println!("凭据：已加载（{}）", cred::mask(t));
@@ -2318,6 +2346,11 @@ fn run_apply_update(
     let (_, _, skipped_direct) = direct::augment(&mut plan, &local, 12_000);
     if skipped_direct > 0 {
         println!("直链包：{skipped_direct} 个无法探测（网络或服务器不支持 HEAD）");
+    }
+    // v1.94.0：批量应用时剔除停止升级的包（--only 已在上面单独拦截，避免无关汇总）
+    if only.is_none() {
+        let stopped = updater::split_stopped_changes(&mut plan, &local.packages);
+        print_stopped(&stopped);
     }
     println!("比对结果：{}", plan.summary());
 

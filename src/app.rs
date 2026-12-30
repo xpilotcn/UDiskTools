@@ -152,6 +152,8 @@ struct Editor {
     ref_mode: bool,
     /// v1.47：更新这个包时是否保留旧版本（落到 extra.keep_old，优先于全局设置）
     keep_old: bool,
+    /// v1.94.0：停止升级（落到 extra.stop_update）：勾选后所有检查更新入口跳过此包
+    stop_update: bool,
     /// 引用模式下的外部目录（绝对路径）
     ref_path: String,
     /// v1.25 一键导入：粘在这里的 GitHub 项目地址
@@ -174,6 +176,8 @@ struct ProgDraft {
     src_type: String,
     /// type=github 时的 `owner/name`
     src_repo: String,
+    /// type=direct 时的第三方直链地址（source.url）
+    src_url: String,
     /// manual/none 时必须写一句来源说明
     src_note: String,
 }
@@ -210,6 +214,7 @@ impl ProgDraft {
                 if t.is_empty() { "none".to_string() } else { t }
             },
             src_repo: get("repo"),
+            src_url: get("url"),
             src_note: get("reason"),
         }
     }
@@ -225,6 +230,7 @@ impl ProgDraft {
             default: false,
             src_type: "none".to_string(),
             src_repo: String::new(),
+            src_url: String::new(),
             src_note: String::new(),
         }
     }
@@ -378,12 +384,28 @@ pub struct App {
     catalog: Catalog,
     origin: Origin,
     hw: sysinfo::Snapshot,
-    /// v1.50：`apps/` 目录的总字节与文件数（后台线程算，见 `start_apps_stat`）
-    apps_stat: Option<(u64, u64)>,
-    apps_rx: Option<std::sync::mpsc::Receiver<(u64, u64)>>,
-    apps_at: Option<Instant>,
+    /// v1.91：apps 目录总字节（先读 data/apps_size.json 缓存秒显，后台重算后覆盖）
+    apps_total: Option<u64>,
+    /// v1.91：在途的 apps 总大小扫描结果通道
+    apps_total_rx: Option<std::sync::mpsc::Receiver<u64>>,
+    /// v1.91：上次扫描完成时刻（调试 / 防抖用）
+    apps_total_at: Option<Instant>,
+    /// v1.91：下一次自动扫描的最早时刻（启动延迟 / 事件防抖）；None = 不安排
+    apps_total_next: Option<Instant>,
+    /// v1.91：扫描期间又发生增删改，完成后需补扫一次
+    apps_total_dirty: bool,
+    /// v1.91：当前识别到的 apps 根路径（变化时重新认盘型、重载缓存、重新排程）
+    apps_root_seen: Option<PathBuf>,
+    /// v1.91：apps 根所在盘是否可移动（U 盘 / USB 移动硬盘）；None = 尚未识别
+    apps_removable: Option<bool>,
+    /// v1.91：apps 根盘符（与数据盘不同时状态栏加后缀）
+    apps_letter: Option<char>,
     /// v1.84：「刷新」时后台重扫每包体积的结果通道（`(id → 字节), 变化数, 缺目录数`）
     rescan_rx: Option<std::sync::mpsc::Receiver<RescanMsg>>,
+    /// v1.90.1：启动后静默核对一次各包体积的最早执行时刻（None = 已完成 / 无需执行）
+    startup_rescan_at: Option<Instant>,
+    /// v1.90.1：当前这轮 rescan 是否为启动静默核对（true = 不弹 Toast、不覆盖状态栏）
+    rescan_silent: bool,
     /// v1.88：批量「把简介刷成 GitHub 仓库 About」的后台任务（见 `start_desc_sync`）
     desc_sync: Option<DescSync>,
     /// v1.88：本会话里已经自动补过简介的包（同一个包别反复联网）
@@ -866,12 +888,70 @@ struct LibScan {
     rows: Vec<LibRow>,
     /// 没有上游来源的孤版（不检查）
     skipped: Vec<String>,
+    /// v1.94.0：用户勾选「停止升级」、在构造检查任务前就跳过的包名（不联网、不计入 total）
+    stopped: Vec<String>,
     /// v1.75：上游有新 tag 但这版没有 Windows 资产——单独记一处，面板里点开能看是哪些包
     noasset: Vec<(String, String, String)>,
     failed: Vec<(String, String)>,
     t0: Instant,
     /// 收尾（排序 + 写状态栏 + 写日志）只做一次：rx 断连后每帧都会读到 Disconnected
     reported: bool,
+}
+
+/// v1.94.1：软件库更新面板进度区在 `total=0`（没有联网任务）时该行该显示什么。
+///
+/// 停止升级的包与无上游来源的孤版都在构造联网任务前被剔除，`total` 为 0 但本轮并非
+/// 「还没检查」：只要二者之一非空，就返回 `(文案, 是否用警示色)`；两者都为 0（从未
+/// 检查、或空库）返回 `None`，由调用方保留原「还没检查」。纯函数，便于单测。
+fn zero_scan_hint(n_stop: usize, n_skip: usize) -> Option<(String, bool)> {
+    if n_stop == 0 && n_skip == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = Vec::new();
+    if n_stop > 0 {
+        parts.push(format!("停止升级 {n_stop} 个"));
+    }
+    if n_skip > 0 {
+        parts.push(format!("无来源 {n_skip} 个"));
+    }
+    // 有停止包时用警示色（与下方「已停止升级」行一致）；仅孤版用中性色。
+    let warn = n_stop > 0;
+    Some((format!("无需联网检查（{}）", parts.join("、")), warn))
+}
+
+#[cfg(test)]
+mod zero_scan_hint_tests {
+    use super::zero_scan_hint;
+
+    #[test]
+    fn no_skipped_keeps_placeholder() {
+        assert!(zero_scan_hint(0, 0).is_none());
+    }
+
+    #[test]
+    fn only_stopped_is_warning() {
+        let (hint, warn) = zero_scan_hint(1, 0).expect("应有文案");
+        assert!(warn);
+        assert!(hint.contains("无需联网检查"));
+        assert!(hint.contains("停止升级 1 个"));
+        assert!(!hint.contains("无来源"));
+    }
+
+    #[test]
+    fn only_orphan_is_muted() {
+        let (hint, warn) = zero_scan_hint(0, 2).expect("应有文案");
+        assert!(!warn);
+        assert!(hint.contains("无来源 2 个"));
+        assert!(!hint.contains("停止升级"));
+    }
+
+    #[test]
+    fn mixed_lists_both_and_warns() {
+        let (hint, warn) = zero_scan_hint(3, 4).expect("应有文案");
+        assert!(warn);
+        assert!(hint.contains("停止升级 3 个"));
+        assert!(hint.contains("无来源 4 个"));
+    }
 }
 
 /// 一条"可以升级"的记录
@@ -1290,6 +1370,7 @@ impl App {
                 done: total,
                 rows,
                 skipped: vec!["（示例）没有上游来源的孤版".to_string()],
+                stopped: Vec::new(),
                 noasset: Vec::new(),
                 failed: Vec::new(),
                 t0: Instant::now(),
@@ -1298,15 +1379,29 @@ impl App {
         } else {
             None
         };
+        // v1.91：apps 总大小——先读缓存秒显，再按盘型安排首次后台统计（固定盘 5 秒 / U 盘 30 秒）
+        let apps_root0 = crate::paths::apps_root(&root);
+        let apps_removable0 = sysinfo::is_removable_path(&apps_root0);
+        let apps_letter0 = sysinfo::disk_of(&apps_root0).map(|d| d.letter);
+        let apps_cache0 = load_apps_size_cache(&root, &apps_root0);
+        let apps_delay0 = if apps_removable0 { 30 } else { 5 };
         let mut app = App {
             root,
             catalog,
             origin,
             hw: sysinfo::collect(),
-            apps_stat: None,
-            apps_rx: None,
-            apps_at: None,
+            apps_total: apps_cache0,
+            apps_total_rx: None,
+            apps_total_at: None,
+            apps_total_next: Some(Instant::now() + Duration::from_secs(apps_delay0)),
+            apps_total_dirty: false,
+            apps_root_seen: Some(apps_root0),
+            apps_removable: Some(apps_removable0),
+            apps_letter: apps_letter0,
             rescan_rx: None,
+            // v1.90.1：首帧后 4 秒做一次静默体积核对（忙时自动顺延，见 poll_startup_rescan）
+            startup_rescan_at: Some(Instant::now() + Duration::from_secs(4)),
+            rescan_silent: false,
             desc_sync: None,
             desc_asked: std::collections::HashSet::new(),
             desc_want_all: false,
@@ -1824,7 +1919,11 @@ impl App {
         // 自测钩子 --migrate-now DIR：置 mig_auto 后照样走续做逻辑，只是不问直接跑
         app.mig_auto = args.migrate_now.is_some();
         app.resume_migration(ctx);
-        if let Some(to) = args.migrate_now.clone().or_else(|| args.migrate_ask.clone()) {
+        if let Some(to) = args
+            .migrate_now
+            .clone()
+            .or_else(|| args.migrate_ask.clone())
+        {
             app.ask_migrate(to);
         }
 
@@ -2554,6 +2653,10 @@ impl App {
                 if let Err(e) = self.catalog.save(&self.root) {
                     crate::log::warn(format!("补下载后写清单失败：{e}"));
                 }
+                // v1.90.1：补下载把文件补回 apps 后量一次，大小列不再留空
+                self.refresh_pkg_size(&id);
+                // v1.91：补下载落盘后刷新 apps 总大小
+                self.request_apps_total_refresh();
                 self.rebuild();
                 self.pump_fill(ctx);
             }
@@ -2590,6 +2693,21 @@ impl App {
             self.status = "只读模式：不能更新软件包".to_string();
             return;
         }
+        // v1.94.0：停止升级包在任何网络检查 / 扫描状态之前直接拦截（1B：右键单包也跳过）
+        let stopped_name = self
+            .catalog
+            .packages
+            .get(idx)
+            .filter(|p| p.stop_update())
+            .map(|p| p.name.clone());
+        if let Some(name) = stopped_name {
+            let msg =
+                format!("「{name}」已设置停止升级，已跳过检测；如需检查请先在编辑软件包中取消勾选");
+            self.status = msg.clone();
+            self.toast = Some((msg, Instant::now()));
+            ctx.request_repaint();
+            return;
+        }
         let Some(pkg) = self.catalog.packages.get(idx) else {
             return;
         };
@@ -2618,6 +2736,7 @@ impl App {
                 done: 1,
                 rows: Vec::new(),
                 skipped: vec![name.clone()],
+                stopped: Vec::new(),
                 noasset: Vec::new(),
                 failed: Vec::new(),
                 t0: Instant::now(),
@@ -2673,6 +2792,7 @@ impl App {
             done: 0,
             rows: Vec::new(),
             skipped: Vec::new(),
+            stopped: Vec::new(),
             noasset: Vec::new(),
             failed: Vec::new(),
             t0: Instant::now(),
@@ -2715,6 +2835,19 @@ fn one_check_outcome(change: &updater::PkgChange) -> Option<String> {
         )),
         updater::Kind::New => Some(format!("「{}」是源里新增的条目，本地已有记录", change.name)),
     }
+}
+
+/// v1.92 B：下载中心失败任务点「重试」时的入口选择。
+///
+/// 第三方直链（网络孤版，`DlJob.direct = Some(url)`）必须回到直链导入；
+/// 只有 GitHub 仓库任务（`direct = None`）才按 owner/name 走仓库解析。
+/// 与「继续」`resume_import`、「取消」`discard_import` 的分派口径保持一致。
+#[derive(Debug, PartialEq, Eq)]
+enum RetryRoute {
+    /// 同一条直链 URL 重新走网络孤版导入
+    NetImport(String),
+    /// 按 GitHub 仓库 owner/name 重新导入
+    GhImport,
 }
 
 impl App {
@@ -2990,6 +3123,8 @@ impl App {
                     self.upd = UpdState::Idle;
                     // v1.83：清单已变，旧的单包检查锁定一并作废
                     self.pending_check = None;
+                    // v1.91：批量更新有包落盘，防抖刷新 apps 总大小
+                    self.request_apps_total_refresh();
                 }
                 crate::log::info(format!("应用更新完成：成功 {ok}，失败 {fail}"));
                 for l in &lines {
@@ -3263,6 +3398,15 @@ impl App {
         ctx.request_repaint();
     }
 
+    /// v1.92 B：失败任务重试走哪个入口的纯决策（无 UI / 无网络，便于回归）。
+    /// 带 direct URL 的网络孤版任务走直链导入，其余按 GitHub 仓库导入。
+    fn retry_route(direct: Option<&str>) -> RetryRoute {
+        match direct {
+            Some(url) => RetryRoute::NetImport(url.to_string()),
+            None => RetryRoute::GhImport,
+        }
+    }
+
     /// v1.46：把一条**已结束且失败/被取消**的任务原样再提交一次。
     ///
     /// 三种任务的重来方式不同：导入要重跑 `ghimport`（继续用 `gh_queue` 排队），
@@ -3280,12 +3424,24 @@ impl App {
             }
             let repo = self.dl[pos].repo.clone();
             let cat = self.dl[pos].cat.clone();
+            // v1.92 B：第三方直链（网络孤版）任务失败后，重试必须回到直链导入入口；
+            // 以前无条件按 GitHub 仓库解析，整条 URL 被当成 owner/name 报错。
+            // 与「继续」resume_import、「取消」discard_import 的分派保持一致。
+            let direct = self.dl[pos].direct.clone();
             if let Some(j) = self.dl[pos].journal.clone() {
                 resume::clear(&self.root, &j);
             }
             self.dl.remove(pos);
-            crate::log::info(format!("重试 GitHub 导入：{repo}"));
-            self.spawn_gh_import(ctx, repo, cat);
+            match Self::retry_route(direct.as_deref()) {
+                RetryRoute::NetImport(url) => {
+                    crate::log::info(format!("重试网络孤版导入：{url}"));
+                    self.start_net_import(ctx, &url, &cat);
+                }
+                RetryRoute::GhImport => {
+                    crate::log::info(format!("重试 GitHub 导入：{repo}"));
+                    self.spawn_gh_import(ctx, repo, cat);
+                }
+            }
             return;
         }
         if let Some(pos) = self.var.iter().position(|j| j.id == id) {
@@ -3411,6 +3567,8 @@ impl App {
                         self.just_updated.insert(pkg_id.clone());
                         self.icons.clear();
                         self.rebuild();
+                        // v1.91：单包更新落盘，防抖刷新 apps 总大小
+                        self.request_apps_total_refresh();
                         // v1.45：更新完就从"可升级"列表里摘掉，别让它继续标着 old → new
                         if let Some(l) = self.lib.as_mut() {
                             l.rows.retain(|r| r.pkg_id != pkg_id);
@@ -4249,6 +4407,10 @@ impl App {
         self.icons.clear();
         self.rebuild();
         self.just_updated.insert(id.clone());
+        // v1.90.1：导入即量一次真实体积，避免大小列新包先显示「—」（与变体下载同一套口径）
+        self.refresh_pkg_size(&id);
+        // v1.91：新包落盘，固定盘防抖刷新状态栏 apps 总大小（U 盘按策略不自动重扫）
+        self.request_apps_total_refresh();
         Ok((id, name))
     }
 
@@ -4546,7 +4708,13 @@ impl App {
         // (pkg_id, name, 本地版本, 上游仓库)
         let mut tasks: Vec<LibTask> = Vec::new();
         let mut skipped: Vec<String> = Vec::new();
+        // v1.94.0：停止升级的包不联网、不进任务，只在收尾汇总里计数
+        let mut stopped: Vec<String> = Vec::new();
         for p in &self.catalog.packages {
+            if p.stop_update() {
+                stopped.push(p.name.clone());
+                continue;
+            }
             let repos = Self::pkg_repos(p);
             if repos.is_empty() {
                 skipped.push(p.name.clone());
@@ -4634,6 +4802,7 @@ impl App {
             done: 0,
             rows: Vec::new(),
             skipped,
+            stopped,
             noasset: Vec::new(),
             failed: Vec::new(),
             t0: Instant::now(),
@@ -4753,6 +4922,13 @@ impl App {
             } else {
                 format!("软件库更新：{n} 个包有新版本（{f} 个查询失败）")
             };
+            // v1.94.0：停止升级的包在构造任务前已剔除，这里单独汇总，避免和"无上游孤版"混淆
+            let ns = lib.stopped.len();
+            if ns > 0 {
+                self.status
+                    .push_str(&format!("；已跳过 {ns} 个停止升级的软件"));
+                crate::log::info(format!("停止升级跳过 {ns} 个：{}", lib.stopped.join("、")));
+            }
             crate::log::info(format!(
                 "软件库更新检查完成：{} 个待更新 / {} 个已最新 / {} 个无上游 / {} 个上游这版无 Windows 资产 / {f} 个失败，用时 {:.1}s",
                 n,
@@ -4916,7 +5092,7 @@ impl App {
                         ui.separator();
 
                         let scanning = self.lib.as_ref().is_some_and(|l| l.done < l.total);
-                        let (total, done, n_rows, n_skip, n_none, n_fail) = match &self.lib {
+                        let (total, done, n_rows, n_skip, n_none, n_fail, n_stop) = match &self.lib {
                             Some(l) => (
                                 l.total,
                                 l.done,
@@ -4924,8 +5100,9 @@ impl App {
                                 l.skipped.len(),
                                 l.noasset.len(),
                                 l.failed.len(),
+                                l.stopped.len(),
                             ),
-                            None => (0, 0, 0, 0, 0, 0),
+                            None => (0, 0, 0, 0, 0, 0, 0),
                         };
 
                         // ---- 工具行：扫描进度 + 全部更新 / 重新检查
@@ -5053,11 +5230,33 @@ impl App {
                                         }
                                         bar_resp.on_hover_text(format!("已检查 {done} / 共 {total} 个包"));
                                     } else {
-                                        ui.label(
-                                            egui::RichText::new("还没检查")
-                                                .size(theme::fs(10.5))
-                                                .color(p.muted),
-                                        );
+                                        // v1.94.1：total=0 且有停止升级 / 无来源孤版时，本轮在构造
+                                        // 联网任务前就已全部剔除，不能再固定显示「还没检查」，否则与
+                                        // 下方跳过汇总、状态栏结论矛盾；两者都为 0（从未检查 / 空库）
+                                        // 时保留原文案。
+                                        match zero_scan_hint(n_stop, n_skip) {
+                                            Some((hint, warn)) => {
+                                                let color = if warn { p.warn } else { p.muted };
+                                                let hover = if warn {
+                                                    "这些包在检查前就被跳过：勾选「停止升级」的包不联网、不参与更新检查；没有官方/GitHub 来源的孤版也无法检查。取消「停止升级」并保存后即可恢复检查。"
+                                                } else {
+                                                    "这些包没有官方/GitHub 来源（孤版或手工导入），无法联网检查；可在编辑软件包中补全更新来源。"
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(hint)
+                                                        .size(theme::fs(10.5))
+                                                        .color(color),
+                                                )
+                                                .on_hover_text(hover);
+                                            }
+                                            None => {
+                                                ui.label(
+                                                    egui::RichText::new("还没检查")
+                                                        .size(theme::fs(10.5))
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        }
                                     }
                                 },
                             );
@@ -5344,6 +5543,27 @@ impl App {
                                         ))
                                         .size(theme::fs(9.5))
                                         .color(p.muted),
+                                    );
+                                }
+                                // v1.94.0：停止升级的包单独一行（警示色，区别于"无来源孤版"）
+                                let stopped_names = self
+                                    .lib
+                                    .as_ref()
+                                    .map(|l| l.stopped.clone())
+                                    .unwrap_or_default();
+                                if !stopped_names.is_empty() {
+                                    let n_stop = stopped_names.len();
+                                    let names = stopped_names.join("、");
+                                    ui.add_space(4.0);
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "已停止升级，跳过 {n_stop} 个：{names}"
+                                        ))
+                                        .size(theme::fs(9.5))
+                                        .color(p.warn),
+                                    )
+                                    .on_hover_text(
+                                        "这些包在编辑软件包里勾选了「停止升级」；取消勾选并保存后即可恢复检查。",
                                     );
                                 }
                                 if n_none > 0 {
@@ -5887,8 +6107,21 @@ impl App {
     fn poll_update(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.upd_rx else { return };
         match rx.try_recv() {
-            Ok(Ok((plan, note, remote, probes, origins))) => {
+            Ok(Ok((mut plan, note, remote, probes, origins))) => {
+                // v1.94.0：源同步计划先剔除停止升级包，后续静默更新 / 单包锁定 / 状态汇总都不含它们
+                let stopped =
+                    crate::updater::split_stopped_changes(&mut plan, &self.catalog.packages);
                 self.status = format!("远程源：{}", plan.summary());
+                if !stopped.is_empty() {
+                    let names = stopped
+                        .iter()
+                        .map(|(_, n)| n.as_str())
+                        .collect::<Vec<_>>()
+                        .join("、");
+                    crate::log::info(format!("源同步停止升级跳过 {} 个：{names}", stopped.len()));
+                    self.status
+                        .push_str(&format!("；已跳过 {} 个停止升级的软件", stopped.len()));
+                }
                 crate::log::info(format!("源同步：{}（{note}）", plan.summary()));
                 // FR-13.12：记下附加源补进来的包，更新面板上标"来源"
                 self.src_origins = origins;
@@ -5929,8 +6162,19 @@ impl App {
                     match change {
                         Some(change) => self.apply_one_change(ctx, &id, &change),
                         None => {
-                            self.status =
+                            let stopped = self
+                                .catalog
+                                .packages
+                                .iter()
+                                .find(|p| p.id == id)
+                                .is_some_and(|p| p.stop_update());
+                            self.status = if stopped {
+                                format!(
+                                    "「{name}」已设置停止升级，已跳过；如需检查请先在编辑软件包中取消勾选"
+                                )
+                            } else {
                                 format!("「{name}」没有可检测的上游来源（孤本 / 手工导入）")
+                            };
                         }
                     }
                 }
@@ -6189,7 +6433,7 @@ impl App {
         // 在界面线程里逐包递归会把点击"刷新"变成一次明显卡顿。
         self.icons.clear();
         self.rebuild();
-        self.start_rescan(ctx);
+        self.start_rescan(ctx, false);
 
         // ③ 说清楚在干什么（结果由后台线程回报后补全）
         let (n, c) = (self.catalog.packages.len(), self.catalog.categories.len());
@@ -6203,10 +6447,11 @@ impl App {
     ///
     /// 线程里跑的是同一份 `rescan_pkg_sizes`（纯函数、带单测），
     /// 回来只把「id → 新体积」和两个计数交回界面线程，写盘与重建都在主线程做。
-    fn start_rescan(&mut self, ctx: &egui::Context) {
+    fn start_rescan(&mut self, ctx: &egui::Context, silent: bool) {
         if self.readonly {
             return;
         }
+        self.rescan_silent = silent;
         let root = self.root.clone();
         let mut pkgs = self.catalog.packages.clone();
         let ctx2 = ctx.clone();
@@ -6225,20 +6470,29 @@ impl App {
         });
     }
 
-    /// 收后台体积重扫的结果：写回清单、落盘、重建界面、给出 toast
+    /// 收后台体积重扫的结果：写回清单、落盘、重建界面；手动刷新给 toast，启动静默核对只记日志
     fn poll_rescan(&mut self) {
-        let Some(rx) = &self.rescan_rx else {
+        // 先把接收结果取成 owned，避免借用 self.rescan_rx 期间再改字段
+        let recv = self.rescan_rx.as_ref().map(|rx| rx.try_recv());
+        let Some(recv) = recv else {
             return;
         };
-        let Ok(RescanMsg {
+        let RescanMsg {
             sizes,
             resized,
             missing,
-        }) = rx.try_recv()
-        else {
-            return;
+        } = match recv {
+            Ok(m) => m,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.rescan_rx = None;
+                self.rescan_silent = false;
+                return;
+            }
         };
         self.rescan_rx = None;
+        let silent = self.rescan_silent;
+        self.rescan_silent = false;
         for (id, bytes) in sizes {
             if let Some(p) = self.catalog.packages.iter_mut().find(|p| p.id == id)
                 && bytes > 0
@@ -6257,6 +6511,14 @@ impl App {
         }
         self.rebuild();
 
+        if silent {
+            // v1.90.1：启动后的自动核对只补数据，不抢状态栏文案、不弹 Toast
+            crate::log::info(format!(
+                "启动后台体积核对完成：{resized} 个体积更新，{missing} 个目录缺失"
+            ));
+            return;
+        }
+
         let (n, c) = (self.catalog.packages.len(), self.catalog.categories.len());
         let mut msg = format!("已刷新：{n} 个包 / {c} 个分类");
         if resized > 0 {
@@ -6268,6 +6530,45 @@ impl App {
         self.status = msg.clone();
         self.toast = Some((msg, Instant::now()));
         crate::log::info("手动刷新完成（后台体积重扫）");
+    }
+
+    /// v1.90.1：启动后静默核对一次各包真实体积。
+    ///
+    /// 旧清单里部分包没有 `size_bytes`（GitHub/直链/手工导入、补下载路径以前都不写），
+    /// 详细列表「大小」列就渲染成「—」；更新、变体下载后旧值也可能过期（实测有包记录
+    /// 22.5 MB、磁盘实际 249.7 MB）。这里复用手动刷新的后台重扫管线，启动 4 秒后跑一次，
+    /// 不弹 Toast、不覆盖状态栏；迁移 / 应用更新 / 下载 / 补下载在跑时每 5 秒顺延，
+    /// 避免和大文件 I/O 抢 U 盘带宽。
+    fn poll_startup_rescan(&mut self, ctx: &egui::Context) {
+        let Some(at) = self.startup_rescan_at else {
+            return;
+        };
+        // 手动刷新等已经在扫：本次启动任务直接作废，避免重复扫两遍
+        if self.rescan_rx.is_some() {
+            self.startup_rescan_at = None;
+            return;
+        }
+        if self.readonly || self.shot.is_some() || !self.persist_prefs {
+            self.startup_rescan_at = None;
+            return;
+        }
+        if Instant::now() < at {
+            return;
+        }
+        let busy = self.migrating()
+            || matches!(self.apply, ApplyState::Running { .. })
+            || self.dl.iter().any(|j| j.done.is_none() && !j.paused)
+            || self.upds.iter().any(|j| j.done.is_none() && !j.paused)
+            || self.var.iter().any(|j| j.done.is_none() && !j.paused)
+            || self.fill_rx.is_some()
+            || !self.gh_queue.is_empty();
+        if busy {
+            self.startup_rescan_at = Some(Instant::now() + Duration::from_secs(5));
+            return;
+        }
+        self.startup_rescan_at = None;
+        crate::log::info("启动后后台核对各包体积（静默）…");
+        self.start_rescan(ctx, true);
     }
 
     /// v1.83：窗口底部居中的反馈条，3 秒后自动消失。
@@ -6461,8 +6762,15 @@ impl App {
                     Ok(()) => {
                         let root_dir = crate::unpack::archive_root(&stage);
                         match self.import_dir_package(&cat, &stem, &root_dir) {
-                            Ok((idx, n)) => ok_names
-                                .push(format!("{}（{n} 个程序）", self.catalog.packages[idx].name)),
+                            Ok((idx, n)) => {
+                                let new_id = self.catalog.packages[idx].id.clone();
+                                ok_names.push(format!(
+                                    "{}（{n} 个程序）",
+                                    self.catalog.packages[idx].name
+                                ));
+                                // v1.90.1：手工导入也立刻量体积，大小列不留空
+                                self.refresh_pkg_size(&new_id);
+                            }
                             Err(e) => errors.push(format!("{stem}：{e}")),
                         }
                     }
@@ -6480,7 +6788,9 @@ impl App {
                     .unwrap_or_else(|| "未命名".to_string());
                 match self.import_dir_package(&cat, &name, &path) {
                     Ok((idx, n)) => {
+                        let new_id = self.catalog.packages[idx].id.clone();
                         ok_names.push(format!("{}（{n} 个程序）", self.catalog.packages[idx].name));
+                        self.refresh_pkg_size(&new_id);
                     }
                     Err(e) => errors.push(format!("{name}：{e}")),
                 }
@@ -6508,7 +6818,9 @@ impl App {
 
             match self.import_package(&cat, &pkg_name, &exes) {
                 Ok((idx, n)) => {
-                    ok_names.push(format!("{}（{n} 个程序）", self.catalog.packages[idx].name))
+                    let new_id = self.catalog.packages[idx].id.clone();
+                    ok_names.push(format!("{}（{n} 个程序）", self.catalog.packages[idx].name));
+                    self.refresh_pkg_size(&new_id);
                 }
                 Err(e) => errors.push(format!("{pkg_name}：{e}")),
             }
@@ -6521,6 +6833,8 @@ impl App {
                 cat.name,
                 ok_names.join("、")
             ));
+            // v1.91：拖入 / 选择目录导入完成，固定盘防抖刷新 apps 总大小
+            self.request_apps_total_refresh();
         }
         for e in &errors {
             crate::log::warn(format!("导入失败：{e}"));
@@ -6848,11 +7162,7 @@ impl App {
         let pkg_name = pkg.name.clone();
         let is_ref = pkg.is_reference();
         let base = self.pkg_dir(pkg_idx);
-        let exe = if PathBuf::from(&prog.exe).is_absolute() {
-            PathBuf::from(&prog.exe)
-        } else {
-            base.join(&prog.exe)
-        };
+        let exe = resolve_exe_path(&base, &prog.exe);
 
         if !exe.exists() {
             // FR-04.6：引用模式的失败原因和"文件被删了"不是一回事——盘没插/目录被移走才是常态
@@ -6887,12 +7197,8 @@ impl App {
             .unwrap_or("")
             .trim()
             .to_string();
-        let cwd = if workdir.is_empty() {
-            exe.parent().unwrap_or(&base).to_path_buf()
-        } else {
-            let p = PathBuf::from(&workdir);
-            if p.is_absolute() { p } else { base.join(p) }
-        };
+        // 与编辑器里显示的「实际工作目录」共用同一解析，保证所见即所启
+        let cwd = resolve_workdir(&base, &exe, &workdir);
         if !cwd.exists() {
             self.status = format!("工作目录不存在：{}", cwd.display());
             return;
@@ -6934,8 +7240,50 @@ impl App {
                 self.mark_launched(pkg_idx);
             }
             Err(e) => {
-                crate::log::error(format!("启动失败 {pkg_name} · {}：{e}", prog.name));
-                self.status = format!("启动失败：{e}");
+                // v1.93：os error 740（ERROR_ELEVATION_REQUIRED）= exe 清单要求管理员，
+                // 普通 CreateProcess 直接被拒。自动改走 UAC 提权重试一次；成功后回写
+                // run_as_admin，以后直接提权，不再先失败一次。用户在 UAC 点「否」（错误码 5）
+                // 或其他失败时不回写，只如实报错。
+                if is_elevation_required(&e) {
+                    crate::log::warn(format!(
+                        "普通启动被拒（需要提升，os error 740），改用管理员身份重试：{pkg_name} · {}",
+                        prog.name
+                    ));
+                    let arg_opt = if args.is_empty() {
+                        None
+                    } else {
+                        Some(args.as_str())
+                    };
+                    match crate::shell::run_as_admin(&exe, arg_opt, Some(&cwd)) {
+                        Ok(_) => {
+                            if let Some(pkg) = self.catalog.packages.get_mut(pkg_idx)
+                                && let Some(pg) = pkg.programs.get_mut(prog_idx)
+                            {
+                                pg.run_as_admin = true;
+                            }
+                            // mark_launched 统一落盘（含 admin 回写与 last_launched_at），并刷新最近列表
+                            self.mark_launched(pkg_idx);
+                            self.status = format!(
+                                "该程序需要管理员权限，已提权启动并记住：{pkg_name} · {}",
+                                prog.name
+                            );
+                            crate::log::info(format!(
+                                "启动（提权·740 兜底并回写）{pkg_name} · {}",
+                                prog.name
+                            ));
+                        }
+                        Err(ue) => {
+                            crate::log::error(format!(
+                                "提权启动失败 {pkg_name} · {}：{ue}",
+                                prog.name
+                            ));
+                            self.status = ue;
+                        }
+                    }
+                } else {
+                    crate::log::error(format!("启动失败 {pkg_name} · {}：{e}", prog.name));
+                    self.status = format!("启动失败：{e}");
+                }
             }
         }
     }
@@ -7179,6 +7527,10 @@ impl App {
         self.icons.clear();
         self.sel = None;
         self.rebuild();
+        // v1.91：文件真正移入回收站才改变 apps 占用；meta_only（仅移出清单）不触发
+        if !meta_only {
+            self.request_apps_total_refresh();
+        }
         let tail = if meta_only {
             "已从清单移除，文件原样保留".to_string()
         } else if to.as_os_str().is_empty() {
@@ -7240,6 +7592,10 @@ impl App {
             Ok(_) => {
                 self.icons.clear();
                 self.rebuild();
+                // v1.91：撤销删除把文件搬回 apps，防抖刷新总大小（纯清单撤销不触发）
+                if !u.meta_only {
+                    self.request_apps_total_refresh();
+                }
                 self.status = format!("已撤销：恢复「{name}」");
                 crate::log::info(format!("撤销删除：恢复「{name}」"));
             }
@@ -7395,6 +7751,8 @@ impl eframe::App for App {
         self.poll_upds(ui.ctx());
         self.poll_fake_finish(ui.ctx());
         self.poll_dl_autoclose(ui.ctx());
+        // v1.90.1：启动后静默补全各包体积（缺 size_bytes / 体积过期），忙时自动顺延
+        self.poll_startup_rescan(ui.ctx());
         // v1.84：「刷新」的后台体积重扫结果（写回清单 + toast）
         self.poll_rescan();
         // v1.34：托盘图标事件（左键回窗口 / 右键菜单）
@@ -7646,7 +8004,7 @@ impl eframe::App for App {
         // 现在只在真有东西在动时才按节奏刷：
         //   · 应用更新中 120 ms（进度条动画）
         //   · 有下载/变体/导入在跑 200 ms（速度、剩余时间要动）
-        //   · 其余交给各自的来源：后台线程干完活会 request_repaint（见 start_apps_stat
+        //   · 其余交给各自的来源：后台线程干完活会 request_repaint（见 start_apps_total
         //     等），toast 到期、撤销条倒计时、托盘点击也都有各自的重绘来源。
         // 留一个 3 秒兜底：万一线程漏了通知，界面也不会永远停在旧状态。
         let wait = if matches!(self.apply, ApplyState::Running { .. }) {
@@ -7931,6 +8289,8 @@ impl App {
     /// 底部状态条：左侧一句状态，右侧常驻"剩余空间条 / 分类数 / 数据目录"（参考图把状态放得很轻）
     fn status_bar(&mut self, ui: &mut egui::Ui) {
         self.refresh_disk();
+        // v1.91：apps 总大小的扫描调度放在全局状态栏，任意页面都能刷新与显示
+        self.poll_apps_total(ui.ctx());
         let p = theme::pal(ui);
         // v1.50：顶栏的「首页 / 软件库」胶囊撤掉后，当前位置改由状态栏左侧讲清楚——
         // v1.51：当前位置与包数挪到了顶栏第一行（"全部软件 ⑨"），状态栏这里
@@ -8132,44 +8492,89 @@ impl App {
                     self.undo_delete();
                 }
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new(format!(
-                        "{} 个分类 · {}",
-                        self.catalog.categories.len(),
-                        self.root.display()
-                    ))
-                    .size(theme::fs(10.5))
-                    .color(p.muted),
-                );
-                // U 盘剩余空间条：数据目录所在盘，绿色 = 已用比例
-                if let Some(d) = self.disk.clone() {
-                    ui.add_space(10.0);
-                    let used = if d.total_gb > 0.0 {
-                        (1.0 - d.free_gb / d.total_gb).clamp(0.0, 1.0) as f32
+            // v1.91：右侧「软件库 x GB/MB」（磁盘信息左边），异盘带盘符，点击手动重扫
+            let apps_text = match self.apps_total {
+                Some(b) => format!("软件库 {}", fmt_size_total(b)),
+                None => "软件库 统计中…".to_string(),
+            };
+            let apps_suffix = match self.apps_letter {
+                Some(a) => {
+                    let different = self.disk.as_ref().map(|d| d.letter != a).unwrap_or(true);
+                    if different {
+                        format!("（{a}:）")
                     } else {
-                        0.0
-                    };
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{}: {:.0} GB 可用 / {:.0} GB",
-                            d.letter, d.free_gb, d.total_gb
-                        ))
-                        .size(theme::fs(10.5))
-                        .color(p.muted),
-                    );
-                    ui.add_space(6.0);
-                    let (rect, _) =
-                        ui.allocate_exact_size(egui::vec2(58.0, 6.0), egui::Sense::hover());
-                    let painter = ui.painter();
-                    painter.rect_filled(rect, 3.0, p.line);
-                    if used > 0.0 {
-                        let mut fg = rect;
-                        fg.set_width((rect.width() * used).max(3.0));
-                        painter.rect_filled(fg, 3.0, p.accent);
+                        String::new()
                     }
                 }
-            });
+                None => String::new(),
+            };
+            let apps_scanning = self.apps_total_rx.is_some();
+            let apps_clicked = ui
+                .with_layout(
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| -> bool {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} 个分类 · {}",
+                                self.catalog.categories.len(),
+                                self.root.display()
+                            ))
+                            .size(theme::fs(10.5))
+                            .color(p.muted),
+                        );
+                        // U 盘剩余空间条：数据目录所在盘，绿色 = 已用比例
+                        if let Some(d) = self.disk.clone() {
+                            ui.add_space(10.0);
+                            let used = if d.total_gb > 0.0 {
+                                (1.0 - d.free_gb / d.total_gb).clamp(0.0, 1.0) as f32
+                            } else {
+                                0.0
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}: {:.0} GB 可用 / {:.0} GB",
+                                    d.letter, d.free_gb, d.total_gb
+                                ))
+                                .size(theme::fs(10.5))
+                                .color(p.muted),
+                            );
+                            ui.add_space(6.0);
+                            let (rect, _) =
+                                ui.allocate_exact_size(egui::vec2(58.0, 6.0), egui::Sense::hover());
+                            let painter = ui.painter();
+                            painter.rect_filled(rect, 3.0, p.line);
+                            if used > 0.0 {
+                                let mut fg = rect;
+                                fg.set_width((rect.width() * used).max(3.0));
+                                painter.rect_filled(fg, 3.0, p.accent);
+                            }
+                        }
+                        // v1.91：RTL 布局里最后添加的控件在最左，即磁盘信息左侧
+                        ui.add_space(10.0);
+                        let apps_resp = ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("{apps_text}{apps_suffix}"))
+                                    .size(theme::fs(10.5))
+                                    .color(if apps_scanning {
+                                        p.muted
+                                    } else {
+                                        p.accent_dark
+                                    })
+                                    .strong(),
+                            )
+                            .sense(egui::Sense::click()),
+                        );
+                        let clicked = apps_resp.clicked();
+                        apps_resp
+                            .on_hover_text(APPS_SIZE_TIP)
+                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                        clicked
+                    },
+                )
+                .inner;
+            if apps_clicked {
+                self.refresh_apps_total_now(ui.ctx());
+            }
         });
         if open_dl {
             self.show_dl = true;
@@ -8474,7 +8879,7 @@ impl App {
     ///
     /// 排布照需求方给的截图顺序走：左列 处理器 / 内存 / 显示器 / 声卡，
     /// 右列 主板 / 显卡 / 存储 / 网卡，最后一张整行宽的是软件库自身的信息
-    /// （包数、分类数、已装体积、数据目录）。左右交替读下来正好是
+    /// （包数、分类数、软件库总大小、数据目录）。左右交替读下来正好是
     /// 处理器 → 主板 → 内存 → 显卡 → 显示器 → 磁盘 → 声卡 → 网卡。
     /// 硬件信息页（v1.50：侧栏最上面的固定项，取代原来的「首页」）。
     ///
@@ -8484,12 +8889,8 @@ impl App {
     fn home(&mut self, ui: &mut egui::Ui) {
         let hw = self.hw.clone();
         let pal_ = theme::pal(ui);
-        // 已装体积在后台线程算（apps 目录几百 MB、上千个文件，不能卡界面线程）
-        self.poll_apps_stat();
-        if self.apps_rx.is_none() && self.apps_at.is_none_or(|t| t.elapsed().as_secs() > 10) {
-            self.start_apps_stat(ui.ctx());
-        }
-        let apps = self.apps_stat;
+        // v1.91：apps 总大小统一由状态栏的 poll_apps_total 调度（缓存秒显 + 后台重算），
+        // 硬件页只负责显示，不再自己起线程或按 10 秒轮询。
 
         // 内存规格要 SMBIOS 才知道：类型 / 频率 / 每根容量
         let mem_spec = {
@@ -8734,13 +9135,53 @@ impl App {
                                         self.catalog.categories.len()
                                     ),
                                 );
-                                let vol = match apps {
-                                    Some((bytes, files)) => {
-                                        format!("{}（{} 个文件）", fmt_size(bytes), files)
-                                    }
+                                // v1.91：硬件页只显示总大小，文件数已按需求去掉
+                                // （迁移弹窗与迁移进度里的文件数保留，走 paths::dir_stats）
+                                // v1.91.1：标签统一为「软件库」与状态栏一致；悬停精简功能说明，点击手动重扫
+                                let vol = match self.apps_total {
+                                    Some(bytes) => fmt_size_total(bytes),
                                     None => "统计中…".to_string(),
                                 };
-                                kv_row(ui, "已装体积", &vol);
+                                let scanning = self.apps_total_rx.is_some();
+                                let row_clicked = ui
+                                    .horizontal_top(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(0.0, 0.0);
+                                        let key_resp = ui.add_sized(
+                                            [56.0 * theme::scale(), 17.0],
+                                            egui::Label::new(
+                                                egui::RichText::new("软件库")
+                                                    .size(theme::fs(11.2))
+                                                    .color(theme::pal(ui).muted),
+                                            )
+                                            .sense(egui::Sense::click()),
+                                        );
+                                        let val_resp = ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(&vol)
+                                                    .size(theme::fs(12.2))
+                                                    .color(if scanning {
+                                                        theme::pal(ui).muted
+                                                    } else {
+                                                        theme::pal(ui).accent_dark
+                                                    })
+                                                    .strong(),
+                                            )
+                                            .sense(egui::Sense::click())
+                                            .wrap(),
+                                        );
+                                        let clicked = key_resp.clicked() || val_resp.clicked();
+                                        key_resp
+                                            .on_hover_text(APPS_SIZE_TIP)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        val_resp
+                                            .on_hover_text(APPS_SIZE_TIP)
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        clicked
+                                    })
+                                    .inner;
+                                if row_clicked {
+                                    self.refresh_apps_total_now(ui.ctx());
+                                }
                             },
                         );
                         ui.allocate_ui_with_layout(
@@ -8768,49 +9209,120 @@ impl App {
             });
     }
 
-    /// 后台统计 `apps/` 的总字节与文件数（不阻塞界面）
-    fn start_apps_stat(&mut self, ctx: &egui::Context) {
-        let dir = crate::paths::apps_root(&self.root);
-        let (tx, rx) = std::sync::mpsc::channel();
-        self.apps_rx = Some(rx);
-        let ctx2 = ctx.clone();
-        std::thread::spawn(move || {
-            fn walk(dir: &std::path::Path, bytes: &mut u64, files: &mut u64) {
-                let Ok(rd) = std::fs::read_dir(dir) else {
-                    return;
-                };
-                for e in rd.flatten() {
-                    let Ok(md) = e.metadata() else { continue };
-                    if md.is_dir() {
-                        walk(&e.path(), bytes, files);
-                    } else {
-                        *bytes += md.len();
-                        *files += 1;
+    /// v1.91：apps 总大小统计的统一调度，状态栏每帧调用（硬件页共用同一结果）。
+    ///
+    /// * apps 根变化（迁移 / 设置改目录）：重新识别盘型、读新路径缓存、按盘型重新排程；
+    /// * 固定盘：启动延迟 5 秒首统，增删改 / 迁移后由 `request_apps_total_refresh` 防抖重扫；
+    /// * U 盘：启动延迟 30 秒只自动统计一次，之后不做事件 / 定时自动重扫（可点状态栏手动）。
+    fn poll_apps_total(&mut self, ctx: &egui::Context) {
+        let apps_root = crate::paths::apps_root(&self.root);
+        if self.apps_root_seen.as_deref() != Some(apps_root.as_path()) {
+            let removable = sysinfo::is_removable_path(&apps_root);
+            let letter = sysinfo::disk_of(&apps_root).map(|d| d.letter);
+            let cached = load_apps_size_cache(&self.root, &apps_root);
+            crate::log::info(format!(
+                "apps 根变化：{}（{}），重新安排总大小统计",
+                apps_root.display(),
+                if removable {
+                    "可移动盘，延迟 30 秒"
+                } else {
+                    "固定盘，延迟 5 秒"
+                }
+            ));
+            self.apps_root_seen = Some(apps_root.clone());
+            self.apps_removable = Some(removable);
+            self.apps_letter = letter;
+            self.apps_total = cached;
+            self.apps_total_rx = None;
+            self.apps_total_dirty = false;
+            self.apps_total_next =
+                Some(Instant::now() + Duration::from_secs(if removable { 30 } else { 5 }));
+        }
+
+        if let Some(rx) = &self.apps_total_rx {
+            match rx.try_recv() {
+                Ok(bytes) => {
+                    self.apps_total_rx = None;
+                    self.apps_total = Some(bytes);
+                    self.apps_total_at = Some(Instant::now());
+                    crate::log::info(format!(
+                        "软件库总大小统计完成：{}（{} 字节）",
+                        fmt_size_total(bytes),
+                        bytes
+                    ));
+                    if !self.readonly && self.shot.is_none() && self.persist_prefs {
+                        save_apps_size_cache(&self.root, &apps_root, bytes);
+                    }
+                    if self.apps_total_dirty {
+                        self.apps_total_dirty = false;
+                        // 扫描期间又有变更：固定盘防抖补扫一次；U 盘按策略不自动补
+                        if self.apps_removable != Some(true) {
+                            self.apps_total_next = Some(Instant::now() + Duration::from_secs(3));
+                        }
                     }
                 }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.apps_total_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
-            let (mut b, mut f) = (0u64, 0u64);
-            walk(&dir, &mut b, &mut f);
-            let _ = tx.send((b, f));
-            // v1.84：算完主动叫醒界面。以前靠 ui 尾部那个 500 ms 轮询兜底，
-            // 现在没有轮询了，就得由干活的线程自己通知。
+        }
+
+        if self.apps_total_rx.is_none()
+            && let Some(at) = self.apps_total_next
+            && Instant::now() >= at
+        {
+            // 只读 / 截图 / 压测模式不做自动后台扫描（手动点击仍可算，只是不写缓存）
+            if self.readonly || self.shot.is_some() || !self.persist_prefs {
+                self.apps_total_next = None;
+            } else {
+                self.start_apps_total(ctx);
+            }
+        }
+    }
+
+    /// 后台遍历 apps 根算总字节（复用 v1.83 硬化遍历：跳重解析点、深度上限 24）
+    fn start_apps_total(&mut self, ctx: &egui::Context) {
+        if self.apps_total_rx.is_some() {
+            return;
+        }
+        let dir = crate::paths::apps_root(&self.root);
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.apps_total_rx = Some(rx);
+        self.apps_total_next = None;
+        let ctx2 = ctx.clone();
+        std::thread::spawn(move || {
+            let bytes = dir_bytes(&dir);
+            let _ = tx.send(bytes);
+            // v1.84：算完主动叫醒界面，不靠定时轮询
             ctx2.request_repaint();
         });
     }
 
-    /// 收后台体积统计的结果
-    fn poll_apps_stat(&mut self) {
-        let Some(rx) = &self.apps_rx else {
+    /// 点状态栏数字：立即重扫（U 盘也允许，属于手动操作，不受 30 秒一次限制）
+    fn refresh_apps_total_now(&mut self, ctx: &egui::Context) {
+        if self.apps_total_rx.is_some() {
+            self.status = "正在统计软件库总大小…".to_string();
             return;
-        };
-        match rx.try_recv() {
-            Ok(v) => {
-                self.apps_stat = Some(v);
-                self.apps_at = Some(Instant::now());
-                self.apps_rx = None;
+        }
+        self.apps_total_dirty = false;
+        self.apps_total_next = None;
+        self.start_apps_total(ctx);
+    }
+
+    /// 固定盘上发生增 / 删 / 更新 / 迁移等实质变化后调用：3 秒防抖合并连续操作。
+    /// U 盘按需求不做事件自动重算（仅启动 30 秒一次 + 手动刷新）。
+    fn request_apps_total_refresh(&mut self) {
+        if self.apps_removable == Some(true) {
+            return;
+        }
+        if self.readonly || self.shot.is_some() || !self.persist_prefs {
+            return;
+        }
+        self.apps_total_dirty = true;
+        if self.apps_total_rx.is_none() {
+            let due = Instant::now() + Duration::from_secs(3);
+            if self.apps_total_next.is_none_or(|t| t > due) {
+                self.apps_total_next = Some(due);
             }
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.apps_rx = None,
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
     }
 
@@ -8992,7 +9504,6 @@ impl App {
             View::Large => self.prefs.icon_size as f32,
             View::Small => ICON_SMALL_VIEW,
             View::Detail => ICON_ROW_DETAIL,
-
         };
         let px = extract_px(disp, ppp);
         let visible = self.visible.clone();
@@ -9167,6 +9678,7 @@ impl App {
             programs: Vec::new(),
             ref_mode: false,
             keep_old: self.prefs.keep_old,
+            stop_update: false,
             ref_path: String::new(),
             gh_url: String::new(),
             pos: None,
@@ -9183,6 +9695,8 @@ impl App {
             .get("keep_old")
             .and_then(|v| v.as_bool())
             .unwrap_or(global_keep);
+        // v1.94.0：停止升级是包级显式开关，缺省 false，不跟随全局设置
+        let stop_update = pkg.stop_update();
         let ref_path = pkg
             .ref_path()
             .map(|p| p.to_string_lossy().to_string())
@@ -9198,6 +9712,7 @@ impl App {
             programs: pkg.programs.iter().map(ProgDraft::from_program).collect(),
             ref_mode: pkg.is_reference(),
             keep_old,
+            stop_update,
             ref_path,
             gh_url: String::new(),
             pos: None,
@@ -9283,6 +9798,20 @@ impl App {
                         return Err(format!("「{name}」标了 GitHub 上游，必须填 owner/name"));
                     }
                     src.insert("repo".into(), serde_json::json!(repo));
+                }
+                "direct" => {
+                    let url = d.src_url.trim();
+                    if url.is_empty() {
+                        return Err(format!(
+                            "「{name}」标了第三方直链，必须填下载地址（https://…）"
+                        ));
+                    }
+                    if !(url.starts_with("http://") || url.starts_with("https://")) {
+                        return Err(format!(
+                            "「{name}」的直链地址必须以 http:// 或 https:// 开头"
+                        ));
+                    }
+                    src.insert("url".into(), serde_json::json!(url));
                 }
                 "bundle" => {
                     if !pkg_upstream {
@@ -9471,6 +10000,9 @@ impl App {
                     // v1.47：每包的"保留旧版本"单独记，优先于全局设置
                     pkg.extra
                         .insert("keep_old".into(), serde_json::json!(ed.keep_old));
+                    // v1.94.0：停止升级始终写当前布尔值（取消勾选也要写回 false）
+                    pkg.extra
+                        .insert("stop_update".into(), serde_json::json!(ed.stop_update));
                 }
                 if let Err(e) = self.catalog.save(&self.root) {
                     // 目录已搬走，把清单读回来保持一致（内存状态以磁盘为准）
@@ -9521,6 +10053,9 @@ impl App {
                     pkg.tags = tags;
                     pkg.extra
                         .insert("keep_old".into(), serde_json::json!(ed.keep_old));
+                    // v1.94.0：停止升级随包保存（取消勾选写回 false）
+                    pkg.extra
+                        .insert("stop_update".into(), serde_json::json!(ed.stop_update));
                     let _ = self.catalog.save(&self.root);
                     self.icons.clear();
                     self.rebuild();
@@ -9563,6 +10098,9 @@ impl App {
                         pkg.tags = tags;
                         pkg.extra
                             .insert("keep_old".into(), serde_json::json!(ed.keep_old));
+                        // v1.94.0：停止升级随包保存（取消勾选写回 false）
+                        pkg.extra
+                            .insert("stop_update".into(), serde_json::json!(ed.stop_update));
                         let _ = self.catalog.save(&self.root);
                         self.icons.clear();
                         self.rebuild();
@@ -9806,6 +10344,20 @@ impl App {
                     .collect()
             })
             .unwrap_or_default();
+
+        // v1.93：编辑器里把 exe / 工作目录解析成绝对路径展示给用户核对，与启动口径一致。
+        // 必须在 Area::show 闭包外预计算（闭包内要可变借用 self.editor）。
+        let editor_base: Option<PathBuf> = self
+            .editor
+            .as_ref()
+            .and_then(|e| e.id.clone())
+            .and_then(|id| self.catalog.packages.iter().position(|p| p.id == id))
+            .map(|idx| self.pkg_dir(idx));
+        // v1.93.1：新建包「浏览…」默认打开 apps 根。在 Area::show 闭包外预计算成 owned
+        // String，避免闭包内再借 self.root（闭包内同时可变借用 self.editor）。
+        let apps_root_str = crate::paths::apps_root(&self.root)
+            .to_string_lossy()
+            .to_string();
 
         let screen = ctx.content_rect();
         // v1.24：宽度跟着主窗口收窄（原来死钉 580，窗口一窄就压到侧栏上）；
@@ -10119,6 +10671,31 @@ impl App {
                                     .size(theme::fs(10.0))
                                     .color(p.muted),
                                 );
+
+                                // ---------------- 停止升级（v1.94.0）
+                                ui.horizontal(|ui| {
+                                    ui.checkbox(
+                                        &mut ed.stop_update,
+                                        egui::RichText::new(
+                                            "停止升级（检查更新时跳过此软件）",
+                                        )
+                                        .size(theme::fs(11.0)),
+                                    )
+                                    .on_hover_text(
+                                        "勾上后，软件库更新检查、启动自动检查、右键「检测更新」\n\
+                                         和命令行检查都会跳过这个软件；已在下载中的任务不受影响。\n\
+                                         想恢复更新时，回到这里取消勾选并保存即可。",
+                                    );
+                                });
+                                ui.label(
+                                    egui::RichText::new(if ed.stop_update {
+                                        "已停止升级：检查更新时将跳过此软件"
+                                    } else {
+                                        "默认不勾；勾选后该软件不再参与任何更新检查"
+                                    })
+                                    .size(theme::fs(10.0))
+                                    .color(if ed.stop_update { p.warn } else { p.muted }),
+                                );
                                 ui.add_space(8.0);
                                 ui.separator();
 
@@ -10235,21 +10812,53 @@ impl App {
                                                 egui::TextEdit::singleline(b)
                                                     .hint_text("相对包目录，如 Arke.exe")
                                             });
-                                            if act_button_sized(
+                                            let browse_clicked = act_button_sized(
                                                 ui,
                                                 p,
                                                 "浏览…",
                                                 ActKind::Tonal,
-                                                "挑本机 exe",
+                                                "挑本机 exe（对话框定位到当前 exe 所在目录）",
                                                 bw,
                                                 24.0 * s,
                                             )
-                                            .clicked()
-                                                && let Some(path) = crate::picker::pick_exe()
-                                            {
-                                                d.exe = path.display().to_string();
+                                            .clicked();
+                                            if browse_clicked {
+                                                // v1.93.1：定位到当前 exe 的父目录并预填文件名；
+                                                // exe 为空或推导目录不存在时，browse_target 回退包目录。
+                                                let (init_dir, init_file) = match editor_base.as_ref()
+                                                {
+                                                    Some(base) => {
+                                                        let (dir, file) =
+                                                            browse_target(base, d.exe.trim());
+                                                        (
+                                                            Some(dir.to_string_lossy().to_string()),
+                                                            file,
+                                                        )
+                                                    }
+                                                    None => (None, None),
+                                                };
+                                                if let Some(path) = crate::picker::pick_exe_at(
+                                                    init_dir.as_deref(),
+                                                    init_file.as_deref(),
+                                                ) {
+                                                    d.exe = path.display().to_string();
+                                                }
                                             }
                                         });
+                                        if let Some(base) = &editor_base {
+                                            let exe_trim = d.exe.trim();
+                                            if !exe_trim.is_empty() {
+                                                let shown = resolve_exe_path(base, exe_trim);
+                                                ui.label(
+                                                    egui::RichText::new(format!(
+                                                        "完整位置：{}",
+                                                        shown.display()
+                                                    ))
+                                                    .size(theme::fs(9.3))
+                                                    .color(p.muted),
+                                                );
+                                            }
+                                        }
                                         ui.horizontal(|ui| {
                                             ui.label(small("参数"));
                                             te_full(ui, &mut d.args, 24.0 * s, 0.0, |b| {
@@ -10264,6 +10873,31 @@ impl App {
                                                     .hint_text("可空；相对包目录或绝对路径")
                                             });
                                         });
+                                        if let Some(base) = &editor_base {
+                                            let exe_trim = d.exe.trim();
+                                            let wd_trim = d.workdir.trim();
+                                            if !exe_trim.is_empty() || !wd_trim.is_empty() {
+                                                let exe_path = if exe_trim.is_empty() {
+                                                    base.clone()
+                                                } else {
+                                                    resolve_exe_path(base, exe_trim)
+                                                };
+                                                let cwd = resolve_workdir(base, &exe_path, wd_trim);
+                                                let tip = if wd_trim.is_empty() {
+                                                    format!(
+                                                        "目录留空，实际使用 exe 所在目录：{}",
+                                                        cwd.display()
+                                                    )
+                                                } else {
+                                                    format!("实际工作目录：{}", cwd.display())
+                                                };
+                                                ui.label(
+                                                    egui::RichText::new(tip)
+                                                        .size(theme::fs(9.3))
+                                                        .color(p.muted),
+                                                );
+                                            }
+                                        }
                                         ui.horizontal(|ui| {
                                             ui.label(small("来源"));
                                             // v1.49：上面几行 TextEdit 都按 24*s 画，而 ComboBox 的高度
@@ -10275,7 +10909,7 @@ impl App {
                                                 .width(cw)
                                                 .show_ui(ui, |ui| {
                                                     for t in
-                                                        ["github", "bundle", "manual", "none"]
+                                                        ["github", "direct", "bundle", "manual", "none"]
                                                     {
                                                         if ui
                                                             .selectable_label(
@@ -10292,6 +10926,11 @@ impl App {
                                                 te_full(ui, &mut d.src_repo, 24.0 * s, 0.0, |b| {
                                                     egui::TextEdit::singleline(b)
                                                         .hint_text("owner/name")
+                                                });
+                                            } else if d.src_type == "direct" {
+                                                te_full(ui, &mut d.src_url, 24.0 * s, 0.0, |b| {
+                                                    egui::TextEdit::singleline(b)
+                                                        .hint_text("https://… 第三方直链地址")
                                                 });
                                             } else if d.src_type == "manual"
                                                 || d.src_type == "none"
@@ -10360,7 +10999,7 @@ impl App {
                                                 .hint_text("留空则建空包，稍后拖入 exe")
                                         });
                                         ui.add_space(4.0);
-                                        if act_button_sized(
+                                        let new_pkg_clicked = act_button_sized(
                                             ui,
                                             p,
                                             "浏览…",
@@ -10369,11 +11008,16 @@ impl App {
                                             bw,
                                             row_h,
                                         )
-                                        .clicked()
-                                            && let Some(path) = crate::picker::pick_exe()
-                                        {
-                                            ed.exe = path.display().to_string();
-                                            ed.err.clear();
+                                        .clicked();
+                                        if new_pkg_clicked {
+                                            // v1.93.1：新包尚未落盘，初始目录给 apps 根。
+                                            if let Some(path) = crate::picker::pick_exe_at(
+                                                Some(apps_root_str.as_str()),
+                                                None,
+                                            ) {
+                                                ed.exe = path.display().to_string();
+                                                ed.err.clear();
+                                            }
                                         }
                                     });
                                     ui.add_space(4.0);
@@ -10473,15 +11117,21 @@ impl App {
         if add_blank && let Some(ed) = self.editor.as_mut() {
             ed.programs.push(ProgDraft::blank());
         }
-        if want_pick && let Some(path) = crate::picker::pick_exe() {
-            let name = path
-                .file_name()
-                .map(|f| f.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if let Some(ed) = self.editor.as_mut() {
-                let mut d = ProgDraft::from_exe(&name);
-                d.exe = path.display().to_string();
-                ed.programs.push(d);
+        if want_pick {
+            // v1.93.1：「+ 浏览 exe」在已有包编辑器里默认定位到包目录（editor_base）。
+            let init_dir = editor_base
+                .as_ref()
+                .map(|b| b.to_string_lossy().to_string());
+            if let Some(path) = crate::picker::pick_exe_at(init_dir.as_deref(), None) {
+                let name = path
+                    .file_name()
+                    .map(|f| f.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if let Some(ed) = self.editor.as_mut() {
+                    let mut d = ProgDraft::from_exe(&name);
+                    d.exe = path.display().to_string();
+                    ed.programs.push(d);
+                }
             }
         }
         if apply_scan && let Some(ed) = self.editor.as_mut() {
@@ -11530,6 +12180,8 @@ impl App {
                 crate::log::info(format!("其他版本下载完成 {pkg_id}：{}", p.display()));
                 // v1.31：变体落盘后重算包真实占用，卡片上的体积不再和磁盘对不上
                 self.refresh_pkg_size(&pkg_id);
+                // v1.91：变体下载落盘，防抖刷新 apps 总大小
+                self.request_apps_total_refresh();
                 // v1.47：不保留旧版本的包，覆盖前那份备份没必要留着
                 let keep = self
                     .catalog
@@ -11643,6 +12295,22 @@ impl App {
             .unwrap_or("")
             .trim()
             .to_string();
+        // v1.93：第三方直链包没有 repo，「来源页」改打开 package_source.url（仅 http/https）
+        let src_url = pkg
+            .extra
+            .get("package_source")
+            .and_then(|v| v.get("url"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let src_page = if !repo.is_empty() {
+            Some(format!("https://github.com/{repo}"))
+        } else if src_url.starts_with("http://") || src_url.starts_with("https://") {
+            Some(src_url.clone())
+        } else {
+            None
+        };
         // v1.88：这个包有没有 GitHub 上游——「简介」能不能从仓库「关于」取，就看它
         let has_upstream = !pkg_asset_rules(&pkg).is_empty();
 
@@ -11674,6 +12342,16 @@ impl App {
                     .strong()
                     .color(p.text),
             );
+            // v1.94.0：详情头部的包级停止升级标记
+            if pkg.stop_update() {
+                ui.label(
+                    egui::RichText::new("已停更")
+                        .size(theme::fs(10.5))
+                        .strong()
+                        .color(p.warn),
+                )
+                .on_hover_text(STOP_UPDATE_HINT);
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if close_x(ui, p, "关闭详情（Esc）").clicked() {
                     close = true;
@@ -11767,18 +12445,22 @@ impl App {
             {
                 reveal_exe = true;
             }
-            if !repo.is_empty()
+            if src_page.is_some()
                 && act_button(
                     ui,
                     p,
                     Some(Icon::Link),
                     "来源页",
                     ActKind::Tonal,
-                    "用默认浏览器打开这个包的 GitHub 仓库",
+                    if repo.is_empty() {
+                        "用默认浏览器打开第三方直链地址"
+                    } else {
+                        "用默认浏览器打开这个包的 GitHub 仓库"
+                    },
                 )
                 .clicked()
             {
-                open_src = Some(format!("https://github.com/{repo}"));
+                open_src = src_page.clone();
             }
             if pkg.programs.len() > 1
                 && act_button(
@@ -15568,7 +16250,8 @@ fn menu_row(
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, row_h), Sense::click());
     if ui.is_rect_visible(rect) {
         if resp.hovered() {
-            ui.painter().rect_filled(rect, CornerRadius::same(5), p.hover);
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), p.hover);
         }
         let ic = egui::pos2(rect.left() + 6.0 * s + g / 2.0, rect.center().y);
         paint_glyph(ui.painter(), ic, 6.4 * s, icon, p.text2);
@@ -15645,7 +16328,11 @@ fn card_menu(
             ui,
             p,
             Icon::Star,
-            if pkg.favorite { "取消收藏" } else { "加入收藏" },
+            if pkg.favorite {
+                "取消收藏"
+            } else {
+                "加入收藏"
+            },
             mw,
             None,
         ) {
@@ -15715,25 +16402,11 @@ fn card_menu(
             ui.close();
         }
         ui.separator();
-        if menu_row(
-            ui,
-            p,
-            Icon::Trash,
-            "删除（移入回收站，可撤销）",
-            mw,
-            None,
-        ) {
+        if menu_row(ui, p, Icon::Trash, "删除（移入回收站，可撤销）", mw, None) {
             *action = Some(WallAction::AskDelete(pos, false));
             ui.close();
         }
-        if menu_row(
-            ui,
-            p,
-            Icon::Minus,
-            "仅从清单移除（保留文件）",
-            mw,
-            None,
-        ) {
+        if menu_row(ui, p, Icon::Minus, "仅从清单移除（保留文件）", mw, None) {
             *action = Some(WallAction::AskDelete(pos, true));
             ui.close();
         }
@@ -15770,6 +16443,7 @@ fn scan_exes(dir: &std::path::Path) -> Vec<String> {
 fn src_name(t: &str) -> &'static str {
     match t {
         "github" => "GitHub 上游",
+        "direct" => "第三方直链",
         "bundle" => "随包更新",
         "manual" => "手工添加",
         _ => "无源（孤本）",
@@ -16108,6 +16782,7 @@ fn draw_wall(
                                         sel == Some(pos),
                                         tex,
                                         updated.contains(&pkg.id),
+                                        pkg.stop_update(),
                                     );
                                     if resp.double_clicked() {
                                         action = Some(WallAction::LaunchProg(pos, pi));
@@ -16132,6 +16807,7 @@ fn draw_wall(
                                 sel == Some(pos),
                                 tex,
                                 updated.contains(&pkg.id),
+                                pkg.stop_update(),
                             );
                             if resp.double_clicked() {
                                 action = Some(WallAction::Launch(pos));
@@ -16166,6 +16842,7 @@ fn draw_wall(
                                 sel == Some(pos),
                                 tex,
                                 updated.contains(&pkg.id),
+                                pkg.stop_update(),
                             );
                             if resp.double_clicked() {
                                 action = Some(WallAction::Launch(pos));
@@ -16294,6 +16971,7 @@ fn draw_wall(
                             name_w,
                             sel == Some(pos),
                             updated.contains(&pkg.id),
+                            pkg.stop_update(),
                         );
                         if resp.double_clicked() {
                             action = Some(WallAction::Launch(pos));
@@ -16304,7 +16982,6 @@ fn draw_wall(
                         card_menu(resp, pos, pkg, &catalog.categories, &mut action);
                     }
                 }
-
             }
 
             ui.add_space(10.0);
@@ -16327,6 +17004,7 @@ fn icon_card(
     selected: bool,
     tex: Option<&egui::TextureHandle>,
     _updated: bool,
+    stopped: bool,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -16359,14 +17037,25 @@ fn icon_card(
         let icon_rect = Rect::from_center_size(center, Vec2::splat(icon));
         paint_icon(ui, icon_rect, name, id, tex);
 
-        let label = fit(name, card_w - 6.0 * s, theme::fs(12.0));
+        // v1.94.0：名称后可挂「停更」胶囊，先为它预留宽度，再把"名称+胶囊"整体居中
+        let name_font = theme::fs(12.0);
+        let tag_w = if stopped { stop_tag_width(s) } else { 0.0 };
+        let label = fit(name, (card_w - 6.0 * s - tag_w).max(20.0), name_font);
+        let label_w = text_w(&label, name_font);
+        let gap = if stopped { 4.0 * s } else { 0.0 };
+        let group_w = label_w + gap + tag_w;
+        let name_y = rect.bottom() - 12.0 * s;
+        let name_x = rect.center().x - group_w / 2.0;
         ui.painter().text(
-            egui::pos2(rect.center().x, rect.bottom() - 12.0 * s),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(theme::fs(12.0)),
+            egui::pos2(name_x, name_y),
+            Align2::LEFT_CENTER,
+            &label,
+            FontId::proportional(name_font),
             v.text_color(),
         );
+        if stopped {
+            paint_stop_tag_at(ui, name_x + label_w + gap, name_y, s);
+        }
 
         if prog_n > 1 {
             let badge = egui::pos2(rect.right() - 10.0 * s, rect.top() + 10.0 * s);
@@ -16391,7 +17080,11 @@ fn icon_card(
         // v1.87：原先在这里给刚更新过的包画一行「已更新」小字，压住了名称。
         // 需求方要求取消这行字样——更新结果在状态行与下载中心里看得见，卡片保持干净。
     }
-    resp
+    if stopped {
+        resp.on_hover_text(STOP_UPDATE_HINT)
+    } else {
+        resp
+    }
 }
 
 /// FR-04.6：引用包在卡片/行上打标。路径在 → 灰字「引」；路径不在（盘没插/目录移走）→ 警示色「离线」。
@@ -16406,6 +17099,33 @@ fn paint_ref_badge(ui: &egui::Ui, rect: egui::Rect, pkg: &Package) {
         if here { "引" } else { "离线" },
         FontId::proportional(theme::fs(9.0)),
         if here { p.muted } else { p.warn },
+    );
+}
+
+/// v1.94.0：名称后「停更」小胶囊的悬停说明（三种视图与详情共用同一口径）
+const STOP_UPDATE_HINT: &str =
+    "已设置停止升级：检查更新时跳过此软件；如需更新，请在编辑软件包中取消勾选并保存。";
+
+/// 「停更」胶囊占用的总宽（含右侧间距），名称行据此预留位置，避免压住后面的列。
+fn stop_tag_width(s: f32) -> f32 {
+    text_w("停更", theme::fs(9.5)) + 10.0 * s + 4.0 * s
+}
+
+/// 在左缘 `left_x`、垂直中线 `cy` 处画一个「停更」小胶囊（警示色底 + 白字）。
+fn paint_stop_tag_at(ui: &egui::Ui, left_x: f32, cy: f32, s: f32) {
+    let p = theme::pal(ui);
+    let font_px = theme::fs(9.5);
+    let tw = text_w("停更", font_px);
+    let w = tw + 10.0 * s;
+    let h = 15.0 * s;
+    let r = Rect::from_min_size(egui::pos2(left_x, cy - h / 2.0), egui::vec2(w, h));
+    ui.painter().rect_filled(r, CornerRadius::same(4), p.warn);
+    ui.painter().text(
+        egui::pos2(left_x + 5.0 * s, cy),
+        Align2::LEFT_CENTER,
+        "停更",
+        FontId::proportional(font_px),
+        Color32::WHITE,
     );
 }
 
@@ -16424,6 +17144,7 @@ fn desc_card(
     selected: bool,
     tex: Option<&egui::TextureHandle>,
     _updated: bool,
+    stopped: bool,
 ) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
     if ui.is_rect_visible(rect) {
@@ -16455,20 +17176,29 @@ fn desc_card(
         paint_icon(ui, icon_rect, name, id, tex);
 
         let text_x = icon_rect.right() + 10.0 * s;
-        let text_w = (rect.right() - 10.0 * s - text_x).max(40.0);
+        let text_max_w = (rect.right() - 10.0 * s - text_x).max(40.0);
+        // v1.94.0：名称后可挂「停更」胶囊，先为它预留宽度
+        let name_font = theme::fs(13.0);
+        let tag_w = if stopped { stop_tag_width(s) } else { 0.0 };
+        let name_y = rect.top() + 14.0 * s;
+        let name_txt = fit(name, (text_max_w - tag_w).max(20.0), name_font);
+        let name_drawn = text_w(&name_txt, name_font);
         ui.painter().text(
-            egui::pos2(text_x, rect.top() + 14.0 * s),
+            egui::pos2(text_x, name_y),
             Align2::LEFT_CENTER,
-            fit(name, text_w, theme::fs(13.0)),
-            FontId::proportional(theme::fs(13.0)),
+            &name_txt,
+            FontId::proportional(name_font),
             v.text_color(),
         );
+        if stopped {
+            paint_stop_tag_at(ui, text_x + name_drawn + 4.0 * s, name_y, s);
+        }
         let d = if desc.is_empty() {
             "未填写简介"
         } else {
             desc
         };
-        let (l1, l2) = wrap2(d, text_w, theme::fs(11.0));
+        let (l1, l2) = wrap2(d, text_max_w, theme::fs(11.0));
         let weak = v.weak_text_color();
         ui.painter().text(
             egui::pos2(text_x, rect.top() + 36.0 * s),
@@ -16509,7 +17239,11 @@ fn desc_card(
         }
         // v1.87：右下角的「已更新」小字一并取消，避免与简介/名称打架
     }
-    resp
+    if stopped {
+        resp.on_hover_text(STOP_UPDATE_HINT)
+    } else {
+        resp
+    }
 }
 
 /// 列表视图的一行（详细 / 紧凑共用）
@@ -16525,6 +17259,7 @@ fn list_row(
     name_w: f32,
     selected: bool,
     _updated: bool,
+    stopped: bool,
 ) -> egui::Response {
     let s = theme::scale();
     let w = ui.available_width();
@@ -16546,7 +17281,10 @@ fn list_row(
 
         let mut x = icon_rect.right() + 8.0 * s;
         let font = theme::fs(13.0);
-        let name_txt = fit(name, name_w - 4.0, font);
+        // v1.94.0：名称后挂「停更」胶囊，先预留宽度，避免顶到右侧列
+        let tag_w = if stopped { stop_tag_width(s) } else { 0.0 };
+        let name_txt = fit(name, (name_w - 4.0 - tag_w).max(20.0), font);
+        let name_drawn = text_w(&name_txt, font);
         ui.painter().text(
             egui::pos2(x, rect.center().y),
             Align2::LEFT_CENTER,
@@ -16554,6 +17292,9 @@ fn list_row(
             FontId::proportional(font),
             v.text_color(),
         );
+        if stopped {
+            paint_stop_tag_at(ui, x + name_drawn + 4.0 * s, rect.center().y, s);
+        }
         // v1.87：名称后面的「已更新」字样取消（会压住名称列，与右侧列也不齐）
         x += name_w;
 
@@ -16574,7 +17315,11 @@ fn list_row(
             x += cw;
         }
     }
-    resp
+    if stopped {
+        resp.on_hover_text(STOP_UPDATE_HINT)
+    } else {
+        resp
+    }
 }
 
 /// 图标绘制：有纹理等比居中，无纹理回落首字母色块（色相按 id 散列）
@@ -16714,6 +17459,93 @@ fn pkg_dir_of(root: &std::path::Path, pkg: &Package) -> PathBuf {
     }
 }
 
+/// v1.93.1：把拼出来的路径在 Windows 上统一成反斜杠。
+///
+/// 清单 `dir` 按 `paths.rs` 约定存正斜杠逻辑路径（如 `apps/02-optimize/geek`），
+/// 与盘符根、文件名 join 后会出现 `D:\...\apps/02-optimize/geek\geek.exe` 混用。
+/// 这里只用 `Path::components()` 做纯词法重建（Windows 下 push 组件以 `\` 连接，
+/// 折叠重复分隔符，并保留盘符 / UNC 的 Prefix 前缀），不访问文件系统、不 canonicalize，
+/// 因此尚不存在的路径也能规范化；非 Windows 平台原样返回。
+fn normalize_separators(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let mut out = PathBuf::new();
+        for comp in p.components() {
+            out.push(comp.as_os_str());
+        }
+        out
+    }
+    #[cfg(not(windows))]
+    {
+        p
+    }
+}
+
+/// 把程序登记的 exe（绝对路径，或相对包目录的路径）解析成实际路径。
+/// 启动（`launch_program`）与编辑器「完整位置」提示共用，保证所见即所启；
+/// v1.93.1 起返回值统一为反斜杠，避免与逻辑路径里的 `/` 混用。
+fn resolve_exe_path(base: &std::path::Path, exe: &str) -> PathBuf {
+    let p = PathBuf::from(exe.trim());
+    let full = if p.is_absolute() { p } else { base.join(p) };
+    normalize_separators(full)
+}
+
+/// 解析启动工作目录：显式 `workdir` 支持绝对路径或相对包目录；留空时取 exe 所在目录
+/// （exe 没有父目录时退回包目录）。与启动逻辑、编辑器「实际工作目录」提示共用；
+/// v1.93.1 起返回值统一为反斜杠。
+fn resolve_workdir(base: &std::path::Path, exe_path: &std::path::Path, workdir: &str) -> PathBuf {
+    let w = workdir.trim();
+    let full = if w.is_empty() {
+        exe_path.parent().unwrap_or(base).to_path_buf()
+    } else {
+        let p = PathBuf::from(w);
+        if p.is_absolute() { p } else { base.join(p) }
+    };
+    normalize_separators(full)
+}
+
+/// v1.93.1：编辑器「浏览…」文件对话框的初始目录与预填文件名。
+///
+/// 优先定位到当前 exe 解析后的父目录（并预填 exe 文件名）；exe 为空、或推导出的
+/// 父目录在磁盘上不存在（例如填了尚未创建的子目录）时，回退到包目录且不预填文件名。
+/// 返回目录已经过反斜杠规范化。纯计算 + 一次目录存在性判断，便于单测。
+fn browse_target(base: &std::path::Path, exe: &str) -> (PathBuf, Option<String>) {
+    let exe = exe.trim();
+    let (parent, file) = if exe.is_empty() {
+        (base.to_path_buf(), None)
+    } else {
+        let exe_path = resolve_exe_path(base, exe);
+        let parent = exe_path
+            .parent()
+            .map(|pp| pp.to_path_buf())
+            .unwrap_or_else(|| base.to_path_buf());
+        let file = std::path::Path::new(exe)
+            .file_name()
+            .map(|f| f.to_string_lossy().to_string());
+        (parent, file)
+    };
+    let dir = if parent.is_dir() {
+        parent
+    } else {
+        base.to_path_buf()
+    };
+    (normalize_separators(dir), file)
+}
+
+/// Windows `ERROR_ELEVATION_REQUIRED`（740）：exe 内嵌清单要求管理员，普通进程 CreateProcess 被拒。
+/// 仅 Windows 可能出现该错误码；其他平台恒为 false。
+fn is_elevation_required(e: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        e.raw_os_error() == Some(740)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = e;
+        false
+    }
+}
+
 /// v1.83：重扫每个包在磁盘上的真实占用，写回 `size_bytes`。
 ///
 /// 返回 `(体积有变化的包数, 目录不见了但清单里还有文件的包数)`。
@@ -16828,6 +17660,66 @@ fn fmt_size(b: u64) -> String {
         format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
     } else {
         format!("{} KB", b / 1024)
+    }
+}
+
+/// v1.91：软件库总大小专用格式——GB 保留两位小数（与批准的「软件库 2.45GB」口径一致），
+/// MB 仍一位小数，KB 取整。包级体积列继续用 [`fmt_size`]，避免全表格式变动。
+fn fmt_size_total(b: u64) -> String {
+    if b == 0 {
+        "—".to_string()
+    } else if b >= 1 << 30 {
+        format!("{:.2} GB", b as f64 / (1u64 << 30) as f64)
+    } else if b >= 1 << 20 {
+        format!("{:.1} MB", b as f64 / (1u64 << 20) as f64)
+    } else {
+        format!("{} KB", b / 1024)
+    }
+}
+
+/// v1.91.1：状态栏与硬件页「软件库」统一的悬停说明。
+/// 只直接说明功能与操作，不写盘型识别、延迟、防抖、缓存等开发备注。
+const APPS_SIZE_TIP: &str =
+    "软件库目录占用的磁盘空间大小（只统计大小，不统计文件数量）。\n点击可立即重新统计。";
+
+/// v1.91：apps 总大小缓存（data/apps_size.json），按 apps 绝对路径校验，
+/// 迁移目录后旧缓存自动失效，不会把旧盘数字套到新目录上。
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct AppsSizeCache {
+    apps_root: String,
+    bytes: u64,
+    updated_at: String,
+}
+
+fn apps_size_cache_file(root: &std::path::Path) -> PathBuf {
+    root.join("data").join("apps_size.json")
+}
+
+/// 读缓存；文件缺失 / 损坏 / 字节为 0 / apps 路径不一致时返回 None。
+fn load_apps_size_cache(root: &std::path::Path, apps_root: &std::path::Path) -> Option<u64> {
+    let txt = std::fs::read_to_string(apps_size_cache_file(root)).ok()?;
+    let c: AppsSizeCache = serde_json::from_str(&txt).ok()?;
+    if c.bytes == 0 || c.apps_root != apps_root.to_string_lossy() {
+        return None;
+    }
+    Some(c.bytes)
+}
+
+/// 写缓存；调用方负责只读 / 截图 / 不持久化等守卫。失败只记日志，不影响主流程。
+fn save_apps_size_cache(root: &std::path::Path, apps_root: &std::path::Path, bytes: u64) {
+    let path = apps_size_cache_file(root);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let c = AppsSizeCache {
+        apps_root: apps_root.to_string_lossy().to_string(),
+        bytes,
+        updated_at: crate::model::now_local_iso(),
+    };
+    if let Ok(s) = serde_json::to_string_pretty(&c)
+        && let Err(e) = std::fs::write(&path, s)
+    {
+        crate::log::warn(format!("写 apps 总大小缓存失败：{e}"));
     }
 }
 
@@ -17240,6 +18132,140 @@ fn queue_plan(
 mod tests {
     use super::*;
 
+    /// v1.93：exe 路径解析——相对拼包目录，绝对原样，首尾空白忽略。
+    #[test]
+    fn resolve_exe_path_joins_relative_and_keeps_absolute() {
+        let base = std::path::Path::new(r"D:\lib\apps\02-optimize\geek");
+        assert_eq!(
+            resolve_exe_path(base, "geek.exe"),
+            std::path::PathBuf::from(r"D:\lib\apps\02-optimize\geek\geek.exe")
+        );
+        assert_eq!(
+            resolve_exe_path(base, r"bin\tool.exe"),
+            std::path::PathBuf::from(r"D:\lib\apps\02-optimize\geek\bin\tool.exe")
+        );
+        assert_eq!(
+            resolve_exe_path(base, "  geek.exe  "),
+            std::path::PathBuf::from(r"D:\lib\apps\02-optimize\geek\geek.exe")
+        );
+        let abs = r"C:\Tools\Geek\geek.exe";
+        assert_eq!(resolve_exe_path(base, abs), std::path::PathBuf::from(abs));
+    }
+
+    /// v1.93：工作目录留空取 exe 所在目录；显式相对/绝对 workdir 按同一口径解析。
+    #[test]
+    fn resolve_workdir_defaults_to_exe_parent_and_honors_paths() {
+        let base = std::path::Path::new(r"D:\lib\apps\02-optimize\geek");
+        let exe = resolve_exe_path(base, r"bin\geek.exe");
+        // 留空（含纯空白）→ exe 所在子目录，而不是包根
+        assert_eq!(
+            resolve_workdir(base, &exe, "   "),
+            std::path::PathBuf::from(r"D:\lib\apps\02-optimize\geek\bin")
+        );
+        // 相对 workdir → 拼包目录
+        assert_eq!(
+            resolve_workdir(base, &exe, "data"),
+            std::path::PathBuf::from(r"D:\lib\apps\02-optimize\geek\data")
+        );
+        // 绝对 workdir → 原样
+        assert_eq!(
+            resolve_workdir(base, &exe, r"E:\cfg"),
+            std::path::PathBuf::from(r"E:\cfg")
+        );
+        // exe 就在包根、workdir 留空 → 包根
+        let root_exe = resolve_exe_path(base, "geek.exe");
+        assert_eq!(resolve_workdir(base, &root_exe, ""), base.to_path_buf());
+    }
+
+    /// v1.93.1：历史清单 dir 是正斜杠逻辑路径，拼接后的解析结果必须统一为反斜杠。
+    #[test]
+    fn resolve_paths_normalize_mixed_slashes() {
+        let base = std::path::Path::new(r"D:\MY_Code\UDiskTools/apps/02-optimize/geek");
+        let exe = resolve_exe_path(base, "geek.exe");
+        assert_eq!(
+            exe,
+            std::path::PathBuf::from(r"D:\MY_Code\UDiskTools\apps\02-optimize\geek\geek.exe")
+        );
+        let cwd = resolve_workdir(base, &exe, "");
+        assert_eq!(
+            cwd,
+            std::path::PathBuf::from(r"D:\MY_Code\UDiskTools\apps\02-optimize\geek")
+        );
+        let sub = resolve_workdir(base, &exe, "bin/data");
+        assert_eq!(
+            sub,
+            std::path::PathBuf::from(r"D:\MY_Code\UDiskTools\apps\02-optimize\geek\bin\data")
+        );
+        // 绝对路径里若混入正斜杠也统一为反斜杠
+        let abs = resolve_exe_path(base, "C:/Tools/Geek/geek.exe");
+        assert_eq!(abs, std::path::PathBuf::from(r"C:\Tools\Geek\geek.exe"));
+    }
+
+    /// v1.93.1：浏览对话框目标——优先 exe 父目录并预填文件名；空 exe / 父目录不存在回退包目录。
+    #[test]
+    fn browse_target_prefers_exe_parent_and_falls_back() {
+        let tmp = std::env::temp_dir().join(format!("udt-v1931-browse-{}", std::process::id()));
+        let base = tmp.join("apps").join("geek");
+        let bin = base.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // exe 在已存在的 bin 子目录：定位 bin，预填文件名
+        let (dir, file) = browse_target(&base, r"bin\tool.exe");
+        assert_eq!(dir, bin);
+        assert_eq!(file.as_deref(), Some("tool.exe"));
+
+        // exe 为空（纯空白）：包目录，不预填文件名
+        let (dir2, file2) = browse_target(&base, "   ");
+        assert_eq!(dir2, base);
+        assert_eq!(file2, None);
+
+        // 推导的父目录不存在（填了尚未创建的子目录）：回退包目录，仍预填文件名
+        let (dir3, file3) = browse_target(&base, r"missing\tool.exe");
+        assert_eq!(dir3, base);
+        assert_eq!(file3.as_deref(), Some("tool.exe"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// v1.93：740（ERROR_ELEVATION_REQUIRED）才触发自动提权，其它错误码不触发。
+    #[test]
+    fn elevation_error_recognized() {
+        let need = std::io::Error::from_raw_os_error(740);
+        assert_eq!(is_elevation_required(&need), cfg!(windows));
+        assert!(!is_elevation_required(&std::io::Error::from_raw_os_error(
+            5
+        )));
+        assert!(!is_elevation_required(&std::io::Error::from_raw_os_error(
+            2
+        )));
+    }
+
+    /// v1.93：直链来源在编辑器里显示为「第三方直链」，不再落到「无源（孤本）」。
+    #[test]
+    fn src_name_direct_is_third_party() {
+        assert_eq!(src_name("direct"), "第三方直链");
+        assert_eq!(src_name("github"), "GitHub 上游");
+        assert_eq!(src_name("unknown"), "无源（孤本）");
+    }
+
+    /// v1.92 B：失败任务重试必须按任务来源分流——
+    /// 第三方直链（网络孤版）回直链导入，GitHub 仓库任务才走 owner/name 解析。
+    /// 回归「重试误把整条 URL 当 owner/name，报『仓库名格式应为 owner/name』」。
+    #[test]
+    fn retry_route_splits_direct_vs_github() {
+        match App::retry_route(Some("https://geekuninstaller.com/geek.zip")) {
+            RetryRoute::NetImport(url) => {
+                assert_eq!(url, "https://geekuninstaller.com/geek.zip");
+            }
+            other => panic!("带 direct 的失败任务应走直链导入，实际 {other:?}"),
+        }
+        assert_eq!(
+            App::retry_route(None),
+            RetryRoute::GhImport,
+            "GitHub 任务（direct=None）必须仍走仓库解析"
+        );
+    }
+
     #[test]
     fn sel_bytes_maps_cjk_selection() {
         // 右键菜单的剪切/复制/粘贴全靠这个换算：egui 光标是"第几个字符"，
@@ -17375,9 +18401,15 @@ mod tests {
     fn desc_placeholder_detection() {
         assert!(desc_is_placeholder(""));
         assert!(desc_is_placeholder("   "));
-        assert!(desc_is_placeholder("从 xpilotcn/UDiskTools 导入（v1.87.0）"));
-        assert!(desc_is_placeholder("UDiskTools.exe：8,421,888 B（≈ 8.03 MB）"));
-        assert!(!desc_is_placeholder("Rust + GPUI 的现代 Windows 任务管理器"));
+        assert!(desc_is_placeholder(
+            "从 xpilotcn/UDiskTools 导入（v1.87.0）"
+        ));
+        assert!(desc_is_placeholder(
+            "UDiskTools.exe：8,421,888 B（≈ 8.03 MB）"
+        ));
+        assert!(!desc_is_placeholder(
+            "Rust + GPUI 的现代 Windows 任务管理器"
+        ));
         assert!(!desc_is_placeholder("从 0 到 1 的折腾记录")); // 不是导入占位
     }
 
@@ -17560,6 +18592,72 @@ mod tests {
         assert_eq!(pkg_size(&pkgs[0]), 1500, "p1 要按磁盘实际算");
         assert_eq!(pkg_size(&pkgs[1]), 9, "目录不在时不乱改原值");
         assert_eq!(pkg_size(&pkgs[2]), 7, "引用包不动");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// v1.90.1 回归：导入 / 补下载路径没写 `size_bytes` 时（键直接缺失），
+    /// 启动后台核对必须按磁盘实际补上，否则详细列表「大小」列一直显示「—」。
+    #[test]
+    fn rescan_pkg_sizes_fills_missing_size_key() {
+        let root = std::env::temp_dir().join("udt-v1901-missing-size");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("apps").join("fresh");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.exe"), vec![0u8; 1234]).unwrap();
+
+        let mut p = Package {
+            id: "fresh".to_string(),
+            name: "fresh".to_string(),
+            ..Default::default()
+        };
+        p.programs.push(crate::model::Program {
+            id: "fresh-0".to_string(),
+            name: "a.exe".to_string(),
+            exe: "a.exe".to_string(),
+            default: true,
+            ..Default::default()
+        });
+        assert_eq!(pkg_size(&p), 0, "前置：缺 size_bytes 时按 0 显示");
+
+        let (resized, missing) = rescan_pkg_sizes(std::slice::from_mut(&mut p), &root);
+        assert_eq!(resized, 1, "缺键的包也要算一次并写回");
+        assert_eq!(missing, 0);
+        assert_eq!(pkg_size(&p), 1234, "应补上磁盘真实字节数");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apps_size_cache_roundtrip_and_path_guard() {
+        let root = std::env::temp_dir().join("udt-v191-apps-cache");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("data")).unwrap();
+        let apps = root.join("apps");
+        std::fs::create_dir_all(&apps).unwrap();
+        assert_eq!(
+            load_apps_size_cache(&root, &apps),
+            None,
+            "无缓存文件时为 None"
+        );
+
+        save_apps_size_cache(&root, &apps, 2_627_354_494);
+        assert_eq!(
+            load_apps_size_cache(&root, &apps),
+            Some(2_627_354_494),
+            "同路径缓存应原样读回"
+        );
+
+        // 迁移后 apps 根变化：旧路径缓存不得套用到新目录
+        let apps2 = root.join("apps-moved");
+        std::fs::create_dir_all(&apps2).unwrap();
+        assert_eq!(
+            load_apps_size_cache(&root, &apps2),
+            None,
+            "路径不一致必须失效"
+        );
+
+        // 损坏 JSON 按无缓存处理，不能让启动崩掉
+        std::fs::write(root.join("data").join("apps_size.json"), "{not json").unwrap();
+        assert_eq!(load_apps_size_cache(&root, &apps), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

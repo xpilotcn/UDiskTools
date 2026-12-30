@@ -112,8 +112,8 @@ fn copy_inner(
         if ft.is_dir() {
             copy_inner(base, &p, &dst, acc, on_file)?;
         } else if ft.is_file() {
-            let n = std::fs::copy(&p, &dst)
-                .map_err(|e| format!("拷贝失败 {}：{e}", p.display()))?;
+            let n =
+                std::fs::copy(&p, &dst).map_err(|e| format!("拷贝失败 {}：{e}", p.display()))?;
             *acc += n;
             let rel = p
                 .strip_prefix(base)

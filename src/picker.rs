@@ -58,6 +58,7 @@ mod imp {
         filter: &str,
         def_ext: &str,
         init_dir: Option<&str>,
+        init_file: Option<&str>,
     ) -> Option<PathBuf> {
         const OFN_READONLY: u32 = 0x0000_0001;
         const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
@@ -71,6 +72,14 @@ mod imp {
         unsafe { CoInitializeEx(std::ptr::null_mut(), 0x2) };
 
         let mut buf = vec![0u16; 2048];
+        // v1.93.1：预填初始文件名（仅文件名，如 geek.exe），配合 init_dir 让对话框
+        // 直接定位到目标目录并在文件名框预填/选中该文件；buf 已全 0，复制后末尾 NUL 仍在。
+        if let Some(f) = init_file {
+            let name: Vec<u16> = f.encode_utf16().collect();
+            if !name.is_empty() && name.len() < buf.len() {
+                buf[..name.len()].copy_from_slice(&name);
+            }
+        }
         // 末尾双 NUL 由调用方给足（Win32 要求这个格式）
         let filter: Vec<u16> = filter.encode_utf16().collect();
         let title: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
@@ -126,12 +135,14 @@ mod imp {
         Some(PathBuf::from(OsString::from_wide(&buf[..len])))
     }
 
-    pub fn pick_exe() -> Option<PathBuf> {
+    /// v1.93.1：挑 exe，可指定起始目录与预填文件名（编辑器「浏览…」据此定位到当前 exe 所在目录）。
+    pub fn pick_exe_at(init_dir: Option<&str>, init_file: Option<&str>) -> Option<PathBuf> {
         open_file(
             "选择要加入软件包的程序",
             "可执行文件 (*.exe)\0*.exe\0所有文件 (*.*)\0*.*\0\0",
             "exe",
-            None,
+            init_dir,
+            init_file,
         )
     }
 
@@ -228,7 +239,7 @@ pub fn pick_dir(_title: &str) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-pub use imp::pick_exe;
+pub use imp::pick_exe_at;
 
 /// v1.52：挑一份软件包清单（`appsource.json` / `catalog.json` 这类 json）。
 #[cfg(windows)]
@@ -238,6 +249,7 @@ pub fn pick_json(init_dir: Option<&str>) -> Option<std::path::PathBuf> {
         "软件包清单 (*.json)\0*.json\0所有文件 (*.*)\0*.*\0\0",
         "json",
         init_dir,
+        None,
     )
 }
 
@@ -247,7 +259,10 @@ pub fn pick_json(_init_dir: Option<&str>) -> Option<std::path::PathBuf> {
 }
 
 #[cfg(not(windows))]
-pub fn pick_exe() -> Option<std::path::PathBuf> {
+pub fn pick_exe_at(
+    _init_dir: Option<&str>,
+    _init_file: Option<&str>,
+) -> Option<std::path::PathBuf> {
     None
 }
 

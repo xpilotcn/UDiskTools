@@ -155,6 +155,91 @@ pub fn disk_of(path: &std::path::Path) -> Option<DiskInfo> {
     })
 }
 
+/// v1.91：路径所在卷是不是可移动介质（U 盘 / 存储卡 / UASP 移动硬盘）。
+///
+/// 两级判定，避免把"分区类型被报成固定盘"的 USB 移动硬盘漏判：
+/// 1. `GetDriveTypeW` 返回 `DRIVE_REMOVABLE(2)` 直接判定（普通 U 盘、读卡器）；
+/// 2. 对 `DRIVE_FIXED(3)` 的卷，打开 `\\.\X:` 发 `IOCTL_STORAGE_QUERY_PROPERTY`
+///    查 `STORAGE_DEVICE_DESCRIPTOR`：`BusType == BusTypeUsb(7)` 或
+///    `RemovableMedia != 0` 也算可移动（USB 移动硬盘 / UASP 硬盘盒）。
+///
+/// 取不到（UNC/网络盘、无盘符、权限或 IOCTL 失败）一律返回 `false`（按固定盘处理）：
+/// 宁可在固定盘策略下多做一次事件重扫，也不要把固定盘误判成 U 盘导致数字长期不刷新。
+pub fn is_removable_path(path: &std::path::Path) -> bool {
+    const DRIVE_REMOVABLE: u32 = 2;
+    const DRIVE_FIXED: u32 = 3;
+    const IOCTL_STORAGE_QUERY_PROPERTY: u32 = 0x002D_1400;
+    // STORAGE_PROPERTY_QUERY 两个枚举各 4 字节 + 1 字节 AdditionalParameters，
+    // 按 4 字节对齐后 sizeof = 12；只传 8 会被驱动判 STATUS_INFO_LENGTH_MISMATCH(24)。
+    const STORAGE_PROPERTY_QUERY_SIZE: usize = 12;
+    // STORAGE_DEVICE_DESCRIPTOR 尾部附带厂商/产品等字符串，实际返回 120~400 字节，给足 4096。
+    const STORAGE_DEVICE_DESCRIPTOR_SIZE: usize = 4096;
+    const BUS_TYPE_USB: u32 = 7;
+    const FILE_SHARE_READ: u32 = 0x1;
+    const FILE_SHARE_WRITE: u32 = 0x2;
+    const OPEN_EXISTING: u32 = 3;
+
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let s = abs.to_string_lossy().to_string();
+    let bytes = s.as_bytes();
+    if bytes.len() < 2 || bytes[1] != b':' || !bytes[0].is_ascii_alphabetic() {
+        return false; // UNC / 无盘符：不按 U 盘策略
+    }
+    let letter = bytes[0].to_ascii_uppercase();
+    let root: Vec<u16> = format!("{letter}:\\\0").encode_utf16().collect();
+    // SAFETY: root 为 NUL 结尾宽字符串。
+    let dtype = unsafe { GetDriveTypeW(root.as_ptr()) };
+    if dtype == DRIVE_REMOVABLE {
+        return true;
+    }
+    if dtype != DRIVE_FIXED {
+        return false; // 光盘 / RAM 盘 / 远程盘等：按固定盘策略
+    }
+
+    // 打开卷设备 `\\.\X:`；IOCTL_STORAGE_QUERY_PROPERTY 是 FILE_ANY_ACCESS，传 0 访问即可。
+    let dev: Vec<u16> = format!(r"\\.\{letter}:\0").encode_utf16().collect();
+    // SAFETY: dev 为 NUL 结尾设备路径；句柄判空后使用，结尾 CloseHandle。
+    let h = unsafe {
+        CreateFileW(
+            dev.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            std::ptr::null_mut(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    if h.is_null() || h as isize == -1 {
+        return false;
+    }
+    // STORAGE_PROPERTY_QUERY { PropertyId=StorageDeviceProperty(0), QueryType=PropertyStandardQuery(0), 填充 }
+    let query = [0u32, 0u32, 0u32];
+    let mut buf = [0u8; STORAGE_DEVICE_DESCRIPTOR_SIZE];
+    let mut ret: u32 = 0;
+    // SAFETY: query 为 12 字节本地结构；buf 为本地出参；DeviceIoControl 签名照 windows.h。
+    let ok = unsafe {
+        DeviceIoControl(
+            h,
+            IOCTL_STORAGE_QUERY_PROPERTY,
+            query.as_ptr() as *mut c_void,
+            STORAGE_PROPERTY_QUERY_SIZE as u32,
+            buf.as_mut_ptr() as *mut c_void,
+            buf.len() as u32,
+            &mut ret,
+            std::ptr::null_mut(),
+        )
+    };
+    unsafe { CloseHandle(h) };
+    if ok == 0 || ret < 32 {
+        return false;
+    }
+    // STORAGE_DEVICE_DESCRIPTOR 布局：RemovableMedia 在偏移 10（BYTE），BusType 在偏移 28（u32）
+    let removable_media = buf[10] != 0;
+    let bus_type = u32::from_le_bytes([buf[28], buf[29], buf[30], buf[31]]);
+    removable_media || bus_type == BUS_TYPE_USB
+}
+
 // ---------------------------------------------------------------- Win32 绑定
 
 #[repr(C)]
@@ -196,6 +281,7 @@ unsafe extern "system" {
         total: *mut u64,
         total_free: *mut u64,
     ) -> i32;
+    fn GetDriveTypeW(root_path: *const u16) -> u32;
     fn GetSystemFirmwareTable(provider: u32, table_id: u32, buffer: *mut c_void, size: u32) -> u32;
     fn CreateFileW(
         name: *const u16,

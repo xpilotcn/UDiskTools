@@ -109,10 +109,7 @@ impl App {
         std::thread::spawn(move || {
             let _ = tx.send(crate::paths::dir_stats(&f));
         });
-        self.mig_check = Some(MigCheck {
-            to: new_dir,
-            rx,
-        });
+        self.mig_check = Some(MigCheck { to: new_dir, rx });
         self.status = "正在统计要迁移的体积与文件数…".to_string();
         crate::log::info(format!("迁移：开始统计 {} 的体积", from.display()));
     }
@@ -336,8 +333,8 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let f = from.clone();
         std::thread::spawn(move || {
-            let r = std::fs::remove_dir_all(&f)
-                .map_err(|e| format!("旧目录删不掉（可能被占用）：{e}"));
+            let r =
+                std::fs::remove_dir_all(&f).map_err(|e| format!("旧目录删不掉（可能被占用）：{e}"));
             let _ = tx.send(MigMsg::Cleaned(r));
         });
         let now = Instant::now();
@@ -598,12 +595,9 @@ impl App {
                             "即将完成".to_string()
                         };
                         ui.label(
-                            egui::RichText::new(format!(
-                                "{}/s · {eta}",
-                                fmt_size(speed as u64)
-                            ))
-                            .size(theme::fs(11.0))
-                            .color(p.accent_dark),
+                            egui::RichText::new(format!("{}/s · {eta}", fmt_size(speed as u64)))
+                                .size(theme::fs(11.0))
+                                .color(p.accent_dark),
                         );
                     }
                     if !cur.is_empty() {
@@ -617,11 +611,7 @@ impl App {
 
                 if let Some(e) = &err {
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(e)
-                            .size(theme::fs(11.5))
-                            .color(p.warn),
-                    );
+                    ui.label(egui::RichText::new(e).size(theme::fs(11.5)).color(p.warn));
                 } else if all_done {
                     ui.add_space(6.0);
                     ui.label(
@@ -668,8 +658,8 @@ impl App {
         let to = PathBuf::from(&st.to);
         let apps = crate::paths::apps_root(&self.root);
         // 已经切换过（状态是 cleaning，或设置已经指到新目录）→ 只剩清理旧目录
-        let switched = st.phase == crate::migrate::Phase::Cleaning
-            || !crate::paths::same_path(&apps, &from);
+        let switched =
+            st.phase == crate::migrate::Phase::Cleaning || !crate::paths::same_path(&apps, &from);
         if switched {
             if crate::paths::same_path(&apps, &to) && from.is_dir() {
                 crate::log::info(format!(

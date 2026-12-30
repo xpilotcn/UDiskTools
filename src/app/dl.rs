@@ -1331,8 +1331,7 @@ impl App {
         // v1.89：下载面板里的「更改保存目录」走和设置页完全相同的一条路
         // （选目录 → 同路径/包含关系/只读/容量预检 → 确认弹窗 → 进度窗 → 整库迁移）
         if pick_new_dir
-            && let Some(p) =
-                crate::picker::pick_dir("选择软件保存目录（软件会全部迁移到这里）")
+            && let Some(p) = crate::picker::pick_dir("选择软件保存目录（软件会全部迁移到这里）")
         {
             self.ask_migrate(p);
         }

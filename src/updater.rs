@@ -143,6 +143,43 @@ impl Plan {
     pub fn has_work(&self) -> bool {
         self.n_update + self.n_new > 0
     }
+
+    /// v1.94.0：`changes` 被 `retain` 过滤后，按剩余条目重算全部汇总计数，
+    /// 避免 `summary()` / `has_work()` 仍按过滤前的数字显示。
+    /// 口径与 `diff()` 增量累加保持一致：Update/New/Same/LocalNewer/LocalOnly
+    /// 各计一次；程序写数计 Covered/Bundle，保留数计 KeepNone/KeepForeign。
+    pub fn recount(&mut self) {
+        let mut n_update = 0usize;
+        let mut n_new = 0usize;
+        let mut n_same = 0usize;
+        let mut n_local_newer = 0usize;
+        let mut n_local_only = 0usize;
+        let mut n_writes = 0usize;
+        let mut n_keeps = 0usize;
+        for c in &self.changes {
+            match c.kind {
+                Kind::Update => n_update += 1,
+                Kind::New => n_new += 1,
+                Kind::Same => n_same += 1,
+                Kind::LocalNewer => n_local_newer += 1,
+                Kind::LocalOnly => n_local_only += 1,
+            }
+            for p in &c.programs {
+                match p.action {
+                    ProgAction::Covered | ProgAction::Bundle => n_writes += 1,
+                    ProgAction::KeepNone | ProgAction::KeepForeign => n_keeps += 1,
+                    ProgAction::Add | ProgAction::Unchanged => {}
+                }
+            }
+        }
+        self.n_update = n_update;
+        self.n_new = n_new;
+        self.n_same = n_same;
+        self.n_local_newer = n_local_newer;
+        self.n_local_only = n_local_only;
+        self.n_program_writes = n_writes;
+        self.n_program_keeps = n_keeps;
+    }
 }
 
 fn src_type(p: &Program) -> String {
@@ -300,4 +337,114 @@ pub fn diff(local: &Catalog, remote: &Catalog) -> Plan {
         Kind::Same => 4,
     });
     plan
+}
+
+/// v1.94.0：把用户勾选「停止升级」的包从比对计划中剔除——界面源同步与 CLI 共用同一口径。
+///
+/// 返回被跳过包的 `(id, name)`，调用方据此做汇总 / 提示；只要发生剔除就立即
+/// `recount()`，保证 `summary()`、`has_work()` 与剩余 `changes` 完全一致。
+/// 注意：本函数只过滤"计划/比对结果"，不碰本地清单，也不影响已在下载队列里的任务。
+pub fn split_stopped_changes(plan: &mut Plan, packages: &[Package]) -> Vec<(String, String)> {
+    let stopped: std::collections::HashSet<&str> = packages
+        .iter()
+        .filter(|p| p.stop_update())
+        .map(|p| p.id.as_str())
+        .collect();
+    let mut removed: Vec<(String, String)> = Vec::new();
+    plan.changes.retain(|c| {
+        if stopped.contains(c.id.as_str()) {
+            removed.push((c.id.clone(), c.name.clone()));
+            false
+        } else {
+            true
+        }
+    });
+    if !removed.is_empty() {
+        plan.recount();
+    }
+    removed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pkg(id: &str, stop: bool) -> Package {
+        let mut p = Package {
+            id: id.to_string(),
+            name: id.to_string(),
+            ..Default::default()
+        };
+        if stop {
+            p.extra
+                .insert("stop_update".into(), serde_json::json!(true));
+        }
+        p
+    }
+
+    fn change(id: &str, kind: Kind, action: ProgAction) -> PkgChange {
+        PkgChange {
+            kind,
+            id: id.to_string(),
+            name: id.to_string(),
+            local_version: "1.0.0".to_string(),
+            remote_version: "2.0.0".to_string(),
+            programs: vec![ProgChange {
+                name: "p".to_string(),
+                exe: "p.exe".to_string(),
+                action,
+                source: "github".to_string(),
+            }],
+        }
+    }
+
+    #[test]
+    fn stop_update_defaults_false_and_reads_bool() {
+        assert!(!pkg("a", false).stop_update());
+        assert!(pkg("b", true).stop_update());
+        // 非布尔值（误写成字符串）按 false 处理，不报错
+        let mut p = pkg("c", false);
+        p.extra
+            .insert("stop_update".into(), serde_json::json!("yes"));
+        assert!(!p.stop_update());
+    }
+
+    #[test]
+    fn split_removes_stopped_and_recounts() {
+        let packages = vec![pkg("keep", false), pkg("stop", true)];
+        let mut plan = Plan::default();
+        plan.changes
+            .push(change("keep", Kind::Update, ProgAction::Covered));
+        plan.changes
+            .push(change("stop", Kind::Update, ProgAction::Covered));
+        // 模拟 diff 填好的过滤前计数（2 个待更新 / 2 个写数程序）
+        plan.n_update = 2;
+        plan.n_program_writes = 2;
+
+        let removed = split_stopped_changes(&mut plan, &packages);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].0, "stop");
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.changes[0].id, "keep");
+        // 计数随剩余条目重算，summary / has_work 与之一致
+        assert_eq!(plan.n_update, 1);
+        assert_eq!(plan.n_program_writes, 1);
+        assert!(plan.has_work());
+        assert!(plan.summary().contains("可更新 1"));
+    }
+
+    #[test]
+    fn split_without_stopped_keeps_plan_intact() {
+        let packages = vec![pkg("a", false)];
+        let mut plan = Plan::default();
+        plan.changes
+            .push(change("a", Kind::Same, ProgAction::Unchanged));
+        plan.n_same = 1;
+
+        let removed = split_stopped_changes(&mut plan, &packages);
+        assert!(removed.is_empty());
+        assert_eq!(plan.changes.len(), 1);
+        assert_eq!(plan.n_same, 1);
+        assert_eq!(plan.n_program_writes, 0);
+    }
 }

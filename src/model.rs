@@ -92,6 +92,18 @@ impl Package {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
     }
+
+    /// v1.94.0：用户手动勾选「停止升级」。
+    ///
+    /// 存在 `extra.stop_update`（bool）里，缺省 `false`：旧 catalog 没有这个字段时
+    /// 按"正常检查"处理，不做迁移。勾选后所有更新检查入口（软件库面板扫描、
+    /// 启动/源同步、右键单包检测、CLI）都跳过该包；取消勾选会显式写回 `false`。
+    pub fn stop_update(&self) -> bool {
+        self.extra
+            .get("stop_update")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+    }
 }
 
 /// 清单来源：用于界面标注，避免"源预览"被误当成已落地

@@ -458,7 +458,10 @@ pub fn add_imported(
         name: stem.clone(),
         exe: imp.exe_rel.clone(),
         default: true,
-        run_as_admin: false,
+        // v1.93：第三方直链（网络孤版）多为卸载/系统工具，exe 清单常要求管理员
+        // （如 Geek Uninstaller 的 requireAdministrator）。默认勾选提权，仍可在编辑器取消；
+        // 启动时若遇 os error 740 还会自动走 UAC 兜底并回写，见 app::launch_program。
+        run_as_admin: true,
         extra: prog_extra,
     }];
 
