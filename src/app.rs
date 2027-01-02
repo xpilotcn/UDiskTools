@@ -8756,6 +8756,10 @@ impl App {
         });
 
         if let Some(p) = pick {
+            // 切换左侧分类 / 收藏 / 最近 / 全部属于「换一个浏览范围」：先退出搜索态。
+            // 否则残留关键词会与新分类做 AND 过滤，点到不含该词的分类时右侧整列空白
+            // （搜索框仍留词、命中 0/N）。搜索框旁的「清空」按钮是另一条显式路径。
+            self.search.clear();
             self.cat = p;
             self.rebuild();
         }
@@ -9588,6 +9592,8 @@ impl App {
                 self.rebuild();
             }
             Some(WallAction::GotoAll) => {
+                // 空状态「查看全部」与侧栏导航同口径：退出搜索态，否则仍被旧关键词过滤。
+                self.search.clear();
                 self.cat = None;
                 self.sel = None;
                 self.rebuild();
